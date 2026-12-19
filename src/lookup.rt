@@ -1,0 +1,318 @@
+#![dialect(Rust)]
+
+use crate::model::{Document, Span};
+use crate::project::Project;
+use crate::semantic::{Analysis, Facts, Import, Key, Source};
+use base::ItemId;
+use types::{Head, Inference};
+
+#[derive(Clone, Copy)]
+pub struct Context<'a> {
+    pub project: &'a Project,
+    pub unit: usize,
+    pub slot: usize,
+    pub analysis: &'a Analysis,
+    pub source: &'a Source,
+    pub doc: &'a Document,
+}
+
+impl<'a> Context<'a> {
+    pub fn at(project: &'a Project, file: usize) -> Option<Self> {
+        let (unit, slot) = project.owner(file)?;
+        Self::new(project, unit, slot)
+    }
+
+    pub fn new(project: &'a Project, unit: usize, slot: usize) -> Option<Self> {
+        let analysis = project.analysis(unit)?;
+        let source = analysis.sources.get(slot)?;
+        let file = project.units[unit].files[slot];
+        let doc = source.repaired.as_ref().unwrap_or(&project.docs[file]);
+        Some(Context { project, unit, slot, analysis, source, doc })
+    }
+
+    pub fn facts(self, pos: usize) -> Option<(ItemId, &'a Facts)> {
+        let body = self.source.body(pos)?;
+        let unit = &self.project.units[self.unit];
+        let session = if unit.checked { unit.session.as_ref() } else { None };
+        Some((body.id, body.facts(self.analysis, self.doc, session)?))
+    }
+
+    pub fn type_at(self, word: Span) -> Option<String> {
+        let (owner, facts) = self.facts(word.start)?;
+        let &(_, _, ty, _) = facts.sites.iter().find(|site| site.0 == word)?;
+        let types = facts.inference.lock().unwrap();
+        if matches!(types.inner.head(ty), Head::Error | Head::Unknown(_)) { return None; }
+        typeck::name_of_type(self.analysis.defs.items(), &types.inner, owner, ty)
+    }
+
+    pub fn module(self, pos: usize) -> ItemId {
+        let mut module = self.source.module;
+        for s in &self.doc.index.symbols {
+            if s.kind == 2 && s.name.end < pos && pos < s.extent.end {
+                module = module.child(self.doc.slice(s.name));
+            }
+        }
+        module
+    }
+
+    // Ask the resolver rather than looking up the last segment by spelling.
+    pub fn resolve(self, pos: usize, path: &str) -> Option<Key> {
+        self.resolve_path(pos, path, false).or_else(|| self.resolve_path(pos, path, true))
+    }
+
+    fn resolve_path(self, pos: usize, spelling: &str, ty: bool) -> Option<Key> {
+        // resolve_owner takes a member path and resolves *all but the last*
+        // segment, inferring omitted type parameters. Never pass the bare
+        // path: that would map `T::absent` to T.
+        let text = if ty { format!("{{{spelling}::member}}") } else { format!("{{{spelling}}}") };
+        let body = syntax::parse_body(text.as_str()).ok()?;
+        let syntax::StatementKind::Expr { value, .. } = body.block().statements().get(0)?.kind() else { return None };
+        let syntax::ExprKind::Path(path) = value.kind() else { return None };
+        let id = self.source.body(pos).map(|b| b.id).or_else(|| {
+            let module = self.module(pos);
+            self.source.declarations.iter().find_map(|&(key, span)| {
+                if self.module(span.start) == module { key.item() } else { None }
+            })
+        })?;
+        let mut types = types::proved::Inference::new();
+        let mut names = resolve::BodyScope::new(&self.analysis.defs, id, &mut types)?;
+        let mut goals = Vec::new();
+        if ty {
+            let owner = names.resolve_owner(&mut types, &mut goals, path).ok()?;
+            let Head::Named(id) = types.head(owner) else { return None };
+            return Some(Key::Item(id));
+        }
+        match names.resolve_value(&mut types, &mut goals, path) {
+            Ok(resolve::Value::Item(found, _)) => {
+                // Resolving an associated name alone does not discharge the
+                // trait obligation (`SomeType::call_once`, for example).
+                let items = self.analysis.defs.items();
+                if path.segments().len() > 1 && let Some(item) = items.find(found)
+                    && let types::ItemKind::Function(f) = item.kind()
+                    && let types::Owner::Trait(bound, _) | types::Owner::Final(bound) = f.owner()
+                    && let Ok(receiver) = names.resolve_owner(&mut types, &mut goals, path) {
+                    let solver = traits::proved::Solver::new(items, &self.analysis.impls, &mut types, id);
+                    if solver.probe(&mut types, bound, receiver) != traits::Implements::Maybe { return None; }
+                }
+                return Some(Key::Item(found));
+            }
+            Ok(resolve::Value::Constructor(ty, index)) => {
+                if let Head::Named(id) = types.head(ty) {
+                    return Some(self.constructor(id, index));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn constructor(self, id: ItemId, variant: u32) -> Key {
+        match self.analysis.defs.items().find(id).map(|it| it.kind()) {
+            Some(types::ItemKind::Type(def)) if def.is_enum() => Key::Variant(id, variant),
+            _ => Key::Item(id),
+        }
+    }
+
+    pub fn imported(self, import: &Import) -> Option<Key> {
+        if import.glob { return None; }
+        self.resolve(import.name.start, import.path.as_str()).or_else(|| {
+            // A re-export-only module has no body to give BodyScope. Its own
+            // crate's absolute module IDs are still present in the source graph.
+            let mut parts = import.path.as_str().split("::");
+            let head = parts.next()?;
+            let mut id = match head {
+                "crate" => self.analysis.sources[0].module,
+                "self" => self.module(import.name.start),
+                other => self.module(import.name.start).child(other),
+            };
+            for part in parts { id = id.child(part); }
+            self.analysis.defs.items().find(id).map(|_| Key::Item(id))
+        })
+    }
+
+    pub fn key(self, word: Span) -> Option<Key> {
+        if let Some(&(key, _)) = self.source.declarations.iter().find(|it| it.1 == word) { return Some(key); }
+        if let Some((_, facts)) = self.facts(word.start)
+            && let Some(site) = facts.sites.iter().find(|it| it.0 == word) { return Some(site.1); }
+        if let Some(import) = self.doc.index.imports.iter().find(|it| it.name == word || it.alias == Some(word)) {
+            return self.imported(import);
+        }
+        let text = self.doc.text();
+        if word.end > text.len() { return None; }
+        let before = text[..word.start].trim_end();
+        if before.ends_with('.') {
+            let end = before.len() - 1;
+            let mut matches = crate::completion::members(self, end, self.doc.slice(word));
+            matches.retain(|it| it.name.as_str() == self.doc.slice(word));
+            return if matches.len() == 1 { Some(matches[0].key) } else { None };
+        }
+        // Bare identifiers can also be locals. Don't reinterpret them as a
+        // same-spelling constant or constructor when a body failed to type.
+        if self.doc.index.symbols.iter().any(|s| s.kind == 13 && (s.name == word ||
+            (s.scope.start <= word.start && word.start < s.scope.end && self.doc.slice(s.name) == self.doc.slice(word)))) {
+            return None;
+        }
+        let start = path_start(text, word.start);
+        self.resolve(word.start, &text[start..word.end])
+    }
+
+    pub fn declaration(self, key: Key) -> Option<(usize, Span)> {
+        let Some(id) = key.item() else {
+            if let Key::Local(span) = key { return Some((self.project.units[self.unit].files[self.slot], span)); }
+            return None;
+        };
+        if !self.analysis.defs.is_local(id) && self.project.units[self.unit].deps.is_empty() { return None; }
+        let mut reachable = vec![false; self.unit + 1];
+        reachable[self.unit] = true;
+        for i in (0..=self.unit).rev() {
+            if !reachable[i] { continue; }
+            let unit = &self.project.units[i];
+            for &dep in &unit.deps { reachable[dep] = true; }
+            if i != self.unit && !unit.session.as_ref().is_some_and(|s| s.written(id).is_some()) { continue; }
+            let analysis = self.project.analysis(i)?;
+            for (slot, source) in analysis.sources.iter().enumerate() {
+                if let Some(&(_, span)) = source.declarations.iter().find(|it| it.0 == key) {
+                    return Some((unit.files[slot], span));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn locations(self, key: Key, include: bool) -> Option<Vec<(usize, Span)>> {
+        let decl = self.declaration(key);
+        let mut result = Vec::new();
+        if let Some(decl) = decl && include { result.push(decl); }
+        if let Key::Local(name) = key {
+            let file = self.project.units[self.unit].files[self.slot];
+            for &(word, found, _, _) in &self.facts(name.start)?.1.sites {
+                if key == found && word != name { result.push((file, word)); }
+            }
+            result.sort_unstable_by_key(|it| it.1.start);
+            result.dedup();
+            return Some(result);
+        }
+        let type_name = match key {
+            Key::Item(id) => self.analysis.defs.items().find(id).and_then(|it| {
+                if matches!(it.kind(), types::ItemKind::Type(_)) { Some(it.name()) } else { None }
+            }),
+            Key::Variant(_, _) => decl.map(|(file, name)| self.project.docs[file].slice(name)),
+            _ => None,
+        };
+        let owner = decl.and_then(|it| self.project.owner(it.0)).map_or(self.unit, |it| it.0);
+        let mut reachable = vec![false; self.project.units.len()];
+        reachable[owner] = true;
+        for (i, unit) in self.project.units.iter().enumerate().skip(owner) {
+            if i != owner && !unit.deps.iter().any(|&d| reachable[d]) { continue; }
+            reachable[i] = true;
+            if let Some(id) = key.item() && i != owner && !unit.session.as_ref().is_some_and(|s| s.items().find(id).is_some()) { continue; }
+            for (slot, &file) in unit.files.iter().enumerate() {
+                let Some(cx) = Context::new(self.project, i, slot) else { continue };
+                let mut aliases = Vec::new();
+                if matches!(key, Key::Item(_) | Key::Variant(_, _)) {
+                    for import in &cx.doc.index.imports {
+                        if cx.imported(import) == Some(key) {
+                            result.push((file, import.name));
+                            if let Some(alias) = import.alias {
+                                result.push((file, alias));
+                                if type_name.is_some() { aliases.push(cx.doc.slice(alias)); }
+                            }
+                        }
+                    }
+                }
+                if let Some(name) = type_name {
+                    // Type annotations, impl headers and qualifiers are not
+                    // expression nodes. Resolve only plausible spellings.
+                    for &span in &cx.doc.index.words {
+                        let word = cx.doc.slice(span);
+                        if (word == name || aliases.contains(&word)) && Some((file, span)) != decl
+                            && cx.key(span) == Some(key) {
+                            result.push((file, span));
+                        }
+                    }
+                }
+                for body in &cx.source.bodies {
+                    let session = if unit.checked { unit.session.as_ref() } else { None };
+                    let Some(facts) = body.facts(cx.analysis, cx.doc, session) else { continue };
+                    for &(span, found, _, _) in &facts.sites {
+                        if found == key && Some((file, span)) != decl { result.push((file, span)); }
+                    }
+                }
+            }
+        }
+        result.sort_unstable_by_key(|site| (site.0, site.1.start));
+        result.dedup();
+        Some(result)
+    }
+}
+
+pub fn path_start(text: &str, mut start: usize) -> usize {
+    while let Some(before) = text[..start].trim_end().strip_suffix("::") {
+        let end = before.trim_end().len();
+        let seg = crate::recovery::prefix(text, end);
+        if seg.start == end { break; }
+        start = seg.start;
+    }
+    start
+}
+
+pub fn signature_at(cx: Context<'_>, word: Span, id: ItemId) -> Option<(String, Vec<String>)> {
+    if let Some((owner, facts)) = cx.facts(word.start) {
+        let mut types = facts.inference.lock().unwrap();
+        let mark = types.checkpoint();
+        let resolved = if let Some((_, _, args)) = facts.instances.iter().find(|x| x.0 == word && x.1 == id) {
+            instantiated(cx, id, owner, &mut types, args.as_slice())
+        } else if let Some(receiver) = cx.doc.text()[..word.start].trim_end().strip_suffix('.') {
+            let end = receiver.trim_end().len();
+            crate::completion::method_signature(cx, owner, id, facts, end, &mut types)
+        } else { None };
+        types.rewind(mark);
+        if resolved.is_some() { return resolved; }
+    }
+    signature(cx, id)
+}
+
+pub fn signature(cx: Context<'_>, id: ItemId) -> Option<(String, Vec<String>)> {
+    render_signature(cx, id, signature_types(cx, id)?)
+}
+
+// Result followed by inputs, in the compiler's order. Keep type search
+// independent of the punctuation and parameter labels used in an LSP hover.
+pub fn signature_types(cx: Context<'_>, id: ItemId) -> Option<Vec<String>> {
+    let item = cx.analysis.defs.items().find(id)?;
+    let mut types = Inference::new();
+    let arguments = (0..item.table().parameters_needed()).map(|i| types.leaf(Head::Parameter(i as u32))).collect::<Vec<_>>();
+    type_names(cx, id, id, &mut types, &arguments)
+}
+
+fn type_names(cx: Context<'_>, id: ItemId, owner: ItemId, types: &mut Inference, arguments: &[types::Ty]) -> Option<Vec<String>> {
+    let items = cx.analysis.defs.items();
+    let item = items.find(id)?;
+    let types::ItemKind::Function(sig) = item.kind() else { return None };
+    if arguments.len() < item.table().parameters_needed() { return None; }
+    let mut list = Vec::new();
+    for &ty in item.table().children_at(sig.ty()) {
+        let instance = types.inner.instantiate(item.table(), ty, arguments, &mut Vec::new());
+        list.push(typeck::name_of_type(items, &types.inner, owner, instance)?);
+    }
+    if list.is_empty() { return None; }
+    Some(list)
+}
+
+pub fn instantiated(cx: Context<'_>, id: ItemId, owner: ItemId, types: &mut Inference, arguments: &[types::Ty]) -> Option<(String, Vec<String>)> {
+    render_signature(cx, id, type_names(cx, id, owner, types, arguments)?)
+}
+
+fn render_signature(cx: Context<'_>, id: ItemId, mut list: Vec<String>) -> Option<(String, Vec<String>)> {
+    let item = cx.analysis.defs.items().find(id)?;
+    let types::ItemKind::Function(sig) = item.kind() else { return None };
+    let result = list.remove(0);
+    let mut label = format!("fn {}(", item.name());
+    for (i, param) in list.iter_mut().enumerate() {
+        if i != 0 { label.push_str(", "); }
+        if i == 0 && sig.receiver().is_some() { *param = format!("self: {param}"); }
+        label.push_str(param.as_str());
+    }
+    label.push_str(format!(") -> {result}").as_str());
+    Some((label, list))
+}

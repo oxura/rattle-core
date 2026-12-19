@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+
+use crate::features::{locations, word_at};
+use crate::json::{Value, quote};
+use crate::lookup::Context;
+use crate::model::{Span, Symbol};
+use crate::project::Project;
+use crate::semantic::{Key, symbol_at};
+use std::fmt::Write;
+use syntax::TokenKind;
+
+fn identifier(name: &str) -> bool {
+    !name.is_empty() && syntax::first_token(name.as_bytes()) == (TokenKind::Identifier, name.len())
+        && !name.starts_with("r#")
+}
+
+// The runtime type checker does not bind proof language identifiers, and
+// a macro expansion is not necessarily a one-to-one edit of the source.
+fn in_opaque_code(project: &Project, source: usize, symbol: &Symbol, name: &str, proposed: bool) -> bool {
+    let Some((owner, _)) = project.owner(source) else { return true };
+    let mut affected = vec![false; project.units.len()];
+    for (i, unit) in project.units.iter().enumerate().skip(owner) {
+        if i != owner && (symbol.kind == 13 || !unit.deps.iter().any(|&dep| affected[dep])) { continue; }
+        affected[i] = true;
+        for &file in &unit.files {
+            if symbol.kind == 13 && file != source { continue; }
+            let doc = &project.docs[file];
+            // A local item wins over a glob import. An existing use of the
+            // new spelling can silently change destination and still typecheck.
+            if proposed && symbol.kind != 13 && doc.index.imports.iter().any(|import| import.glob
+                && doc.index.words.iter().any(|&word| import.scope.start <= word.start
+                    && word.end <= import.scope.end && doc.slice(word) == name)) {
+                return true;
+            }
+            for &span in &doc.index.opaque {
+                if symbol.kind == 13 && (span.end <= symbol.name.start || span.start >= symbol.scope.end) { continue; }
+                let mut words = syntax::Words::of(doc.slice(span));
+                while let Some(word) = words.next() {
+                    if word == name { return true; }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn target(project: &Project, file: usize, pos: usize) -> Option<(usize, &Symbol, Span)> {
+    let cx = Context::at(project, file)?;
+    if !project.units[cx.unit].checked { return None; }
+    let word = word_at(cx.doc, pos)?;
+    let key = cx.key(word)?;
+    let (source, name) = cx.declaration(key)?;
+    let doc = &project.docs[source];
+    let symbol = symbol_at(doc, name)?;
+    if !identifier(doc.slice(name)) || doc.slice(name) != cx.doc.slice(word) { return None; }
+    match (symbol.kind, key) {
+        (13, Key::Local(_)) | (8, Key::Field(_, _)) | (22, Key::Variant(_, _)) | (10 | 23, Key::Item(_)) => {}
+        (6 | 12, Key::Item(id)) => {
+            let owner = Context::at(project, source)?;
+            let items = owner.analysis.defs.items();
+            let types::ItemKind::Function(sig) = items.find(id)?.kind() else { return None };
+            match sig.owner() {
+                types::Owner::Module if doc.slice(name) != "main" => {}
+                types::Owner::Impl(imp) if matches!(items.find(imp)?.kind(), types::ItemKind::Impl(header) if header.implements().is_none()) => {}
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }
+    if in_opaque_code(project, source, symbol, doc.slice(name), false) { return None; }
+    Some((source, symbol, word))
+}
+
+pub fn prepare(project: &Project, file: usize, pos: usize) -> String {
+    let Some((_, _, word)) = target(project, file, pos) else { return String::from("null") };
+    let doc = &project.docs[file];
+    format!("{{\"range\":{},\"placeholder\":{}}}", doc.range(word), quote(doc.slice(word)))
+}
+
+pub fn request(project: &Project, params: &Value) -> Result<String, String> {
+    let Some(file) = params.get("textDocument").and_then(|v| v.get("uri")).and_then(Value::string)
+        .and_then(|uri| project.find(uri)) else { return Err(String::from("Unknown document")) };
+    let Some(pos) = params.get("position").and_then(|p| project.docs[file].position(p)) else {
+        return Err(String::from("Invalid position"));
+    };
+    let Some(new_name) = params.get("newName").and_then(Value::string) else { return Err(String::from("Missing new name")) };
+    if !identifier(new_name) { return Err(String::from("Expected a non-keyword identifier")); }
+    let Some((source, symbol, _)) = target(project, file, pos) else {
+        return Err(String::from("No safely renameable declaration here"));
+    };
+    let old = project.docs[source].slice(symbol.name);
+    if old == new_name { return Err(String::from("The new name is unchanged")); }
+    if in_opaque_code(project, source, symbol, new_name, true) {
+        return Err(String::from("The new name could capture a use in a contract, macro or glob import"));
+    }
+    let Some(mut sites) = locations(project, file, pos, true) else { return Err(String::from("Incomplete references")) };
+    // Keep the local spelling of an `as` import and calls made through it.
+    sites.retain(|&(f, span)| project.docs[f].slice(span) == old);
+    if !sites.contains(&(source, symbol.name)) { return Err(String::from("Missing declaration")); }
+    let mut rest = sites.as_slice();
+    while let Some(&(f, _)) = rest.first() {
+        let doc = &project.docs[f];
+        let n = rest.partition_point(|it| it.0 == f);
+        if !doc.index.errors.is_empty() { return Err(String::from("Malformed document")); }
+        if doc.index.labels.iter().any(|&(_, label, start)| label.start >= start && rest[..n].contains(&(f, label))) {
+            return Err(String::from("A shorthand field also names a local binding"));
+        }
+        // Compilation alone cannot detect a capture that happens to type-check.
+        for other in &doc.index.symbols {
+            if doc.slice(other.name) != new_name { continue; }
+            let overlap = other.scope.start < symbol.scope.end && symbol.scope.start < other.scope.end;
+            if (source == f && overlap && other.kind == symbol.kind && other.owner == symbol.owner)
+                || rest[..n].iter().any(|it| other.scope.start <= it.1.start && it.1.start < other.scope.end) {
+                return Err(String::from("The new name conflicts with an existing declaration"));
+            }
+        }
+        if symbol.kind == 13 && doc.index.words.iter().any(|&word| {
+            symbol.scope.start <= word.start && word.start < symbol.scope.end && doc.slice(word) == new_name
+        }) { return Err(String::from("The new binding could capture an existing use")); }
+        rest = &rest[n..];
+    }
+    if !project.valid_edit(&sites, new_name) {
+        return Err(String::from("The edit left unresolved references or failed compiler validation"));
+    }
+    Ok(workspace_edit(project, &sites, new_name))
+}
+
+fn workspace_edit(project: &Project, mut sites: &[(usize, Span)], name: &str) -> String {
+    let versioned = project.document_changes;
+    let mut out = String::from(if versioned { "{\"documentChanges\":[" } else { "{\"changes\":{" });
+    let mut sep = "";
+    let new_text = quote(name);
+    while let Some(&(file, _)) = sites.first() {
+        let end = sites.partition_point(|it| it.0 == file);
+        let doc = &project.docs[file];
+        let uri = quote(doc.uri.as_str());
+        if versioned {
+            let version = doc.version.map_or_else(|| String::from("null"), |v| v.to_string());
+            write!(out, "{sep}{{\"textDocument\":{{\"uri\":{uri},\"version\":{version}}},\"edits\":[").unwrap();
+        } else { write!(out, "{sep}{uri}:[").unwrap(); }
+        for (i, &(_, span)) in sites[..end].iter().enumerate() {
+            if i != 0 { out.push(','); }
+            write!(out, "{{\"range\":{},\"newText\":{new_text}}}", doc.range(span)).unwrap();
+        }
+        out.push_str(if versioned { "]}" } else { "]" });
+        sites = &sites[end..];
+        sep = ",";
+    }
+    out.push_str(if versioned { "]}" } else { "}}" });
+    out
+}

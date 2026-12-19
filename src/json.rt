@@ -1,0 +1,292 @@
+#![dialect(Rust)]
+
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(String),
+    Str(String),
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>),
+}
+
+impl Value {
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        if let Value::Object(entries) = self {
+            for (name, value) in entries.as_slice() {
+                if name.as_str() == key {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        if let Value::Object(entries) = self {
+            for (name, value) in entries.as_mut_slice() {
+                if name.as_str() == key {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn take(&mut self, key: &str) -> Option<Value> {
+        Some(std::mem::replace(self.get_mut(key)?, Value::Null))
+    }
+
+    pub fn string(&self) -> Option<&str> {
+        match self {
+            Value::Str(value) => Some(value.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn integer(&self) -> Option<i64> {
+        match self {
+            Value::Number(value) => value.as_str().parse::<i64>().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn array(&self) -> Option<&[Value]> {
+        match self {
+            Value::Array(values) => Some(values.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn take_string(&mut self, key: &str) -> Option<String> {
+        match self.take(key)? {
+            Value::Str(text) => Some(text),
+            _ => None,
+        }
+    }
+}
+
+const MAX_DEPTH: usize = 128;
+
+struct Parser<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> {
+        Some(*self.input.as_bytes().get(self.pos)?)
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() != Some(byte) {
+            return false;
+        }
+        self.pos += 1;
+        true
+    }
+
+    fn skip_space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+
+    fn literal(&mut self, word: &str, value: Value) -> Option<Value> {
+        if !self.input.get(self.pos..)?.starts_with(word) {
+            return None;
+        }
+        self.pos += word.len();
+        Some(value)
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<Value> {
+        self.skip_space();
+        match self.peek()? {
+            b'n' => self.literal("null", Value::Null),
+            b't' => self.literal("true", Value::Bool(true)),
+            b'f' => self.literal("false", Value::Bool(false)),
+            b'"' => Some(Value::Str(self.parse_string()?)),
+            b'[' if depth < MAX_DEPTH => self.parse_array(depth + 1),
+            b'{' if depth < MAX_DEPTH => self.parse_object(depth + 1),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => None,
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<Value> {
+        self.pos += 1;
+        self.skip_space();
+        let mut values = Vec::new();
+        if !self.eat(b']') {
+            loop {
+                values.push(self.parse_value(depth)?);
+                self.skip_space();
+                if self.eat(b']') {
+                    break;
+                }
+                if !self.eat(b',') {
+                    return None;
+                }
+            }
+        }
+        Some(Value::Array(values))
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<Value> {
+        self.pos += 1;
+        self.skip_space();
+        let mut entries = Vec::new();
+        if !self.eat(b'}') {
+            loop {
+                let key = self.parse_string()?;
+                self.skip_space();
+                if !self.eat(b':') {
+                    return None;
+                }
+                let value = self.parse_value(depth)?;
+                entries.push((key, value));
+                self.skip_space();
+                if self.eat(b'}') {
+                    break;
+                }
+                if !self.eat(b',') {
+                    return None;
+                }
+                self.skip_space();
+            }
+        }
+        Some(Value::Object(entries))
+    }
+
+    fn digits(&mut self) -> bool {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        self.pos != start
+    }
+
+    fn parse_number(&mut self) -> Option<Value> {
+        let start = self.pos;
+        self.eat(b'-');
+        if !self.eat(b'0') && !self.digits() {
+            return None;
+        }
+        if self.eat(b'.') && !self.digits() {
+            return None;
+        }
+        if self.eat(b'e') || self.eat(b'E') {
+            if !self.eat(b'+') {
+                self.eat(b'-');
+            }
+            if !self.digits() {
+                return None;
+            }
+        }
+        Some(Value::Number(self.input.get(start..self.pos)?.to_string()))
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if !self.eat(b'"') {
+            return None;
+        }
+        let mut text = String::new();
+        let mut start = self.pos;
+        loop {
+            match self.peek()? {
+                b'"' | b'\\' => {
+                    // ASCII delimiters always end a complete run of UTF-8.
+                    text.push_str(&self.input[start..self.pos]);
+                    if self.eat(b'"') {
+                        return Some(text);
+                    }
+                    self.pos += 1;
+                    text.push(self.escape()?);
+                    start = self.pos;
+                }
+                0..=0x1f => return None,
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn escape(&mut self) -> Option<char> {
+        let byte = self.peek()?;
+        self.pos += 1;
+        match byte {
+            b'"' | b'\\' | b'/' => Some(byte as char),
+            b'b' => Some('\x08'),
+            b'f' => Some('\x0c'),
+            b'n' => Some('\n'),
+            b'r' => Some('\r'),
+            b't' => Some('\t'),
+            b'u' => {
+                let high = self.hex4()?;
+                if high < 0xd800 || high > 0xdbff {
+                    // from_u32 also rejects unpaired low surrogates.
+                    return char::from_u32(high);
+                }
+                if !self.eat(b'\\') || !self.eat(b'u') {
+                    return None;
+                }
+                let low = self.hex4()?;
+                if low < 0xdc00 || low > 0xdfff {
+                    return None;
+                }
+                char::from_u32(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00))
+            }
+            _ => None,
+        }
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..4 {
+            let digit = (self.peek()? as char).to_digit(16)?;
+            value = value * 16 + digit;
+            self.pos += 1;
+        }
+        Some(value)
+    }
+}
+
+pub fn parse(text: &str) -> Option<Value> {
+    let mut parser = Parser { input: text, pos: 0 };
+    let value = parser.parse_value(0)?;
+    parser.skip_space();
+    if parser.pos != text.len() {
+        return None;
+    }
+    Some(value)
+}
+
+pub fn quote(text: &str) -> String {
+    let mut output = String::with_capacity(text.len() + 2);
+    output.push('"');
+    let mut start = 0;
+    for (i, &byte) in text.as_bytes().iter().enumerate() {
+        if byte >= 0x20 && byte != b'"' && byte != b'\\' {
+            continue;
+        }
+        output.push_str(&text[start..i]);
+        match byte {
+            b'"' => output.push_str("\\\""),
+            b'\\' => output.push_str("\\\\"),
+            0x08 => output.push_str("\\b"),
+            0x0c => output.push_str("\\f"),
+            b'\n' => output.push_str("\\n"),
+            b'\r' => output.push_str("\\r"),
+            b'\t' => output.push_str("\\t"),
+            _ => {
+                let hex = b"0123456789abcdef";
+                output.push_str("\\u00");
+                output.push(hex[(byte >> 4) as usize] as char);
+                output.push(hex[(byte & 15) as usize] as char);
+            }
+        }
+        start = i + 1;
+    }
+    output.push_str(&text[start..]);
+    output.push('"');
+    output
+}

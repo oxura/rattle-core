@@ -1,0 +1,212 @@
+#![dialect(Rust)]
+
+use super::Report;
+use crate::catalog::{Catalog, Edge, Entity, Links};
+use crate::json::quote;
+use crate::model::Span;
+use crate::preview::Changes;
+use crate::project::Project;
+use crate::response::relative;
+use crate::semantic::{Facts, Key};
+use std::collections::HashMap;
+
+// Compare compiler destinations, not snapshot ordinals or field indices:
+// either can change after inserting an unrelated declaration.
+fn destination(project: &Project, catalog: &Catalog, source: &Entity, edge: &Edge) -> Option<String> {
+    if let Some(index) = edge.to {
+        let target = &catalog.entities[index];
+        return Some(String::from(target.compiler_path(project).unwrap_or(target.path.as_str())));
+    }
+    edge.external_path(source.context(project)?.analysis)
+}
+
+struct Dependency {
+    role: &'static str,
+    path: String,
+    count: usize,
+}
+
+struct Sites {
+    deps: Vec<Dependency>,
+    uses: HashMap<(Span, &'static str), usize>,
+}
+
+fn collect(project: &Project, catalog: &Catalog, i: usize, links: &Links, report: &mut Report) -> Sites {
+    let mut result = Sites { deps: Vec::new(), uses: HashMap::new() };
+    let mut indices = HashMap::new();
+    let entity = &catalog.entities[i];
+    for edge in &links.edges {
+        let key = (edge.role, edge.key);
+        let index = match indices.get(&key) {
+            Some(&n) => n,
+            None => {
+                let n = result.deps.len();
+                let Some(path) = destination(project, catalog, entity, edge) else { report.partial += 1; continue };
+                result.deps.push(Dependency { role: edge.role, path, count: 0 });
+                indices.insert(key, n);
+                n
+            }
+        };
+        result.deps[index].count += 1;
+        if let Some(at) = edge.at && edge.origin != "implicit" {
+            // Multiple operations can expand at the same token. They are
+            // real dependencies, but not an unambiguous source-level binding.
+            let slot = (at, edge.role);
+            if result.uses.insert(slot, index).is_some() { result.uses.insert(slot, usize::MAX); }
+        }
+    }
+    result
+}
+
+fn dependency(entity: &Entity, dep: &Dependency, before: usize, after: usize, report: &mut Report) {
+    if before == after { return; }
+    let kind = if before == 0 { report.dependencies_added += 1; "dependency_added" }
+        else if after == 0 { report.dependencies_removed += 1; "dependency_removed" }
+        else { "use_count_changed" };
+    if report.take() {
+        report.push(kind, "compiler", format!("\"source\":{},\"relation\":\"{}\",\"target\":{},\"before\":{before},\"after\":{after}",
+            quote(entity.path.as_str()), dep.role, quote(dep.path.as_str())));
+    }
+}
+
+fn available(e: &Entity, links: &Links) -> bool {
+    e.evidence == "compiler" && matches!(links.body, "compiler" | "none")
+}
+
+pub(super) fn one_side(project: &Project, catalog: &Catalog, i: usize, added: bool, report: &mut Report) {
+    let e = &catalog.entities[i];
+    if e.key.is_none() {
+        if matches!(e.kind, "function" | "method" | "static" | "constant") { report.partial += 1; }
+        return;
+    }
+    let links = catalog.outgoing(project, i);
+    if !available(e, links) { report.partial += 1; return; }
+    report.indirect += links.indirect;
+    report.partial += links.unmapped + links.deferred;
+    let sites = collect(project, catalog, i, links, report);
+    for dep in &sites.deps {
+        if added { dependency(e, dep, 0, dep.count, report); }
+        else { dependency(e, dep, dep.count, 0, report); }
+    }
+}
+
+fn resolutions(project: &Project, e: &Entity, old: &Sites, new: &Sites, links: &Links,
+    changes: &Changes, report: &mut Report) {
+    let doc = &project.docs[e.file];
+    for edge in &links.edges {
+        let Some(span) = edge.at else { continue };
+        if edge.origin == "implicit" { continue; }
+        let Some(at) = changes.map(e.file, span) else { report.unmatched += 1; continue };
+        let Some(&first) = old.uses.get(&(span, edge.role)) else { continue };
+        let Some(&second) = new.uses.get(&(at, edge.role)) else { report.unmatched += 1; continue };
+        if first == usize::MAX || second == usize::MAX { report.unmatched += 1; continue; }
+        let left = &old.deps[first].path;
+        let right = &new.deps[second].path;
+        if left == right { continue; }
+        report.resolutions += 1;
+        if report.take() {
+            report.push("resolution_changed", "compiler", format!("\"source\":{},\"file\":{},\"name\":{},\"relation\":\"{}\",\"before\":{},\"after\":{},\"bytes\":[{},{}],\"new_bytes\":[{},{}]",
+                quote(e.path.as_str()), quote(relative(doc.path.as_str())), quote(doc.slice(span)), edge.role,
+                quote(left.as_str()), quote(right.as_str()), span.start, span.end, at.start, at.end));
+        }
+    }
+}
+
+fn body<'a>(project: &'a Project, e: &Entity) -> Option<&'a Facts> {
+    let cx = e.context(project)?;
+    let id = e.key?.item()?;
+    cx.source.bodies.iter().find(|b| b.id == id)?.facts(cx.analysis, cx.doc, None)
+}
+
+fn binding(project: &Project, entity: &Entity, key: Key) -> Option<String> {
+    match key {
+        Key::Local(span) => Some(format!("[{},{}]", span.start, span.end)),
+        Key::Item(id) => Some(quote(entity.context(project)?.analysis.defs.items().find(id)?.path().as_str())),
+        _ => None,
+    }
+}
+
+// Inference tables are private to a check. Compare compiler displays at
+// surviving binding sites, never their table-local type indices.
+fn locals(old: &Project, a: &Entity, new: &Project, b: &Entity, changes: &Changes, report: &mut Report) {
+    let (Some(left), Some(right)) = (body(old, a), body(new, b)) else { return };
+    let mut names = HashMap::new();
+    for &(word, key, ty, _) in &right.sites {
+        // A shorthand label and a local share one token. Field resolutions
+        // are compared separately by role; they don't obscure the local.
+        if matches!(key, Key::Field(..) | Key::VariantField(..)) { continue; }
+        if names.insert(word, Some((key, ty))).is_some() { names.insert(word, None); }
+    }
+    let doc = &old.docs[a.file];
+    let cx = a.context(old).unwrap();
+    let cy = b.context(new).unwrap();
+    let previous = left.inference.lock().unwrap();
+    let current = right.inference.lock().unwrap();
+    for &(word, key, ty, _) in &left.sites {
+        if matches!(key, Key::Field(..) | Key::VariantField(..)) { continue; }
+        let Some((at, next, new_ty)) = changes.map(a.file, word).and_then(|at| {
+            let (next, ty) = (*names.get(&at)?)?;
+            Some((at, next, ty))
+        }) else {
+            if matches!(key, Key::Local(_)) { report.unmatched += 1; }
+            continue;
+        };
+        if key == Key::Local(word) && next == Key::Local(at) {
+            let Some(before) = typeck::name_of_type(cx.analysis.defs.items(), &previous.inner, a.key.unwrap().item().unwrap(), ty) else { continue };
+            let Some(after) = typeck::name_of_type(cy.analysis.defs.items(), &current.inner, b.key.unwrap().item().unwrap(), new_ty) else { continue };
+            if before != after {
+                report.types += 1;
+                if report.take() {
+                    report.push("binding_type_display_changed", "compiler", format!("\"source\":{},\"name\":{},\"bytes\":[{},{}],\"new_bytes\":[{},{}],\"before\":{},\"after\":{}",
+                        quote(a.path.as_str()), quote(doc.slice(word)), word.start, word.end, at.start, at.end,
+                        quote(before.as_str()), quote(after.as_str())));
+                }
+            }
+            continue;
+        }
+        match (key, next) {
+            (Key::Local(binding), Key::Local(next_binding)) => {
+                let Some(translated) = changes.map(a.file, binding) else { report.unmatched += 1; continue };
+                if translated == next_binding { continue; }
+            }
+            (Key::Item(_), Key::Local(_)) | (Key::Local(_), Key::Item(_)) => {}
+            _ => continue,
+        }
+        let (Some(before), Some(after)) = (binding(old, a, key), binding(new, b, next)) else { continue };
+        report.resolutions += 1;
+        if report.take() {
+            report.push("binding_changed", "compiler", format!("\"source\":{},\"file\":{},\"name\":{},\"bytes\":[{},{}],\"new_bytes\":[{},{}],\"before\":{before},\"after\":{after}",
+                quote(a.path.as_str()), quote(relative(doc.path.as_str())), quote(doc.slice(word)), word.start, word.end, at.start, at.end));
+        }
+    }
+}
+
+pub(super) fn compare(old: &Project, before: &Catalog, i: usize, new: &Project, after: &Catalog, j: usize,
+    changes: &Changes, report: &mut Report) {
+    let (a, b) = (&before.entities[i], &after.entities[j]);
+    let first = before.outgoing(old, i);
+    let second = after.outgoing(new, j);
+    report.indirect += second.indirect;
+    if !available(a, first) || !available(b, second) {
+        report.partial += 1;
+        return;
+    }
+    // Missing compiler paths are counted by collect; a known SDK path
+    // without a workspace declaration is still comparable.
+    report.partial += first.unmapped + second.unmapped + first.deferred + second.deferred;
+    let x = collect(old, before, i, first, report);
+    let y = collect(new, after, j, second, report);
+    if old.docs[a.file].path == new.docs[b.file].path {
+        resolutions(old, a, &x, &y, first, changes, report);
+        if first.body == "compiler" && second.body == "compiler" { locals(old, a, new, b, changes, report); }
+    }
+    let mut remaining = HashMap::new();
+    for d in &y.deps { remaining.insert((d.role, d.path.as_str()), d.count); }
+    for d in &x.deps {
+        let count = remaining.remove(&(d.role, d.path.as_str())).unwrap_or(0);
+        dependency(a, d, d.count, count, report);
+    }
+    for d in &y.deps {
+        if remaining.contains_key(&(d.role, d.path.as_str())) { dependency(b, d, 0, d.count, report); }
+    }
+}

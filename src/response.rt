@@ -1,0 +1,324 @@
+#![dialect(Rust)]
+
+use crate::agent::Request;
+use crate::catalog::{Catalog, Entity, Edge};
+use crate::json::quote;
+use crate::model::Span;
+use crate::project::{Issue, Project};
+use crate::semantic::Key;
+use std::collections::HashSet;
+use std::fmt::Write;
+
+pub struct View<'a> {
+    pub project: &'a Project,
+    pub snapshot: &'a str,
+    pub request: Request<'a>,
+}
+
+pub fn relative(path: &str) -> &str {
+    path.strip_prefix("/workspace/").unwrap_or(path)
+}
+
+fn append(array: &mut String, item: &str) {
+    if !array.is_empty() { array.push(','); }
+    array.push_str(item);
+}
+
+struct Page {
+    offset: usize,
+    limit: usize,
+    total: usize,
+    items: String,
+}
+
+impl Page {
+    fn new(request: &Request<'_>) -> Self {
+        Page { offset: request.offset, limit: request.limit, total: 0, items: String::new() }
+    }
+
+    fn take(&mut self) -> bool {
+        self.total += 1;
+        self.offset < self.total && self.total <= self.offset + self.limit
+    }
+
+    fn push(&mut self, text: String) { append(&mut self.items, text.as_str()); }
+
+    fn json(self) -> String {
+        let next = self.offset + self.limit;
+        let more = self.total > next;
+        let next = if more { format!("{next}") } else { String::from("null") };
+        format!("\"total\":{},\"offset\":{},\"next_offset\":{next},\"truncated\":{more},\"results\":[{}]", self.total, self.offset, self.items)
+    }
+}
+
+impl View<'_> {
+    fn selected(&self, unit: usize) -> bool {
+        self.request.unit.is_none_or(|name| name == self.project.units[unit].name.as_str())
+    }
+
+    fn header(&self, unavailable: usize) -> String {
+        let mut checked = 0;
+        let mut failed = 0;
+        let mut blocked = 0;
+        for (i, u) in self.project.units.iter().enumerate() {
+            if !self.selected(i) { continue; }
+            if u.checked { checked += 1; } else if u.session.is_some() { failed += 1; } else { blocked += 1; }
+        }
+        let status = if blocked > 0 && checked + failed == 0 { "unavailable" }
+            else if failed + blocked + unavailable > 0 { "partial" } else { "checked" };
+        format!("\"snapshot\":\"{}\",\"basis\":\"disk\",\"status\":\"{status}\",\"coverage\":{{\"checked\":{checked},\"errors\":{failed},\"blocked\":{blocked},\"proofs\":\"unavailable\"}}", self.snapshot)
+    }
+
+    pub fn issue(&self, unit: usize, issue: &Issue) -> String {
+        let project = self.project;
+        let target = &project.units[unit];
+        let doc = &project.docs[issue.file];
+        let mut item = format!("{{\"unit\":{},\"file\":{},\"range\":{},\"severity\":\"error\",\"category\":\"{}\",\"message\":{}",
+            quote(target.name.as_str()), quote(relative(doc.path.as_str())), doc.range(issue.span), issue.category, quote(issue.message.as_str()));
+        if let Some(path) = &issue.missing {
+            write!(item, ",\"load_path\":{},\"location\":\"anchor\"", quote(relative(path.as_str()))).unwrap();
+        }
+        if let Some(d) = &issue.diagnostic {
+            if let Some(name) = d.name() { write!(item, ",\"name\":{}", quote(name)).unwrap(); }
+            match d.error() {
+                driver::Error::FieldLacksTrait(field) => {
+                    write!(item, ",\"owner\":{},\"field\":{},\"trait\":{}", quote(field.owner.as_str()),
+                        quote(field.name.as_str()), quote(field.trait_name.as_str())).unwrap();
+                }
+                driver::Error::MissingVariants { names, is_nested } => {
+                    write!(item, ",\"missing_variants\":{},\"nested\":{is_nested}", quote(names.as_str())).unwrap();
+                }
+                driver::Error::Unimplemented { captured: Some(name), .. } => {
+                    write!(item, ",\"captured\":{}", quote(name.as_str())).unwrap();
+                }
+                _ => {}
+            }
+            let mut imports = String::new();
+            for import in d.imports() { append(&mut imports, quote(import.as_str()).as_str()); }
+            let mut related = String::new();
+            for (reason, site) in [("borrow", d.error().borrow()), ("move", d.error().earlier_move()), ("value", d.error().lost())] {
+                if let Some(site) = site {
+                    let span = Span::from(0, site);
+                    if doc.text().get(span.start..span.end).is_some() {
+                        append(&mut related, format!("{{\"kind\":\"{reason}\",\"range\":{}}}", doc.range(span)).as_str());
+                    }
+                }
+            }
+            for &(module, at) in d.in_macros() {
+                if let Some(session) = &target.session && let Some(slot) = session.modules().iter().position(|m| m.id() == module) {
+                    let owner = &project.docs[target.files[slot]];
+                    let span = Span::from(0, at);
+                    if owner.text().get(span.start..span.end).is_some() {
+                        append(&mut related, format!("{{\"kind\":\"macro\",\"file\":{},\"range\":{}}}",
+                            quote(relative(owner.path.as_str())), owner.range(span)).as_str());
+                    }
+                }
+            }
+            write!(item, ",\"imports\":[{imports}],\"related\":[{related}]").unwrap();
+        }
+        item.push('}');
+        item
+    }
+
+    pub fn diagnostics(&self) -> Result<String, String> {
+        let mut page = Page::new(&self.request);
+        let mut found = self.request.file.is_none();
+        for (i, unit) in self.project.units.iter().enumerate() {
+            if !self.selected(i) { continue; }
+            if let Some(file) = self.request.file {
+                found |= unit.files.iter().any(|&f| relative(self.project.docs[f].path.as_str()) == file);
+            }
+            for issue in &unit.issues {
+                if let Some(file) = self.request.file && file != relative(self.project.docs[issue.file].path.as_str())
+                    && !issue.missing.as_ref().is_some_and(|p| relative(p.as_str()) == file) { continue; }
+                found = true;
+                if page.take() { page.push(self.issue(i, issue)); }
+            }
+        }
+        if !found { return Err(String::from("file is not in this compilation plan")); }
+        Ok(format!("{{{},\"position_encoding\":\"utf-16\",{}}}", self.header(0), page.json()))
+    }
+
+    pub fn id(&self, i: usize) -> String { format!("{}:{i}", self.snapshot) }
+
+    pub fn resolve(&self, catalog: &Catalog, target: &str, restrict: bool) -> Result<usize, String> {
+        if let Some((snapshot, ordinal)) = target.split_once(':') && !ordinal.contains(':') {
+            if snapshot != self.snapshot { return Err(format!("stale entity; current snapshot is {}", self.snapshot)); }
+            if let Ok(i) = ordinal.parse::<usize>() && let Some(e) = catalog.entities.get(i)
+                && (!restrict || self.selected(e.unit)) { return Ok(i); }
+            return Err(String::from("unknown entity id in this scope"));
+        }
+        let mut found = None;
+        for (i, e) in catalog.entities.iter().enumerate() {
+            if restrict && !self.selected(e.unit) { continue; }
+            if e.path.as_str() == target || e.name(self.project) == target {
+                if found.is_some() { return Err(format!("ambiguous target {target}; use an id from search")); }
+                found = Some(i);
+            }
+        }
+        found.ok_or_else(|| format!("no indexed declaration for {target}; check diagnostics and search scope"))
+    }
+
+    fn summary(&self, i: usize, entity: &Entity) -> String {
+        let doc = &self.project.docs[entity.file];
+        let name = entity.symbol.name;
+        format!("{{\"id\":\"{}\",\"name\":{},\"kind\":\"{}\",\"path\":{},\"unit\":{},\"file\":{},\"bytes\":[{},{}],\"evidence\":\"{}\"}}",
+            self.id(i), quote(entity.name(self.project)), entity.kind, quote(entity.path.as_str()),
+            quote(self.project.units[entity.unit].name.as_str()), quote(relative(doc.path.as_str())), name.start, name.end, entity.evidence)
+    }
+
+    fn relation(&self, catalog: &Catalog, from: usize, edge: &Edge, incoming: bool) -> String {
+        let source = &catalog.entities[from];
+        let mut result = format!("{{\"direction\":\"{}\",\"relation\":\"{}\",\"origin\":\"{}\",\"evidence\":\"{}\"",
+            if incoming { "incoming" } else { "outgoing" }, edge.role, edge.origin, edge.evidence(source));
+        if let Some(i) = if incoming { Some(from) } else { edge.to } {
+            write!(result, ",\"id\":\"{}\",\"path\":{}", self.id(i), quote(catalog.entities[i].path.as_str())).unwrap();
+        } else if let Some(cx) = source.context(self.project) {
+            let path = edge.external_path(cx.analysis).map_or_else(|| String::from("null"), |s| quote(s.as_str()));
+            write!(result, ",\"id\":null,\"path\":{path},\"source\":\"unavailable\"").unwrap();
+        }
+        if let Some(span) = edge.at {
+            let doc = &self.project.docs[source.file];
+            write!(result, ",\"file\":{},\"bytes\":[{},{}]", quote(relative(doc.path.as_str())), span.start, span.end).unwrap();
+            if let Some(ty) = edge.ty && let Some(cx) = source.context(self.project)
+                && let Some(Key::Item(owner)) = source.key
+                && let Some(body) = cx.source.bodies.iter().find(|b| b.id == owner)
+                && let Some(facts) = body.facts(cx.analysis, cx.doc, None) {
+                let types = facts.inference.lock().unwrap();
+                if let Some(ty) = typeck::name_of_type(cx.analysis.defs.items(), &types.inner, owner, ty) {
+                    write!(result, ",\"expression_type\":{}", quote(ty.as_str())).unwrap();
+                }
+            }
+        }
+        result.push('}');
+        result
+    }
+
+    fn search(&self, catalog: &Catalog) -> Result<String, String> {
+        let request = &self.request;
+        let mut page = Page::new(request);
+        let needle = request.query.to_ascii_lowercase();
+        let mut matches = Vec::new();
+        let mut unavailable_types = 0usize;
+        let mut seen = HashSet::new();
+        let mut candidate = |i: usize, site: Option<(usize, usize)>| {
+            let e = &catalog.entities[i];
+            if !self.selected(e.unit) || request.kind.is_some_and(|k| k != e.kind) { return; }
+            if let Some((from, at)) = site {
+                let edge = &catalog.outgoing(self.project, from).edges[at];
+                if request.relation.is_some_and(|role| role != edge.role) || !seen.insert(i) { return; }
+            }
+            let name = e.name(self.project);
+            let rank = if needle.is_empty() || name.eq_ignore_ascii_case(request.query) || e.path.as_str().eq_ignore_ascii_case(request.query) { 0 }
+                else if name.to_ascii_lowercase().as_str().contains(needle.as_str()) { 1 }
+                else if e.path.to_ascii_lowercase().as_str().contains(needle.as_str()) { 2 } else { return };
+            if request.returns.is_some() || request.accepts.is_some() {
+                if !matches!(e.kind, "method" | "function") { return; }
+                let types = e.context(self.project).and_then(|cx| crate::lookup::signature_types(cx, e.key?.item()?));
+                let Some(types) = types else { unavailable_types += 1; return };
+                if request.returns.is_some_and(|ret| types[0].as_str() != ret)
+                    || request.accepts.is_some_and(|arg| !types[1..].iter().any(|s| s.as_str() == arg)) { return; }
+            }
+            matches.push((rank, i, site));
+        };
+        let mut extra = format!("\"unresolved_units\":{}", catalog.unavailable);
+        if let Some(target) = request.related {
+            let root = self.resolve(catalog, target, false)?;
+            if request.outgoing {
+                for (at, edge) in catalog.outgoing(self.project, root).edges.iter().enumerate() {
+                    if let Some(to) = edge.to { candidate(to, Some((root, at))); }
+                }
+            } else {
+                for &(from, at) in catalog.incoming(self.project, root) { candidate(from, Some((from, at))); }
+            }
+            write!(extra, ",\"relations\":{}", self.coverage(catalog, root, !request.outgoing)).unwrap();
+        } else {
+            for i in 0..catalog.entities.len() { candidate(i, None); }
+        }
+        if request.returns.is_some() || request.accepts.is_some() {
+            write!(extra, ",\"unavailable_signatures\":{unavailable_types}").unwrap();
+        }
+        matches.sort_unstable_by_key(|m| (m.0, m.1));
+        for (_, i, site) in matches {
+            if !page.take() { continue; }
+            let mut summary = self.summary(i, &catalog.entities[i]);
+            if let Some((from, at)) = site {
+                let edge = &catalog.outgoing(self.project, from).edges[at];
+                summary.pop();
+                write!(summary, ",\"via\":{{\"relation\":\"{}\",\"origin\":\"{}\",\"evidence\":\"{}\"}}}}",
+                    edge.role, edge.origin, edge.evidence(&catalog.entities[from])).unwrap();
+            }
+            page.push(summary);
+        }
+        Ok(format!("{{{},{extra},{}}}", self.header(catalog.unavailable), page.json()))
+    }
+
+    pub fn coverage(&self, catalog: &Catalog, root: usize, reverse: bool) -> String {
+        let mut indirect = 0;
+        let mut deferred = 0;
+        let mut unmapped = 0;
+        let mut unavailable = 0;
+        let mut partial = 0;
+        let mut external = 0;
+        let mut without_path = 0;
+        let range = if reverse { 0..catalog.entities.len() } else { root..root + 1 };
+        for i in range {
+            let links = catalog.outgoing(self.project, i);
+            indirect += links.indirect;
+            deferred += links.deferred;
+            unmapped += links.unmapped;
+            without_path += links.without_path;
+            if links.body == "unavailable" && matches!(catalog.entities[i].kind, "function" | "method" | "constant" | "static") { unavailable += 1; }
+            if matches!(links.body, "partial" | "recovered") { partial += 1; }
+            external += links.edges.iter().filter(|edge| edge.to.is_none()).count();
+        }
+        let scope = if reverse { "workspace" } else { "target" };
+        format!("{{\"scope\":\"{scope}\",\"model\":\"direct_sites_and_signature_types\",\"indirect\":{indirect},\"deferred\":{deferred},\"unmapped\":{unmapped},\"unavailable_bodies\":{unavailable},\"partial_bodies\":{partial},\"without_source\":{external},\"without_path\":{without_path}}}")
+    }
+
+    fn inspect(&self, catalog: &Catalog, i: usize) -> String {
+        let entity = &catalog.entities[i];
+        let doc = &self.project.docs[entity.file];
+        let mut page = Page::new(&self.request);
+        let s = entity.symbol;
+        let mut info = format!("\"entity\":{},\"declaration\":{},\"extent\":[{},{}]",
+            self.summary(i, entity), quote(doc.slice(s.detail)), s.extent.start, s.extent.end);
+        if let Some(path) = entity.compiler_path(self.project) {
+            write!(info, ",\"compiler_path\":{}", quote(path)).unwrap();
+        }
+        if let Some(cx) = entity.context(self.project) && let Some(Key::Item(id)) = entity.key
+            && let Some((label, _)) = crate::lookup::signature(cx, id) {
+            write!(info, ",\"signature\":{}", quote(label.as_str())).unwrap();
+        }
+        if let Some(parent) = entity.parent { write!(info, ",\"parent\":\"{}\"", self.id(parent)).unwrap(); }
+        for &child in &entity.members {
+            if page.take() { page.push(format!("{{\"member\":{}}}", self.summary(child, &catalog.entities[child]))); }
+        }
+        let links = catalog.outgoing(self.project, i);
+        for edge in &links.edges {
+            if page.take() { page.push(self.relation(catalog, i, edge, false)); }
+        }
+        let incoming = catalog.incoming(self.project, i);
+        for &(from, at) in incoming {
+            if page.take() { page.push(self.relation(catalog, from, &catalog.outgoing(self.project, from).edges[at], true)); }
+        }
+        format!("{{{},{info},\"body\":\"{}\",\"relations\":{},\"incoming\":{},\"outgoing\":{},{}}}",
+            self.header(catalog.unavailable), links.body, self.coverage(catalog, i, true), incoming.len(), links.edges.len(), page.json())
+    }
+
+    pub fn answer(&self, catalog: &Catalog) -> Result<String, String> {
+        if self.request.op == "search" { return self.search(catalog); }
+        let Some(target) = self.request.target else { return Err(String::from("missing target")) };
+        let index = self.resolve(catalog, target, true)?;
+        match self.request.op {
+            "inspect" if self.request.sites => Ok(format!("{{{},\"entity\":{},\"sites\":{}}}",
+                self.header(catalog.unavailable), self.summary(index, &catalog.entities[index]),
+                crate::edit_sites::inspect(self, catalog, index))),
+            "inspect" => Ok(self.inspect(catalog, index)),
+            "impact" => Ok(crate::impact::run(self.project, catalog, self.snapshot, index,
+                self.request.depth, self.request.limit, self.request.offset)),
+            "context" => self.context(catalog, index),
+            _ => Err(String::from("unknown operation")),
+        }
+    }
+}

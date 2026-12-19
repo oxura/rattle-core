@@ -1,0 +1,291 @@
+#![dialect(Rust)]
+
+use crate::catalog::{Catalog, Entity};
+use crate::json::quote;
+use crate::preview::Changes;
+use crate::project::{Project, Unit};
+use crate::response::{View, relative};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+mod sites;
+
+// Pagination bounds the explanation, never the comparison or its verdict.
+struct Report {
+    offset: usize,
+    limit: usize,
+    total: usize,
+    items: String,
+    errors_before: usize,
+    errors_after: usize,
+    added: usize,
+    removed: usize,
+    obscured: usize,
+    interfaces: usize,
+    unknown_interfaces: usize,
+    contracts: usize,
+    unknown_contracts: bool,
+    dependencies_added: usize,
+    dependencies_removed: usize,
+    resolutions: usize,
+    types: usize,
+    unmatched: usize,
+    partial: usize,
+    indirect: usize,
+}
+
+impl Report {
+    fn take(&mut self) -> bool {
+        self.total += 1;
+        self.total > self.offset && self.total <= self.offset + self.limit
+    }
+
+    fn push(&mut self, kind: &str, evidence: &str, fields: String) {
+        if !self.items.is_empty() { self.items.push(','); }
+        write!(self.items, "{{\"kind\":\"{kind}\",\"evidence\":\"{evidence}\",{fields}}}").unwrap();
+    }
+
+    fn finish(self) -> String {
+        let status = if self.contracts > 0 { "protected" }
+            else if self.errors_after > 0 { "errors" }
+            else if self.unknown_contracts || self.unknown_interfaces != 0 { "incomplete" } else { "checked" };
+        let contracts = if self.contracts > 0 { "changed" } else if self.unknown_contracts { "unavailable" } else { "unchanged" };
+        let next = self.offset + self.limit;
+        let next = if next < self.total { format!("{next}") } else { String::from("null") };
+        format!(concat!(
+            "\"status\":\"{}\",\"contracts\":{{\"written\":\"{}\",\"changed_files\":{}}},",
+            "\"diagnostics\":{{\"before\":{},\"after\":{},\"added\":{},\"removed\":{},\"not_observed\":{}}},",
+            "\"interfaces\":{{\"changed\":{},\"unavailable\":{}}},",
+            "\"dependencies\":{{\"added\":{},\"removed\":{}}},\"resolution_changes\":{},",
+            "\"type_display_changes\":{},\"partial_comparisons\":{},\"indirect_sites\":{},\"unmatched_sites\":{},",
+            "\"total\":{},\"offset\":{},\"next_offset\":{},\"events\":[{}]"),
+            status, contracts, self.contracts, self.errors_before, self.errors_after, self.added, self.removed,
+            self.obscured, self.interfaces, self.unknown_interfaces, self.dependencies_added, self.dependencies_removed,
+            self.resolutions, self.types, self.partial, self.indirect, self.unmatched, self.total, self.offset, next, self.items)
+    }
+}
+
+fn diagnostics(old: &View<'_>, new: &View<'_>, changes: &Changes, i: usize, report: &mut Report) {
+    let a = &old.project.units[i];
+    let b = &new.project.units[i];
+    report.errors_before += a.issues.len();
+    report.errors_after += b.issues.len();
+    let mut matched = vec![false; b.issues.len()];
+    let mut current = HashMap::new();
+    for (j, issue) in b.issues.iter().enumerate() {
+        current.insert((new.project.docs[issue.file].path.as_str(), issue.span, issue.category, issue.message.as_str()), j);
+    }
+    let incomplete = b.session.is_none() || b.issues.iter().any(|it| matches!(it.category, "syntax" | "resolve"));
+    for issue in &a.issues {
+        let path = old.project.docs[issue.file].path.as_str();
+        let expected = changes.map(issue.file, issue.span).unwrap_or(issue.span);
+        if let Some(j) = current.remove(&(path, expected, issue.category, issue.message.as_str())) {
+            matched[j] = true;
+            continue;
+        }
+        // A failed load or an earlier compiler error can mask a bad body.
+        // Disappearance from the diagnostic stream alone is not a fix.
+        let hidden = incomplete && !matches!(issue.category, "load" | "dependency" | "syntax" | "resolve");
+        if hidden { report.obscured += 1; } else { report.removed += 1; }
+        if report.take() {
+            report.push(if hidden { "diagnostic_not_observed" } else { "diagnostic_removed" },
+                if hidden { "unavailable" } else { "compiler" }, format!("\"before\":{}", old.issue(i, issue)));
+        }
+    }
+    for (j, issue) in b.issues.iter().enumerate() {
+        if !matched[j] {
+            report.added += 1;
+            if report.take() { report.push("diagnostic_added", "compiler", format!("\"after\":{}", new.issue(i, issue))); }
+        }
+    }
+}
+
+fn interface(before: &Unit, after: &Unit, report: &mut Report) -> bool {
+    let (Some(a), Some(b)) = (&before.export, &after.export) else {
+        report.unknown_interfaces += 1;
+        if report.take() {
+            report.push("interface_unavailable", "unavailable", format!("\"unit\":{},\"before\":{},\"after\":{}",
+                quote(before.name.as_str()), before.export.is_some(), after.export.is_some()));
+        }
+        return true;
+    };
+    if a.is_shared_with(b) || a.is_same(b) { return false; }
+    report.interfaces += 1;
+    // is_same also compares public bindings, macros and settings. A re-export
+    // can change the interface even when every item below is identical.
+    if report.take() {
+        report.push("interface_changed", "compiler", format!("\"unit\":{},\"root\":{}",
+            quote(before.name.as_str()), quote(relative(before.root.as_str()))));
+    }
+    for item in a.items() {
+        let kind = match b.ids().binary_search(&item.id()) {
+            Ok(j) if item.is_same(&b.items()[j]) => continue,
+            Ok(_) => "export_changed",
+            Err(_) => "export_removed",
+        };
+        if report.take() { report.push(kind, "compiler", format!("\"unit\":{},\"path\":{}", quote(before.name.as_str()), quote(item.path().as_str()))); }
+    }
+    for item in b.items() {
+        if a.ids().binary_search(&item.id()).is_err() && report.take() {
+            report.push("export_added", "compiler", format!("\"unit\":{},\"path\":{}", quote(before.name.as_str()), quote(item.path().as_str())));
+        }
+    }
+    true
+}
+
+// Compare the actual include_str! reads, not guesses from the source text
+// or the driver's unsuccessful probes for alternative module filenames.
+fn includes(session: &driver::Session) -> Vec<(&str, &str)> {
+    let mut inputs = Vec::new();
+    for module in session.modules() {
+        for path in module.included_paths() { inputs.push((module.path(), path.as_str())); }
+    }
+    inputs.sort_unstable();
+    inputs.dedup();
+    inputs
+}
+
+fn included_inputs(before: &Unit, after: &Unit, report: &mut Report) {
+    let (Some(left), Some(right)) = (&before.session, &after.session) else { return };
+    let a = includes(left);
+    let b = includes(right);
+    for (list, other, added) in [(&a, &b, false), (&b, &a, true)] {
+        for &(file, input) in list {
+            if other.binary_search(&(file, input)).is_ok() { continue; }
+            let kind = if added { report.dependencies_added += 1; "dependency_added" }
+                else { report.dependencies_removed += 1; "dependency_removed" };
+            if report.take() {
+                report.push(kind, "compiler", format!("\"unit\":{},\"file\":{},\"relation\":\"includes\",\"target\":{}",
+                    quote(before.name.as_str()), quote(relative(file)), quote(relative(input))));
+            }
+        }
+    }
+}
+fn modules(old: &Project, new: &Project, i: usize, report: &mut Report) {
+    let before = &old.units[i];
+    let after = &new.units[i];
+    let complete = before.session.is_some() && after.session.is_some();
+    if !complete { report.unknown_contracts = true; }
+    let mut remaining = HashMap::new();
+    for &file in &after.files { remaining.insert(&new.docs[file].path, file); }
+    for &file in &before.files {
+        let a = &old.docs[file];
+        let changed = if let Some(other) = remaining.remove(&a.path) {
+            let b = &new.docs[other];
+            if a.text() == b.text() { continue; }
+            if a.index.contracts_unknown || b.index.contracts_unknown { report.unknown_contracts = true; }
+            !crate::specs::same(a, b)
+        } else {
+            if !complete { continue; }
+            report.unknown_contracts |= a.index.contracts_unknown;
+            if report.take() { report.push("module_removed", "compiler", format!("\"unit\":{},\"file\":{}", quote(before.name.as_str()), quote(relative(a.path.as_str())))); }
+            !a.index.protected.is_empty()
+        };
+        if changed {
+            report.contracts += 1;
+            if report.take() { report.push("contract_changed", "source", format!("\"unit\":{},\"file\":{}", quote(before.name.as_str()), quote(relative(a.path.as_str())))); }
+        }
+    }
+    if !complete { return; }
+    for &file in &after.files {
+        let b = &new.docs[file];
+        if !remaining.contains_key(&b.path) { continue; }
+        report.unknown_contracts |= b.index.contracts_unknown;
+        if report.take() { report.push("module_added", "compiler", format!("\"unit\":{},\"file\":{}", quote(after.name.as_str()), quote(relative(b.path.as_str())))); }
+        if !b.index.protected.is_empty() {
+            report.contracts += 1;
+            if report.take() { report.push("contract_changed", "source", format!("\"unit\":{},\"file\":{}", quote(after.name.as_str()), quote(relative(b.path.as_str())))); }
+        }
+    }
+}
+
+fn identity<'a>(project: &'a Project, entity: &'a Entity) -> (usize, &'static str, &'a str) {
+    (entity.unit, entity.kind, entity.compiler_path(project).unwrap_or(entity.path.as_str()))
+}
+
+fn declarations(old: &Project, before: &Catalog, new: &Project, after: &Catalog,
+    changes: &Changes, affected: &[bool], report: &mut Report) {
+    let mut next = HashMap::new();
+    for (i, e) in after.entities.iter().enumerate() {
+        if !affected[e.unit] { continue; }
+        let key = identity(new, e);
+        if next.insert(key, Some(i)).is_some() { next.insert(key, None); }
+    }
+    let mut unique = std::collections::HashSet::new();
+    for e in &before.entities {
+        if !affected[e.unit] { continue; }
+        let key = identity(old, e);
+        if !unique.insert(key) { next.insert(key, None); }
+    }
+    let mut matched = vec![false; after.entities.len()];
+    for (i, a) in before.entities.iter().enumerate() {
+        if !affected[a.unit] { continue; }
+        let key = identity(old, a);
+        let Some(&found) = next.get(&key) else {
+            if new.units[a.unit].checked && old.units[a.unit].checked {
+                if report.take() { report.push("declaration_removed", "source", format!("\"path\":{}", quote(a.path.as_str()))); }
+                sites::one_side(old, before, i, false, report);
+            } else { report.partial += 1; }
+            continue;
+        };
+        let Some(j) = found else { report.partial += 1; continue };
+        if matched[j] { report.partial += 1; continue; }
+        matched[j] = true;
+        let b = &after.entities[j];
+        let left = &old.docs[a.file];
+        let right = &new.docs[b.file];
+        if left.slice(a.symbol.detail) != right.slice(b.symbol.detail) {
+            if report.take() { report.push("declaration_changed", "source", format!("\"path\":{},\"before\":{},\"after\":{}",
+                quote(a.path.as_str()), quote(left.slice(a.symbol.detail)), quote(right.slice(b.symbol.detail)))); }
+        } else if matches!(a.kind, "function" | "method") && left.slice(a.symbol.extent) != right.slice(b.symbol.extent) && report.take() {
+            report.push("body_changed", "source", format!("\"path\":{}", quote(a.path.as_str())));
+        }
+        if a.key.is_none() && b.key.is_none() {
+            if matches!(a.kind, "function" | "method" | "constant" | "static") { report.partial += 1; }
+            continue;
+        }
+        sites::compare(old, before, i, new, after, j, changes, report);
+    }
+    for (i, e) in after.entities.iter().enumerate() {
+        if !affected[e.unit] || matched[i] || next.get(&identity(new, e)) != Some(&Some(i)) { continue; }
+        if old.units[e.unit].checked && new.units[e.unit].checked {
+            if report.take() { report.push("declaration_added", "source", format!("\"path\":{}", quote(e.path.as_str()))); }
+            sites::one_side(new, after, i, true, report);
+        } else { report.partial += 1; }
+    }
+}
+
+// Decisions are computed from the complete comparison, never from its page.
+pub struct Comparison {
+    pub fields: String,
+    pub preserved: bool,
+    pub same_api: bool,
+    pub dependencies_added: usize,
+    pub incomplete_graph: bool,
+}
+
+pub fn compare(base: &View<'_>, before: &Catalog, new: &Project, after: &Catalog, changes: &Changes) -> Comparison {
+    let old = base.project;
+    let next = View { project: new, request: base.request, snapshot: base.snapshot };
+    let mut result = Report { offset: base.request.offset, limit: base.request.limit, total: 0, items: String::new(),
+        errors_before: 0, errors_after: 0, added: 0, removed: 0, obscured: 0,
+        interfaces: 0, unknown_interfaces: 0, contracts: 0, unknown_contracts: false,
+        dependencies_added: 0, dependencies_removed: 0, resolutions: 0, types: 0, partial: 0, indirect: 0, unmatched: 0 };
+    let mut affected = vec![false; old.units.len()];
+    for i in 0..old.units.len() {
+        diagnostics(base, &next, changes, i, &mut result);
+        modules(old, new, i, &mut result);
+        let unit = &old.units[i];
+        included_inputs(unit, &new.units[i], &mut result);
+        affected[i] = interface(unit, &new.units[i], &mut result)
+            || unit.files.iter().any(|&f| changes.edited(f)) || unit.deps.iter().any(|&dep| affected[dep]);
+    }
+    declarations(old, before, new, after, changes, &affected, &mut result);
+    Comparison {
+        preserved: result.contracts == 0 && !result.unknown_contracts,
+        same_api: result.interfaces == 0 && result.unknown_interfaces == 0,
+        dependencies_added: result.dependencies_added,
+        incomplete_graph: result.indirect != 0 || result.partial != 0 || before.unavailable != 0 || after.unavailable != 0,
+        fields: result.finish(),
+    }
+}

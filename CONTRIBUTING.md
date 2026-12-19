@@ -1,0 +1,37 @@
+# Contributing
+
+Start with the [build instructions](docs/installation.md) and [architecture](docs/architecture.md). Before proposing a new public tool, describe the task that cannot be expressed through the current [agent interface](docs/agents.md).
+
+## Reporting a bug
+
+Include the client and protocol, Linux distribution, Python and bubblewrap versions, project layout, the smallest reproducer you can share, and the expected and actual results. For stale data, specify disk versus unsaved text and the order of requests. Remove private paths, code and credentials. Use the [security policy](SECURITY.md) for vulnerabilities.
+
+## Preparing a patch
+
+Keep semantic decisions in Rattle. Prefer upstream compiler facts over spelling matches; label missing evidence rather than implying a negative result. Keep the Python launcher and proof host limited to integration and isolation. A change to snapshot identity, diagnostics, edit preconditions or verification must describe what it invalidates.
+
+From the repository root, rebuild and run the affected suites. The base integration checks use no proof cache:
+
+```sh
+./dev.py build
+./dev.py diagnostics --workspace .
+for suite in stdio project intellisense agents changes client; do
+  python3 "tests/$suite.py" ./dev.py || exit 1
+done
+python3 examples/warehouse/demo.py
+```
+
+For changes to verification, edit plans or proof inputs, also run:
+
+```sh
+./setup-proof.sh
+python3 tests/verification.py ./dev.py
+python3 tests/edit.py ./dev.py
+python3 examples/warehouse/demo.py --verify
+```
+
+`tests/proof_pair.sh` exercises the compiler outside the server against two bodies and an unchanged contract. It prepares a separate temporary proof environment. These checks use real upstream executables, not simulated verdicts.
+
+Use a focused regression case for a user-visible bug. Include negative cases, commands and results in the pull request. Update affected examples and public documentation. Do not submit toolchain files, caches, generated binaries, proof inputs or private logs.
+
+By contributing, you agree that your contribution is licensed under [Apache-2.0](LICENSE). Preserve third-party notices and identify the source and any modifications when adapting existing code.

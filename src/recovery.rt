@@ -1,0 +1,126 @@
+#![dialect(Rust)]
+
+use crate::model::{Document, Span};
+use syntax::TokenKind as K;
+
+// Only a scratch parse sees these edits. Positions before the incomplete
+// token remain byte-for-byte identical to the client's revision.
+pub fn repair(doc: &Document, unit: &crate::project::Unit, file: usize) -> Option<String> {
+    let text = doc.text();
+    if doc.index.errors.is_empty() && !unit.has_error(file, 0, text.len()) { return None; }
+    let mut bytes = text.as_bytes().to_vec();
+    let mut stack = Vec::new();
+    let mut offset = 0;
+    let mut cut = text.len();
+    let mut binding = None;
+    let mut public = None;
+    let mut root_import = false;
+    while offset < text.len() {
+        let at = offset + syntax::trivia_len(&text.as_bytes()[offset..]);
+        if at == text.len() { break; }
+        let (kind, len) = syntax::first_token(&text.as_bytes()[at..]);
+        offset = at + len;
+        if kind == K::Use {
+            let mut end = offset;
+            let mut last = kind;
+            while let (next, Some((token, word))) = syntax::token_after(text, end) {
+                if matches!(token, K::Fn | K::Mod | K::Use | K::Pub | K::Struct | K::Impl | K::Const | K::Enum) { break; }
+                end = next + word.len();
+                last = token;
+                if token == K::Semicolon { break; }
+            }
+            if last != K::Semicolon || text[at..end-1].trim_end().ends_with("::") || unit.has_error(file, at, end) {
+                root_import |= stack.is_empty();
+                bytes[public.unwrap_or(at)..end].fill(b' ');
+                offset = end;
+                public = None;
+                continue;
+            }
+        }
+        public = (kind == K::Pub).then_some(at);
+        let next = syntax::kind_after(text.as_bytes(), offset).1.map_or(K::End, |x| x.0);
+        // `use a::{b, c}` and `let v = { ... }` are complete, even
+        // when an unrelated expression in the same file is not.
+        let boundary = matches!(next, K::Semicolon | K::Comma | K::CloseParen | K::CloseBrace | K::CloseBracket | K::End | K::Let)
+            || (kind == K::Dot && next == K::OpenBrace);
+        match kind {
+            K::Let => binding = Some(stack.len()),
+            K::OpenBrace => stack.push(b'}'),
+            K::OpenBracket => stack.push(b']'),
+            K::OpenParen => stack.push(b')'),
+            K::CloseBrace | K::CloseBracket | K::CloseParen => {
+                if stack.last() != Some(&bytes[at]) { cut = at; break; }
+                stack.pop();
+            }
+            K::Dot | K::ColonColon | K::Eq if boundary => {
+                bytes[at..offset].fill(b' ');
+                if next == K::Let || (binding == Some(stack.len()) && matches!(next, K::CloseBrace | K::End)) {
+                    bytes[at] = b';';
+                    binding = None;
+                }
+            }
+            K::Identifier if (next == K::Let || (next == K::CloseBrace && binding == Some(stack.len())))
+                && bytes.get(offset).is_some_and(|b| b.is_ascii_whitespace()) => {
+                bytes[offset] = b';';
+                binding = None;
+            }
+            K::Semicolon if stack.last() == Some(&b')') && unit.has_error(file, at, offset) => { cut = at; break; }
+            K::Semicolon if binding == Some(stack.len()) => binding = None,
+            _ => {}
+        }
+    }
+    bytes.truncate(cut);
+    if !stack.is_empty() {
+        if text[0..cut].rsplit_once('\n').map_or(&text[0..cut], |x| x.1).contains("//") { bytes.push(b'\n'); }
+        while let Some(close) = stack.pop() {
+            if binding == Some(stack.len() + 1) && close == b'}' { bytes.push(b';'); }
+            bytes.push(close);
+        }
+    }
+    // BodyScope requires an item in the *same* module. In an imports-only
+    // file an anonymous constant gives us that scope without introducing
+    // a visible name or shifting a single client position.
+    if root_import && !doc.index.symbols.iter().any(|s| s.scope.start == 0 && matches!(s.kind, 5 | 10 | 11 | 12 | 14 | 23)) {
+        bytes.extend_from_slice(b"\nconst _: () = ();");
+    }
+    if bytes.as_slice() == text.as_bytes() { return None; }
+    String::from_utf8(bytes).ok()
+}
+
+// Classify the insertion point with the Rattle lexer, never by searching for
+// comment markers inside string literals or vice versa.
+pub fn in_code(text: &str, pos: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < pos {
+        if bytes[at].is_ascii_whitespace() { at += 1; continue; }
+        if bytes[at..].starts_with(b"//") {
+            let n = bytes[at..].iter().position(|&b| b == b'\n').unwrap_or(bytes.len() - at);
+            if at + n >= pos { return false; }
+            at += n;
+            continue;
+        }
+        if bytes[at..].starts_with(b"/*") {
+            let mut depth = 1usize;
+            at += 2;
+            while at < bytes.len() && depth != 0 {
+                if bytes[at..].starts_with(b"/*") { depth += 1; at += 2; }
+                else if bytes[at..].starts_with(b"*/") { depth -= 1; at += 2; }
+                else { at += 1; }
+            }
+            if depth != 0 || at > pos { return false; }
+            continue;
+        }
+        let (kind, len) = syntax::first_token(&bytes[at..]);
+        if len == 0 { return false; }
+        if (kind == K::Quoted && at + len > pos) || (kind == K::Unknown && bytes[at] == b'"') { return false; }
+        at += len;
+    }
+    true
+}
+
+pub fn prefix(text: &str, pos: usize) -> Span {
+    let mut start = pos;
+    while start > 0 && syntax::is_word(text.as_bytes()[start - 1]) { start -= 1; }
+    Span { start, end: pos }
+}

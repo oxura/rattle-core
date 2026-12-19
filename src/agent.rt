@@ -1,0 +1,219 @@
+#![dialect(Rust)]
+
+use crate::catalog::Catalog;
+use crate::json::Value;
+use crate::project::Project;
+use crate::response::View;
+use crate::workspace::Overlay;
+use std::cell::OnceCell;
+
+// An agent session is bound to a read-only launch plan, not to an editor's
+// didOpen stream. A build configuration change requires a new sandbox.
+pub struct State {
+    pub plan: String,
+    pub manifests: Vec<(String, String)>,
+    plain: bool,
+    pub packages: Vec<String>,
+    pub proof_plan: Vec<crate::proof::Plan>,
+    pub specs: crate::specs::Inventory,
+    snapshot: String,
+    catalog: OnceCell<Catalog>,
+    // One speculative compiler cache, never a stack of alternative programs.
+    scratch: Option<Box<Project>>,
+}
+
+impl State {
+    pub fn new(plan: &mut Value) -> Option<Self> {
+        let mut manifests = Vec::new();
+        let Value::Array(inputs) = plan.take("manifests")? else { return None };
+        for mut input in inputs {
+            let path = input.take_string("path")?;
+            manifests.push((format!("/workspace/{path}"), input.take_string("text")?));
+        }
+        let mut packages = Vec::new();
+        let mut proof_plan = Vec::new();
+        for unit in plan.get("crates")?.array()? {
+            let package = unit.get("package").and_then(Value::string).unwrap_or("");
+            proof_plan.push(crate::proof::Plan::new(unit, package));
+            let path = if package.is_empty() { String::from("/workspace") } else { format!("/workspace/{package}") };
+            if !packages.contains(&path) { packages.push(path); }
+        }
+        Some(State { plan: plan.take_string("fingerprint")?, manifests,
+            plain: matches!(plan.get("plain"), Some(Value::Bool(true))),
+            packages, proof_plan, specs: crate::specs::Inventory { stamp: 0, files: 0 },
+            snapshot: String::new(), catalog: OnceCell::new(), scratch: None })
+    }
+
+    fn current(&self, project: &Project) -> Result<bool, String> {
+        let disk = Overlay::new(&[]);
+        for (path, text) in &self.manifests {
+            if !disk.matches(path.as_str(), text.as_str()) {
+                return Err(String::from("project configuration changed; restart with a fresh build plan"));
+            }
+        }
+        if self.plain {
+            for path in ["/workspace/BUILD.bazel", "/workspace/src/lib.rt", "/workspace/lib.rt",
+                         "/workspace/src/main.rt", "/workspace/main.rt"] {
+                if !project.units.iter().any(|u| u.root.as_str() == path)
+                    && std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+                    return Err(String::from("workspace roots changed; restart with a fresh build plan"));
+                }
+            }
+        }
+        Ok(!self.snapshot.is_empty() && project.units.iter().all(|u| u.inputs_current(&disk)))
+    }
+}
+
+fn synchronize(project: &mut Project) -> Result<bool, String> {
+    let Some(state) = project.agent.as_ref() else { return Err(String::from("missing agent plan")) };
+    let unchanged = state.current(project)?;
+    let specs = crate::specs::inventory(&state.packages)?;
+    if unchanged && specs == state.specs { return Ok(false); }
+    // A change in a spec invalidates addresses but not the Rattle type cache.
+    if !unchanged {
+        project.refresh_tracked(Vec::new())?;
+    }
+    let state = project.agent.as_mut().unwrap();
+    state.specs = specs;
+    let mut hash = base::hash_with(specs.stamp, state.plan.as_bytes());
+    for unit in &project.units {
+        for r in &unit.reads {
+            hash = base::hash_with(hash, r.path.as_bytes());
+            hash = base::hash_with(hash, &r.stamp.to_le_bytes());
+        }
+    }
+    state.snapshot = format!("{hash:016x}");
+    if !unchanged { state.catalog = OnceCell::new(); }
+    Ok(true)
+}
+
+#[derive(Clone, Copy)]
+pub struct Request<'a> {
+    pub op: &'a str,
+    pub unit: Option<&'a str>,
+    pub file: Option<&'a str>,
+    pub target: Option<&'a str>,
+    pub query: &'a str,
+    pub kind: Option<&'a str>,
+    pub related: Option<&'a str>,
+    pub returns: Option<&'a str>,
+    pub accepts: Option<&'a str>,
+    pub relation: Option<&'a str>,
+    pub outgoing: bool,
+    pub sites: bool,
+    pub intent: &'a str,
+    pub budget: usize,
+    pub depth: usize,
+    pub offset: usize,
+    pub limit: usize,
+    snapshot: Option<&'a str>,
+}
+
+fn number(params: &Value, field: &str, default: usize, min: i64, max: i64) -> Result<usize, String> {
+    let Some(value) = params.get(field) else { return Ok(default) };
+    match value.integer() {
+        Some(n) if n >= min && n <= max => Ok(n as usize),
+        _ => Err(format!("expected integer {field} in {min}..{max}")),
+    }
+}
+
+impl<'a> Request<'a> {
+    fn parse(op: &'a str, params: &'a Value) -> Result<Self, String> {
+        let Value::Object(fields) = params else { return Err(String::from("expected an object")) };
+        let proving = matches!(op, "verify" | "proof");
+        for (i, (field, value)) in fields.iter().enumerate() {
+            if fields[..i].iter().any(|entry| entry.0 == *field) { return Err(format!("duplicate {field}")); }
+            let key = field.as_str();
+            let allowed = match key {
+                "snapshot" => true,
+                "unit" => !matches!(op, "preview" | "edit"),
+                "sites" => op == "inspect",
+                "changes" | "constraints" | "plan_id" => op == "edit",
+                "edits" | "alternatives" => op == "preview" || proving,
+                "candidate" | "proofs" => proving,
+                "depth" => op == "impact",
+                "limit" | "offset" => !matches!(op, "context" | "edit"),
+                "file" => op == "diagnostics",
+                "target" => matches!(op, "context" | "inspect" | "impact" | "proof"),
+                "intent" | "max_bytes" => op == "context",
+                "kind" | "query" | "related" | "direction" | "relation" | "returns" | "accepts" => op == "search",
+                _ => false,
+            };
+            if !allowed { return Err(format!("unknown {op} argument: {field}")); }
+            if key == "sites" && !matches!(value, Value::Bool(_)) { return Err(String::from("expected boolean sites")); }
+            if !matches!(key, "limit" | "offset" | "max_bytes" | "depth" | "edits" | "alternatives" | "proofs" | "sites" | "changes" | "constraints")
+                && !value.string().is_some_and(|s| !s.is_empty() || key == "query") {
+                return Err(format!("expected string {field}"));
+            }
+        }
+        let text = |key: &str| params.get(key).and_then(|v| v.string());
+        let target = text("target");
+        if matches!(op, "inspect" | "context" | "impact") && target.is_none() { return Err(String::from("missing target")); }
+        if (matches!(op, "preview" | "edit") || (proving && ["edits", "alternatives", "proofs", "candidate"].iter().any(|k| params.get(k).is_some())))
+            && text("snapshot").is_none() {
+            return Err(format!("{op} requires a snapshot from an earlier query"));
+        }
+        let related = text("related");
+        let relation = text("relation");
+        let direction = text("direction");
+        if related.is_none() && (direction.is_some() || relation.is_some()) {
+            return Err(String::from("direction and relation require related"));
+        }
+        if let Some(role) = relation && !matches!(role, "calls" | "dispatches" | "uses_type" | "constructs"
+            | "borrows" | "writes" | "reads" | "references") { return Err(String::from("unknown relation")); }
+        if let Some(dir) = direction && !matches!(dir, "incoming" | "outgoing") { return Err(String::from("unknown direction")); }
+        let kind = text("kind");
+        if let Some(k) = kind && !matches!(k, "function" | "method" | "struct" | "enum" | "trait" | "variant"
+            | "module" | "constant" | "static" | "macro" | "type" | "field" | "ghost") { return Err(String::from("unknown kind")); }
+        let intent = text("intent").unwrap_or("understand");
+        if !matches!(intent, "understand" | "implement" | "debug" | "review") { return Err(String::from("unknown intent")); }
+        Ok(Request { op, unit: text("unit"), file: text("file"), target, query: text("query").unwrap_or(""),
+            kind, related, relation, outgoing: direction == Some("outgoing"), sites: matches!(params.get("sites"), Some(Value::Bool(true))),
+            intent, snapshot: text("snapshot"),
+            returns: text("returns"), accepts: text("accepts"),
+            budget: number(params, "max_bytes", 8192, 512, 1048576)?,
+            depth: number(params, "depth", 3, 1, 16)?,
+            offset: number(params, "offset", 0, 0, i64::MAX)?, limit: number(params, "limit", 30, 1, 200)? })
+    }
+}
+
+pub fn query(project: &mut Project, op: &str, params: &Value) -> Result<String, String> {
+    let request = Request::parse(op, params)?;
+    let reloaded = synchronize(project)?;
+    let proving = matches!(op, "verify" | "proof");
+    let branch_needed = matches!(op, "preview" | "edit") || (proving && (params.get("edits").is_some() || params.get("alternatives").is_some()));
+    let snapshot = project.agent.as_ref().unwrap().snapshot.as_str();
+    if request.snapshot.is_some_and(|wanted| wanted != snapshot) {
+        return Err(format!("stale snapshot; current snapshot is {snapshot}"));
+    }
+    if let Some(name) = request.unit && !project.units.iter().any(|unit| unit.name.as_str() == name) {
+        return Err(format!("unknown unit: {name}"));
+    }
+    let mut scratch = if branch_needed { project.agent.as_mut().unwrap().scratch.take() } else { None };
+    let state = project.agent.as_ref().unwrap();
+    let read_disk = reloaded || proving || branch_needed || op == "impact" || (op != "diagnostics" && state.catalog.get().is_none());
+    let snapshot = state.snapshot.as_str();
+    let view = View { project, snapshot, request };
+    let answer = if op == "diagnostics" {
+        view.diagnostics()
+    } else {
+        let catalog = match state.catalog.get() {
+            Some(catalog) => catalog,
+            None => state.catalog.get_or_insert(Catalog::build(project)),
+        };
+        if branch_needed || proving {
+            if branch_needed && scratch.is_none() { scratch = Some(Box::new(project.branch())); }
+            if op == "edit" {
+                crate::edit::run(&view, catalog, params, state, scratch.as_deref_mut().unwrap())
+            } else { crate::preview::run(&view, catalog, params, state, scratch.as_deref_mut()) }
+        } else { view.answer(catalog) }
+    };
+    // A compiler preview may have read from disk while another agent wrote
+    // a dependency. Discard the entire result rather than mixing revisions.
+    if read_disk && (!state.current(project)? || crate::specs::inventory(&state.packages)? != state.specs) {
+        project.agent.as_mut().unwrap().snapshot.clear();
+        return Err(String::from("workspace changed during analysis; retry against a new snapshot"));
+    }
+    if branch_needed && answer.is_ok() { project.agent.as_mut().unwrap().scratch = scratch; }
+    answer
+}

@@ -1,0 +1,9 @@
+/.toolchain/
+/build/
+/dist/
+__pycache__/
+*.py[cod]
+/.env
+/.venv/
+/source.tar.gz
+/checked.tar.gz

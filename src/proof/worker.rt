@@ -1,0 +1,135 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value, quote};
+use crate::proof_goals;
+use std::fmt::Write as FormatWrite;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+
+// One connection owns one private input tree and one initially empty output
+// tree. The launcher never receives a shell command or opens a project path.
+pub struct Worker {
+    socket: BufReader<UnixStream>,
+    metrics: bool,
+    pub environment: String,
+    pub inputs: String,
+    pub stages: String,
+}
+
+fn invalid() -> String { String::from("invalid proof worker response") }
+
+fn digest(value: &str) -> bool { value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) }
+
+impl Worker {
+    pub fn connect() -> Result<Worker, String> {
+        let stream = UnixStream::connect("/proof.sock").map_err(|_| String::from("local worker unavailable"))?;
+        Ok(Worker { socket: BufReader::new(stream), metrics: false, environment: String::new(), inputs: String::new(), stages: String::new() })
+    }
+
+    pub fn hash(&mut self, text: &str) -> Result<String, String> {
+        self.sha256(format!("{{\"op\":\"hash\",\"text\":{}}}", quote(text)))
+    }
+
+    pub fn seal(&mut self, plan: &str) -> Result<String, String> {
+        self.sha256(format!("{{\"op\":\"seal\",\"plan\":{plan}}}"))
+    }
+
+    fn sha256(&mut self, message: String) -> Result<String, String> {
+        let value = self.call(message)?.take_string("sha256").ok_or_else(invalid)?;
+        if !digest(value.as_str()) { return Err(invalid()); }
+        Ok(value)
+    }
+
+    pub fn start(metrics: bool, scope: &str) -> Result<Worker, String> {
+        let mut worker = Worker::connect()?;
+        worker.metrics = metrics;
+        let mut response = worker.call(format!("{{\"op\":\"begin\",\"scope\":{}}}", quote(scope)))?;
+        worker.environment = response.take_string("environment").ok_or_else(invalid)?;
+        if !digest(worker.environment.as_str()) { return Err(invalid()); }
+        Ok(worker)
+    }
+
+    fn call(&mut self, mut message: String) -> Result<Value, String> {
+        message.push('\n');
+        self.socket.get_mut().write_all(message.as_bytes()).map_err(|e| format!("proof worker send: {e}"))?;
+        let mut reply = String::new();
+        self.socket.read_line(&mut reply).map_err(|e| format!("proof worker receive: {e}"))?;
+        let mut response = json::parse(reply.as_str()).ok_or_else(invalid)?;
+        if !matches!(response.get("ok"), Some(Value::Bool(true))) {
+            return Err(response.take_string("error").unwrap_or_else(invalid));
+        }
+        Ok(response)
+    }
+
+    pub fn finish(&mut self) -> Result<(), String> {
+        self.call(String::from("{\"op\":\"finish\"}"))?;
+        Ok(())
+    }
+
+    pub fn file(&mut self, path: &str, text: &str) -> Result<(), String> {
+        self.call(format!("{{\"op\":\"file\",\"path\":{},\"text\":{}}}", quote(path), quote(text)))?;
+        Ok(())
+    }
+
+    pub fn stage(&mut self, unit: &str, step: &str, args: &[String], output: &str) -> Result<bool, String> {
+        let trial = matches!(step, "trial" | "without_proofs");
+        let command = if trial { "theorem" } else { step };
+        let mut words = String::new();
+        for arg in args {
+            if !words.is_empty() { words.push(','); }
+            words.push_str(quote(arg.as_str()).as_str());
+        }
+        let mut response = self.call(format!("{{\"op\":\"run\",\"stage\":\"{command}\",\"args\":[{words}],\"output\":{}}}", quote(output)))?;
+        let inputs = response.take_string("inputs").ok_or_else(invalid)?;
+        if !digest(inputs.as_str()) || (!self.inputs.is_empty() && self.inputs != inputs) {
+            return Err(String::from("proof inputs changed between stages"));
+        }
+        self.inputs = inputs;
+        let code = response.get("code").and_then(Value::integer).ok_or_else(invalid)?;
+        let elapsed = response.get("elapsed_ms").and_then(Value::integer).ok_or_else(invalid)?;
+        let rss = response.get("sampled_peak_kib").and_then(Value::integer).ok_or_else(invalid)?;
+        // Elapsed time and peak memory are not reproducible evidence.
+        let metrics = if self.metrics {
+            let rss = if rss == 0 { String::from("null") } else { rss.to_string() };
+            let Some(&Value::Bool(reused)) = response.get("reused") else { return Err(invalid()) };
+            format!("\"reused\":{reused},\"elapsed_ms\":{elapsed},\"sampled_peak_kib\":{rss},")
+        } else { String::new() };
+        let Some(&Value::Bool(artifact)) = response.get("artifact") else { return Err(invalid()) };
+        let Some(&Value::Bool(truncated)) = response.get("truncated") else { return Err(invalid()) };
+        let axioms = response.take_string("axioms").ok_or_else(invalid)?;
+        let sha = response.take_string("sha256").ok_or_else(invalid)?;
+        let log = response.take_string("log").ok_or_else(invalid)?;
+        // Only an actual non-trial compiler success with a new artifact is
+        // evidence of completion. Never infer any success from diagnostic text.
+        let status = if !axioms.is_empty() || (code == 1 && log.lines().any(|line| line.starts_with("error: this rests on the axiom `"))) { "axioms_refused" }
+            else if code == 1 { "rejected" }
+            else if code != 0 { "failed" }
+            else if trial && !artifact { "passed" }
+            else if !trial && artifact && digest(sha.as_str()) { "passed" }
+            else { "invalid_artifact" };
+        let goals = if code == 1 && command == "theorem" { proof_goals::render(log.as_str()) } else { String::from("[]") };
+        let goals_limited = goals.len() >= 256 * 1024 || truncated;
+        let diagnose = step == "theorem" || step == "trial";
+        let probe = diagnose && status == "rejected" && goals == "[]" && args.iter().any(|a| a == "--antt");
+        if !self.stages.is_empty() { self.stages.push(','); }
+        write!(self.stages, concat!("{{\"unit\":{},\"stage\":\"{}\",\"status\":\"{}\",\"exit\":{},\"artifact\":{},",
+            "\"sha256\":{},{}\"axioms\":{},\"truncated\":{},\"goals_limited\":{},\"goals\":{},\"log\":{}}}"),
+            quote(unit), step, status, code, artifact, quote(sha.as_str()), metrics, quote(axioms.as_str()), truncated, goals_limited,
+            goals, quote(log.as_str())).unwrap();
+        if probe {
+            // A malformed or invalid handwritten proof can stop AnTT before
+            // it prints goals. Ask a separate diagnostic question only. It
+            // deliberately excludes the proof library, never the contracts.
+            let mut bare = Vec::new();
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--antt" { iter.next(); }
+                else if arg != "--trial" { bare.push(arg.clone()); }
+            }
+            bare.push(String::from("--trial"));
+            let (prefix, _) = output.split_once('.').unwrap();
+            self.stage(unit, "without_proofs", &bare, format!("{prefix}.goals").as_str())?;
+        }
+        Ok(status == "passed")
+    }
+}

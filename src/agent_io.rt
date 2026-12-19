@@ -1,0 +1,226 @@
+#![dialect(Rust)]
+
+use crate::json::{self, Value, quote};
+use crate::project::Project;
+use std::io::{self, BufRead, Read, Write};
+
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+fn tools() -> String {
+    let common = r#""snapshot":{"type":"string","description":"Reject if disk inputs changed."},"unit":{"type":"string","description":"Crate name."}"#;
+    let page = r#""limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0}"#;
+    let target = r#""target":{"type":"string","description":"Snapshot id from search, exact path or unique name."}"#;
+    let search = r#""query":{"type":"string","description":"Name/path substring."},"kind":{"type":"string","enum":["function","method","struct","enum","variant","field","trait","module","constant","static","type","macro","ghost"]},"returns":{"type":"string","description":"Exact compiler display type of result."},"accepts":{"type":"string","description":"Exact compiler display type of one parameter."},"related":{"type":"string","description":"Declaration id. Return adjacent source declarations."},"relation":{"type":"string","enum":["calls","dispatches","reads","writes","borrows","constructs","references","uses_type"]},"direction":{"type":"string","enum":["incoming","outgoing"],"description":"Only with related; defaults to incoming."}"#;
+    let context = r#""intent":{"type":"string","enum":["understand","implement","debug","review"]},"max_bytes":{"type":"integer","minimum":512,"maximum":1048576}"#;
+    let file = r#""file":{"type":"string","description":"Workspace-relative path."}"#;
+    let depth = r#""depth":{"type":"integer","minimum":1,"maximum":16,"default":3}"#;
+    let edit = r#"{"type":"object","additionalProperties":false,"required":["file","text"],"properties":{"file":{"type":"string","description":"Loaded workspace-relative .rt or .rs source."},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"text":{"type":"string"},"expected":{"type":"string","description":"Exact old text at the specified range."}}}"#;
+    let edits = format!("{{\"type\":\"array\",\"minItems\":1,\"maxItems\":128,\"items\":{edit}}}");
+    let preview = format!("\"snapshot\":{{\"type\":\"string\"}},{page},\"edits\":{edits},\"alternatives\":{{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\",\"edits\"],\"properties\":{{\"name\":{{\"type\":\"string\"}},\"edits\":{edits}}}}}}}");
+    let scripts = r#""proofs":{"description":"Temporary proof scripts only. specs/, lemmas/ and proofs/Impls are immutable.","type":"array","minItems":1,"maxItems":64,"items":{"type":"object","required":["file","text"],"additionalProperties":false,"properties":{"file":{"type":"string"},"text":{"type":"string"},"expected":{"type":"string"}}}}"#;
+    let changes = format!("\"edits\":{edits},\"candidate\":{{\"type\":\"string\",\"description\":\"Replay guard: pass the Preview candidate together with its edits.\"}}");
+    let verify = format!("{page},{scripts},{changes},\"alternatives\":{{\"type\":\"array\",\"minItems\":1,\"maxItems\":8,\"items\":{{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\",\"edits\"],\"properties\":{{\"name\":{{\"type\":\"string\"}},{changes}}}}}}}");
+    let structural = concat!(
+        r#""snapshot":{"type":"string"},"plan_id":{"type":"string","description":"Replay this exact result; fail on drift."},"#,
+        r#""changes":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","additionalProperties":false,"#,
+        r#""required":["target","part","expected","text"],"properties":{"target":{"type":"string","description":"Entity id from inspect."},"#,
+        r#""part":{"enum":["body","expression","declaration"]},"expression":{"type":"string","description":"Required for expressions: token from inspect(sites=true)."},"#,
+        r#""expected":{"type":"string","description":"Exact current site text."},"text":{"type":"string","description":"One replacement node, no outer trivia. Include braces for body."}}}},"#,
+        r#""constraints":{"type":"object","additionalProperties":false,"properties":{"preserve_api":{"type":"boolean","default":true},"#,
+        r#""no_new_dependencies":{"type":"boolean","description":"Reject added indexed edges or incomplete comparison.","default":false},"#,
+        r#""require":{"enum":["check","trial","verify"],"default":"check","description":"Trial is diagnostic only, never a formal verdict."}}}"#);
+    let mut result = String::from("{\"tools\":[");
+    for (op, description, fields, required) in [
+        ("search", "Find Rattle declarations by name, signature or typed relation.", format!("{page},{search}"), false),
+        ("inspect", "Inspect signature, members and references. Use sites=true instead for structural edit targets.", format!("{page},{target},\"sites\":{{\"type\":\"boolean\"}}"), true),
+        ("context", "Get a byte-bounded task slice with declarations and written contracts, not proofs.", format!("{target},{context}"), true),
+        ("diagnostics", "Get compiler errors in UTF-16 positions, including failed dependencies.", format!("{page},{file}"), false),
+        ("impact", "Direct facts and potential downstream effects, not a prediction of behavior.", format!("{page},{target},{depth}"), true),
+        ("preview", "Check edits OR named alternatives against one snapshot without writing. Use half-open UTF-8 byte start/end, or omit both to replace a file. Written contracts are protected, not proved.", preview, false),
+        ("verify", "Check the current project or replay Preview edits using Rattle/AnTT. Pass snapshot with any edits or proofs. Libraries require typing, programs a MIR verdict. No executable is run.", verify.clone(), false),
+        ("proof", "Request diagnostic trials: outstanding obligations, hypotheses, contracts and errors. Target focuses contract context; trial covers its unit and dependencies. Never produces a verdict. Overlays require snapshot.", format!("{target},{verify}"), false),
+        ("edit", "Plan replacements from inspect(sites=true). Broken functions may offer a written_repair body only. Requires a clean candidate; never writes. Revalidate plan_id under a client lock and check all file preconditions before applying.", String::from(structural), false),
+    ] {
+        let required = if op == "preview" { r#"["snapshot"],"oneOf":[{"required":["edits"]},{"required":["alternatives"]}]"# }
+            else if op == "edit" { r#"["snapshot","changes"]"# }
+            else if required { "[\"target\"]" } else { "[]" };
+        let properties = if matches!(op, "preview" | "edit") { fields } else { format!("{common},{fields}") };
+        if op != "search" { result.push(','); }
+        result.push_str(format!("{{\"name\":\"rattle_{op}\",\"description\":\"{description}\",\"annotations\":{{\"readOnlyHint\":true}},\"inputSchema\":{{\"type\":\"object\",\"required\":{required},\"properties\":{{{properties}}},\"additionalProperties\":false}}}}").as_str());
+    }
+    result.push_str("]}");
+    result
+}
+
+fn response(id: &str, result: &str) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}")
+}
+
+fn error(id: &str, code: i32, message: &str) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":{}}}}}", quote(message))
+}
+
+fn write_line(writer: &mut impl Write, text: &str) -> io::Result<()> {
+    writer.write_all(text.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+// Read a single JSON-RPC line without ever buffering more than the protocol limit.
+fn read_line(reader: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if bytes.is_empty() { return Ok(None); }
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "EOF before MCP message newline"));
+        }
+        let end = available.iter().position(|byte| *byte == b'\n').unwrap_or(available.len());
+        if bytes.len() + end > MAX_MESSAGE_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "MCP message exceeds 1 MiB"));
+        }
+        bytes.extend_from_slice(&available[..end]);
+        let newline = end < available.len();
+        reader.consume(end + if newline { 1 } else { 0 });
+        if newline { break; }
+    }
+    if bytes.last() == Some(&b'\r') { bytes.pop(); }
+    String::from_utf8(bytes).map(Some)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "MCP message is not valid UTF-8"))
+}
+
+fn request_id(packet: &Value) -> Option<String> {
+    match packet.get("id")? {
+        Value::Number(number) => Some(number.clone()),
+        Value::Str(text) => Some(quote(text.as_str())),
+        _ => None,
+    }
+}
+
+fn tool_op(name: &str) -> Option<&'static str> {
+    match name {
+        "rattle_search" => Some("search"),
+        "rattle_inspect" => Some("inspect"),
+        "rattle_context" => Some("context"),
+        "rattle_diagnostics" => Some("diagnostics"),
+        "rattle_impact" => Some("impact"),
+        "rattle_preview" => Some("preview"),
+        "rattle_verify" => Some("verify"),
+        "rattle_proof" => Some("proof"),
+        "rattle_edit" => Some("edit"),
+        _ => None,
+    }
+}
+
+fn tool_result(project: &mut Project, op: &str, params: &Value) -> String {
+    let empty = Value::Object(Vec::new());
+    let arguments = params.get("arguments").unwrap_or(&empty);
+    match crate::agent::query(project, op, arguments) {
+        Ok(text) => format!("{{\"content\":[{{\"type\":\"text\",\"text\":{}}}],\"structuredContent\":{text}}}", quote(text.as_str())),
+        Err(message) => format!("{{\"isError\":true,\"content\":[{{\"type\":\"text\",\"text\":{}}}]}}", quote(message.as_str())),
+    }
+}
+
+fn mcp(mut project: Project) -> io::Result<u8> {
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    let mut initialized = false;
+    let mut initializing = false;
+    loop {
+        let line = match read_line(&mut input) {
+            Ok(Some(line)) => line,
+            Ok(None) => break,
+            Err(problem) => {
+                write_line(&mut output, error("null", -32700, problem.to_string().as_str()).as_str())?;
+                return Ok(1);
+            }
+        };
+        if line.is_empty() { continue; }
+        let Some(packet) = json::parse(line.as_str()) else {
+            write_line(&mut output, error("null", -32700, "Parse error").as_str())?;
+            continue;
+        };
+        let valid = packet.get("jsonrpc").and_then(Value::string) == Some("2.0");
+        let Some(method) = packet.get("method").and_then(Value::string) else {
+            write_line(&mut output, error("null", -32600, "Invalid Request").as_str())?;
+            continue;
+        };
+        let id = request_id(&packet);
+        let has_id = packet.get("id").is_some();
+        if has_id && id.is_none() {
+            write_line(&mut output, error("null", -32600, "Invalid request id").as_str())?;
+            continue;
+        }
+        if !valid {
+            if let Some(id) = id {
+                write_line(&mut output, error(id.as_str(), -32600, "Expected JSON-RPC 2.0").as_str())?;
+            } else {
+                write_line(&mut output, error("null", -32600, "Expected JSON-RPC 2.0").as_str())?;
+            }
+            continue;
+        }
+        let Some(id) = id else {
+            // MCP lifecycle notifications have no response.
+            if method == "notifications/initialized" && initializing {
+                initialized = true;
+                initializing = false;
+            }
+            continue;
+        };
+        let null = Value::Null;
+        let params = packet.get("params").unwrap_or(&null);
+        let result = match method {
+            "initialize" if !initialized && !initializing => {
+                initializing = true;
+                let version = match params.get("protocolVersion").and_then(Value::string) {
+                    Some("2025-06-18") => "2025-06-18",
+                    _ => "2025-11-25",
+                };
+                response(id.as_str(), format!("{{\"protocolVersion\":\"{version}\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"rattle-lsp\",\"version\":\"0.1.0\"}}}}").as_str())
+            }
+            "initialize" => error(id.as_str(), -32600, "Already initialized"),
+            "ping" => response(id.as_str(), "{}"),
+            "tools/list" if initialized => response(id.as_str(), tools().as_str()),
+            "tools/call" if initialized => match params.get("name").and_then(Value::string).and_then(tool_op) {
+                Some(op) => response(id.as_str(), tool_result(&mut project, op, params).as_str()),
+                None => error(id.as_str(), -32602, "Missing or unknown tool name"),
+            },
+            "tools/list" | "tools/call" => error(id.as_str(), -32002, "Server not initialized"),
+            _ => error(id.as_str(), -32601, "Method not found"),
+        };
+        write_line(&mut output, result.as_str())?;
+    }
+    Ok(0)
+}
+
+pub fn serve(mut project: Project, mode: &str, params: Option<String>) -> io::Result<u8> {
+    if mode == "mcp" { return mcp(project); }
+    let params = if params.as_ref().is_some_and(|p| p.as_str() == "-") {
+        let mut text = String::new();
+        io::stdin().lock().take(MAX_MESSAGE_BYTES as u64 + 1).read_to_string(&mut text)?;
+        if text.len() > MAX_MESSAGE_BYTES {
+            writeln!(io::stdout().lock(), "{{\"error\":\"input exceeds 1 MiB\"}}")?;
+            return Ok(1);
+        }
+        Some(text)
+    } else { params };
+    let arguments = match params {
+        Some(text) => match json::parse(text.as_str()) {
+            Some(value @ Value::Object(_)) => value,
+            _ => {
+                let mut output = io::stdout().lock();
+                writeln!(output, "{{\"error\":{}}}", quote("params must be a JSON object"))?;
+                return Ok(1);
+            }
+        },
+        None => Value::Object(Vec::new()),
+    };
+    let result = match crate::agent::query(&mut project, mode, &arguments) {
+        Ok(text) => (text, 0),
+        Err(message) => (format!("{{\"error\":{}}}", quote(message.as_str())), 1),
+    };
+    let mut output = io::stdout().lock();
+    writeln!(output, "{}", result.0)?;
+    Ok(result.1)
+}

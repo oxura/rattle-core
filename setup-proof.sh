@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# Optional: supply both archives for an offline installation after setup.sh.
+set -euo pipefail
+[[ $# == 0 || $# == 2 ]] || { echo "usage: $0 [source.tar.gz checked.tar.gz]" >&2; exit 2; }
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=tools/inputs.sh
+source "$repo/tools/inputs.sh"
+check_host
+ready=${RATTLE_PROOF_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/rattle-lsp/proof-3237c14}
+[[ $ready == /* ]] || { echo 'RATTLE_PROOF_DIR must be absolute' >&2; exit 2; }
+
+if [[ $# == 2 ]]; then
+    verify "$source_sha" "$1"
+    verify "$checked_sha" "$2"
+fi
+if [[ -f $ready/logic/hashes ]]; then
+    exec python3 -I "$repo/proof_host.py" "$ready"
+fi
+verify "$compiler_sha" "$repo/.toolchain/rattle/bin/rattle"
+verify "$sdk_sha" "$repo/.toolchain/sdk.tar.gz"
+if [[ $# == 0 ]]; then
+    (
+        cd "$repo/.toolchain"
+        fetch_source
+        archive checked.tar.gz "$checked_sha" "$builds/checked.tar.gz"
+    )
+    set -- "$repo/.toolchain/source.tar.gz" "$repo/.toolchain/checked.tar.gz"
+fi
+
+umask 077
+mkdir -p "$(dirname "$ready")"
+# Only stage the final environment on the destination filesystem so it can
+# be renamed atomically. Keep the much larger source checkout off that mount.
+work=$(mktemp -d "$(dirname "$ready")/.rattle-proof.XXXXXXXX")
+upstream=
+trap 'rm -rf -- "$work" "$upstream"' EXIT
+upstream=$(mktemp -d "${TMPDIR:-/tmp}/rattle-upstream.XXXXXXXX")
+tar --no-same-owner -xzf "$1" -C "$upstream"
+mkdir -p "$work/env/logic" "$work/env/sdk/lib"
+tar --no-same-owner -xzf "$repo/.toolchain/sdk.tar.gz" --strip-components=2 -C "$work/env/sdk/lib" \
+    rattle/lib/{core,os,access,heap,global,alloc,std}.{rti,rtc}
+
+# Materialize the symlinked sources and generated Linux call table as regular
+# files, so the prover doesn't need the source checkout or a host toolchain.
+bwrap --unshare-all --die-with-parent --new-session --clearenv --dev /dev --tmpfs /tmp \
+    --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
+    --setenv PATH /usr/bin --ro-bind "$upstream/rattle-$rev" /up --chdir /up/rattle \
+    --bind "$work/env/logic" /logic /bin/bash -eo pipefail <<'GENERATE'
+source bootstrap/steps.sh
+mkdir -p /tmp/call/src
+write_call_table /tmp/call/src
+sed -En 's|.*"//([^"]+)": "([^"]+)".*|\1 \2|p' bazel/BUILD.bazel |
+while read -r label name; do
+  case "$label" in
+    antt:std) folder=antt/lib;;
+    antt:native) folder=antt/lib/native;;
+    antt:text) folder=antt/lib/native-text;;
+    antt:reals) folder=antt/lib/reals;;
+    antt:*) folder=antt/port/${label#antt:};;
+    logic/linux/table) folder=/tmp/call;;
+    logic/*) folder=$label;;
+    *) continue;;
+  esac
+  files=$(find -L "$folder/src" -name '*.antt' -printf '%P\n' | sort)
+  mkdir "/logic/$name"
+  (cd "$folder/src" && cp -L --parents -- $files "/logic/$name")
+  bash bazel/hash_library.sh "$name" "/logic/$name" $files >> /logic/hashes
+  printf '%s=/logic/%s\n' "$name" "$name" >> /logic/libraries
+done
+GENERATE
+
+# The release contains one tar per Bazel action. Read it once, taking only
+# checked Linux logic and the proof inputs of the seven pinned SDK crates.
+python3 -I - "$2" "$work/env" <<'EXTRACT'
+from pathlib import Path
+import re
+import shutil
+import sys
+import tarfile
+
+linux = 'checked/14907df3b95b7166f63955715e0ac3f0e70c463bf953463ce060a34268a09e10.tar'
+library = re.compile(r'library/(core|os|access|heap|global|alloc|std)/\1\.(theorem|contracts(\.(below|layouts|records))?)')
+with tarfile.open(sys.argv[1], 'r|gz') as release:
+    for member in release:
+        if not member.isfile():
+            continue
+        with tarfile.open(mode='r|', fileobj=release.extractfile(member)) as action:
+            for item in action:
+                if not item.isfile():
+                    continue
+                if member.name == linux and item.name.startswith('bazel/checked_linux_logic/'):
+                    path = Path('checked') / item.name.removeprefix('bazel/checked_linux_logic/')
+                elif library.fullmatch(item.name):
+                    path = Path(item.name)
+                else:
+                    continue
+                if path.is_absolute() or '..' in path.parts:
+                    sys.exit(f'unsafe archive path: {item.name}')
+                target = Path(sys.argv[2]) / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open('xb') as out:
+                    shutil.copyfileobj(action.extractfile(item), out)
+EXTRACT
+python3 -I "$repo/proof_host.py" "$work/env"
+mv -T "$work/env" "$ready"
+printf 'Proof inputs installed in %s\n' "$ready"

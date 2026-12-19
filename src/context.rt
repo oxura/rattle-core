@@ -1,0 +1,136 @@
+#![dialect(Rust)]
+
+use crate::catalog::{Catalog, Entity};
+use crate::json::quote;
+use crate::response::{View, relative};
+use std::collections::HashSet;
+use std::fmt::Write;
+
+// Pack whole declarations, never cut a contract or a UTF-8 character. The
+// bound covers the encoded JSON result, not the client's transport envelope.
+struct Slice {
+    text: String,
+    end: usize,
+    omitted: usize,
+    seen: HashSet<usize>,
+}
+
+impl Slice {
+    fn add(&mut self, item: &str) -> bool {
+        if self.text.len() + item.len() + 1 > self.end {
+            self.omitted += 1;
+            return false;
+        }
+        if !self.text.as_str().ends_with('[') { self.text.push(','); }
+        self.text.push_str(item);
+        true
+    }
+
+    fn finish(mut self) -> String {
+        write!(self.text, "],\"omitted\":{},\"truncated\":{}}}", self.omitted, self.omitted != 0).unwrap();
+        self.text
+    }
+}
+
+impl View<'_> {
+    fn neighbor(&self, slice: &mut Slice, catalog: &Catalog, i: usize, via: &str, evidence: &str) {
+        if !slice.seen.insert(i) { return; }
+        let e = &catalog.entities[i];
+        let doc = &self.project.docs[e.file];
+        let mut span = e.symbol.detail;
+        // Include the shape of data, not the bodies of other functions.
+        if matches!(e.kind, "struct" | "enum") { span = e.symbol.extent; }
+        if span.end - span.start > slice.end - slice.text.len() { slice.omitted += 1; return; }
+        slice.add(format!("{{\"via\":\"{via}\",\"id\":\"{}\",\"path\":{},\"evidence\":\"{evidence}\",\"declaration\":{}}}",
+            self.id(i), quote(e.path.as_str()), quote(doc.slice(span))).as_str());
+    }
+
+    fn local_errors(&self, slice: &mut Slice, e: &Entity) {
+        for issue in &self.project.units[e.unit].issues {
+            let extent = e.symbol.extent;
+            if issue.file == e.file && issue.span.start <= extent.end && issue.span.end >= extent.start {
+                slice.add(format!("{{\"diagnostic\":{}}}", self.issue(e.unit, issue)).as_str());
+            }
+        }
+    }
+
+    pub fn context(&self, catalog: &Catalog, root: usize) -> Result<String, String> {
+        let e = &catalog.entities[root];
+        let doc = &self.project.docs[e.file];
+        let unit = &self.project.units[e.unit];
+        let links = catalog.outgoing(self.project, root);
+        let request = &self.request;
+        let status = if unit.session.is_none() { "unavailable" }
+            else if !unit.checked || links.body == "partial" || (request.intent == "review" && self.project.units.iter().any(|u| !u.checked)) { "partial" }
+            else { "checked" };
+        let text = format!("{{\"snapshot\":\"{}\",\"basis\":\"disk\",\"status\":\"{status}\",\"id\":\"{}\",\"path\":{},\"file\":{},\"evidence\":\"{}\",\"body\":\"{}\",\"proofs\":\"unavailable\",\"indirect\":{},\"deferred\":{},\"unmapped\":{},\"without_path\":{},\"context\":[",
+            self.snapshot, self.id(root), quote(e.path.as_str()), quote(relative(doc.path.as_str())), e.evidence, links.body,
+            links.indirect, links.deferred, links.unmapped, links.without_path);
+        let end = request.budget - 54;
+        if text.len() > end { return Err(String::from("max_bytes cannot hold the target metadata")); }
+        let mut slice = Slice { text, end, omitted: 0, seen: HashSet::new() };
+        slice.seen.insert(root);
+        let extent = e.symbol.extent;
+        let detail = e.symbol.detail;
+        let compact = matches!(request.intent, "review" | "debug" | "implement");
+        let source = if compact || extent.end - extent.start > end - slice.text.len() { None }
+            else { Some(format!("{{\"source\":{},\"start_byte\":{}}}", quote(doc.slice(extent)), extent.start)) };
+        let full = source.as_ref().is_some_and(|s| slice.add(s.as_str()));
+        if !full {
+            if !compact && source.is_none() { slice.omitted += 1; }
+            if detail.end - detail.start <= end - slice.text.len() {
+                slice.add(format!("{{\"declaration\":{},\"start_byte\":{}}}", quote(doc.slice(detail)), detail.start).as_str());
+            } else { slice.omitted += 1; }
+        }
+        self.local_errors(&mut slice, e);
+        if request.intent == "debug" && detail.end < extent.end {
+            if extent.end - detail.end <= end - slice.text.len() {
+                slice.add(format!("{{\"body\":{}}}", quote(doc.slice(crate::model::Span { start: detail.end, end: extent.end }))).as_str());
+            } else { slice.omitted += 1; }
+        }
+        if let Some(parent) = e.parent {
+            self.neighbor(&mut slice, catalog, parent, "owner", "syntax");
+        }
+        if request.intent == "review" {
+            for &(caller, at) in catalog.incoming(self.project, root) {
+                let edge = &catalog.outgoing(self.project, caller).edges[at];
+                let entity = &catalog.entities[caller];
+                if !slice.seen.insert(caller) { continue; }
+                let other = &self.project.docs[entity.file];
+                slice.add(format!("{{\"incoming\":\"{}\",\"id\":\"{}\",\"path\":{},\"evidence\":\"{}\",\"declaration\":{}}}",
+                    edge.role, self.id(caller), quote(entity.path.as_str()), edge.evidence(entity),
+                    quote(other.slice(entity.symbol.detail))).as_str());
+            }
+        }
+        if !full && request.intent != "debug" {
+            for &child in &e.members { self.neighbor(&mut slice, catalog, child, "member", "syntax"); }
+        }
+        // A callee's public promise is the boundary, not its implementation.
+        // Put resolved workspace calls before types and library-only paths.
+        for priority in 0..4 {
+            for edge in &links.edges {
+                let Some(to) = edge.to else { continue };
+                let group = match edge.role { "calls" | "dispatches" => 0, "uses_type" => 1, "constructs" => 2, _ => 3 };
+                if group != priority { continue; }
+                let dep = &catalog.entities[to];
+                if dep.parent.is_some_and(|p| slice.seen.contains(&p)) && matches!(dep.kind, "field" | "variant") { continue; }
+                self.neighbor(&mut slice, catalog, to, edge.role, edge.evidence(e));
+            }
+        }
+        // For implementation tasks the API and preconditions come first.
+        // The existing body has lower priority than those declarations.
+        if request.intent == "implement" && detail.end < extent.end && matches!(e.kind, "function" | "method") {
+            if extent.end - detail.end <= end - slice.text.len() {
+                slice.add(format!("{{\"body\":{}}}", quote(doc.slice(crate::model::Span { start: detail.end, end: extent.end }))).as_str());
+            } else { slice.omitted += 1; }
+        }
+        let mut external = HashSet::new();
+        for edge in &links.edges {
+            if edge.to.is_some() || !external.insert(edge.key) { continue; }
+            let path = e.context(self.project).and_then(|cx| edge.external_path(cx.analysis));
+            let path = path.map_or_else(|| String::from("null"), |p| quote(p.as_str()));
+            slice.add(format!("{{\"via\":\"{}\",\"path\":{path},\"evidence\":\"{}\",\"source\":\"unavailable\"}}", edge.role, edge.evidence(e)).as_str());
+        }
+        Ok(slice.finish())
+    }
+}

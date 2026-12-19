@@ -1,0 +1,196 @@
+#![dialect(Rust)]
+
+use crate::catalog::{Catalog, Edge, Entity};
+use crate::json::quote;
+use crate::project::Project;
+use crate::response::relative;
+use std::fmt::Write;
+
+fn id(snapshot: &str, index: usize) -> String { format!("{snapshot}:{index}") }
+
+fn summary(project: &Project, catalog: &Catalog, snapshot: &str, index: usize) -> String {
+    let entity = &catalog.entities[index];
+    let doc = &project.docs[entity.file];
+    format!("{{\"id\":{},\"name\":{},\"kind\":{},\"path\":{},\"unit\":{},\"file\":{},\"range\":{},\"evidence\":{}}}",
+        quote(id(snapshot, index).as_str()), quote(entity.name(project)), quote(entity.kind), quote(entity.path.as_str()),
+        quote(project.units[entity.unit].name.as_str()), quote(relative(doc.path.as_str())), doc.range(entity.symbol.name), quote(entity.evidence))
+}
+
+fn edge_range(project: &Project, source: &Entity, edge: &Edge) -> String {
+    let Some(span) = edge.at else { return String::from("null") };
+    let doc = &project.docs[source.file];
+    if doc.text().get(span.start..span.end).is_none() { return String::from("null") }
+    format!("{{\"file\":{},\"range\":{}}}", quote(relative(doc.path.as_str())), doc.range(span))
+}
+
+fn path_json(snapshot: &str, path: &[usize]) -> String {
+    let mut out = String::from("[");
+    for (n, &index) in path.iter().enumerate() {
+        if n != 0 { out.push(','); }
+        out.push_str(quote(id(snapshot, index).as_str()).as_str());
+    }
+    out.push(']');
+    out
+}
+
+fn fact(project: &Project, catalog: &Catalog, snapshot: &str, source: usize, at: usize, target: usize) -> String {
+    let entity = &catalog.entities[source];
+    let edge = &catalog.outgoing(project, source).edges[at];
+    let effect = if matches!(edge.role, "calls" | "dispatches") { "resolution_not_behavior" } else { "relation_not_behavior" };
+    let dispatch = if edge.role == "dispatches" { ",\"implementation\":\"unknown\"" } else { "" };
+    format!("{{\"source\":{},\"target\":{},\"relation\":{},\"origin\":{},\"effect\":{}{dispatch},\"range\":{}}}",
+        summary(project, catalog, snapshot, source), quote(id(snapshot, target).as_str()), quote(edge.role), quote(edge.origin), quote(effect), edge_range(project, entity, edge))
+}
+
+fn potential(project: &Project, catalog: &Catalog, snapshot: &str, source: usize, edge_index: usize, path: &[usize]) -> String {
+    let entity = &catalog.entities[source];
+    let edge = &catalog.outgoing(project, source).edges[edge_index];
+    format!("{{\"entity\":{},\"relation\":{},\"origin\":{},\"evidence\":{},\"range\":{},\"path\":{}}}",
+        summary(project, catalog, snapshot, source), quote(edge.role), quote(edge.origin), quote(edge.evidence(entity)),
+        edge_range(project, entity, edge), path_json(snapshot, path))
+}
+
+// Facts are compiler-backed direct sites only. A resolved edge proves its
+// destination at that site; it does not prove that changing the target changes behavior.
+fn confirmed(entity: &Entity, edge: &Edge) -> bool {
+    entity.evidence == "compiler" && edge.evidence(entity) == "compiler"
+}
+
+pub fn run(project: &Project, catalog: &Catalog, snapshot: &str, root: usize, depth: usize, limit: usize, offset: usize) -> String {
+    let target = &catalog.entities[root];
+    let mut parents = vec![None; catalog.entities.len()];
+    parents[root] = Some(root);
+    let mut queue = vec![(root, 0usize)];
+    let owner = if matches!(target.kind, "field" | "variant") { target.parent } else { None };
+    if let Some(owner) = owner {
+        parents[owner] = Some(root);
+        queue.push((owner, 1));
+    }
+    // A type change can reach a caller through a field, variant or method
+    // even when the type itself isn't named in that caller's signature.
+    if matches!(target.kind, "struct" | "enum" | "trait" | "variant") {
+        for &member in &target.members {
+            parents[member] = Some(root);
+            queue.push((member, 1));
+        }
+    }
+    let mut confirmed_total = 0;
+    let mut confirmed_json = String::new();
+    let mut potential_json = String::new();
+    let mut total = 0;
+    let mut cursor = 0;
+    let mut depth_limited = false;
+    let stop = offset.saturating_add(limit);
+    while cursor < queue.len() {
+        let (current, level) = queue[cursor];
+        cursor += 1;
+        // Named variant fields sit one level below the variant. Keep that
+        // owner step in either direction instead of flattening sibling fields.
+        let here = &catalog.entities[current];
+        if level == 1 && here.kind == "variant" {
+            let mut visit = |next: usize| {
+                if parents[next].is_some() { return; }
+                if level == depth { depth_limited = true; return; }
+                parents[next] = Some(current);
+                queue.push((next, level + 1));
+            };
+            if here.parent == Some(root) {
+                for &member in &here.members { visit(member); }
+            } else if owner == Some(current) && let Some(parent) = here.parent { visit(parent); }
+        }
+        for &(source, edge_index) in catalog.incoming(project, current) {
+            if level == depth {
+                depth_limited |= parents[source].is_none();
+                continue;
+            }
+            let edge = &catalog.outgoing(project, source).edges[edge_index];
+            let direct = current == root && target.evidence == "compiler" && confirmed(&catalog.entities[source], edge);
+            if direct {
+                if offset <= confirmed_total && confirmed_total < stop {
+                    if !confirmed_json.is_empty() { confirmed_json.push(','); }
+                    confirmed_json.push_str(fact(project, catalog, snapshot, source, edge_index, root).as_str());
+                }
+                confirmed_total += 1;
+            }
+            // Only the first discovery owns a shortest route. Later edges
+            // (including back edges) must not be reported with a different path.
+            if parents[source].is_some() { continue; }
+            parents[source] = Some(current);
+            queue.push((source, level + 1));
+            if !direct {
+                if offset <= total && total < stop {
+                    let mut route = vec![source];
+                    let mut step = source;
+                    while step != root {
+                        step = parents[step].unwrap();
+                        route.push(step);
+                    }
+                    route.reverse();
+                    if !potential_json.is_empty() { potential_json.push(','); }
+                    potential_json.push_str(potential(project, catalog, snapshot, source, edge_index, &route).as_str());
+                }
+                total += 1;
+            }
+        }
+    }
+    let mut reachable = vec![false; project.units.len()];
+    reachable[target.unit] = true;
+    let mut units = Vec::new();
+    for i in target.unit + 1..project.units.len() {
+        if project.units[i].deps.iter().any(|&dep| reachable[dep]) {
+            reachable[i] = true;
+            units.push(i);
+        }
+    }
+    let mut interface_scope = String::new();
+    if let Some(owner) = owner && offset == 0 {
+        interface_scope.push_str(summary(project, catalog, snapshot, owner).as_str());
+    }
+    let scope = &catalog.entities[owner.unwrap_or(root)].members;
+    let skip = if owner.is_some() { offset.saturating_sub(1) } else { offset };
+    let count = if owner.is_some() && offset == 0 { limit - 1 } else { limit };
+    for &member in scope.iter().skip(skip).take(count) {
+        if !interface_scope.is_empty() { interface_scope.push(','); }
+        interface_scope.push_str(summary(project, catalog, snapshot, member).as_str());
+    }
+    let mut unit_json = String::new();
+    for (n, unit) in units.iter().enumerate() {
+        if n != 0 { unit_json.push(','); }
+        write!(unit_json, "{{\"name\":{},\"root\":{},\"checked\":{}}}", quote(project.units[*unit].name.as_str()),
+            quote(relative(project.units[*unit].root.as_str())), project.units[*unit].checked).unwrap();
+    }
+    let mut unverified = Vec::new();
+    if target.evidence != "compiler" { unverified.push("target_not_fully_checked"); }
+    if catalog.unavailable > 0 { unverified.push("units_unavailable"); }
+    if depth_limited { unverified.push("depth_limit"); }
+    if project.units.iter().any(|u| !u.checked) { unverified.push("partial_workspace"); }
+    for i in 0..catalog.entities.len() {
+        let entity = &catalog.entities[i];
+        let links = catalog.outgoing(project, i);
+        if links.indirect > 0 && !unverified.contains(&"indirect_calls") { unverified.push("indirect_calls"); }
+        if links.deferred > 0 && !unverified.contains(&"deferred_operations") { unverified.push("deferred_operations"); }
+        if links.without_path > 0 && !unverified.contains(&"unresolved_destinations") { unverified.push("unresolved_destinations"); }
+        if links.unmapped > 0 && !unverified.contains(&"unmapped_sites") { unverified.push("unmapped_sites"); }
+        if links.body == "unavailable" && matches!(entity.kind, "method" | "function" | "static" | "constant")
+            && !unverified.contains(&"missing_bodies") { unverified.push("missing_bodies"); }
+        if matches!(links.body, "partial" | "recovered") && !unverified.contains(&"partial_bodies") {
+            unverified.push("partial_bodies");
+        }
+    }
+    unverified.push("behavior_and_runtime_dispatch");
+    unverified.push("contracts_and_antt_unavailable");
+    let mut unverified_json = String::new();
+    for (n, item) in unverified.iter().enumerate() {
+        if n != 0 { unverified_json.push(','); }
+        unverified_json.push_str(quote(item).as_str());
+    }
+    let scope_total = scope.len() + if owner.is_some() { 1 } else { 0 };
+    let more = stop < confirmed_total.max(total).max(scope_total);
+    let next = if more { stop.to_string() } else { String::from("null") };
+    let interface_risk = if owner.is_some() { "type_layout_and_users" }
+        else if let Some(interface) = &project.units[target.unit].export && let Some(item) = target.key.and_then(|k| k.item()) {
+            if interface.ids().binary_search(&item).is_ok() { "exported_item" } else { "not_in_exported_items" }
+        } else { "unknown" };
+    format!("{{\"snapshot\":{},\"basis\":\"disk\",\"position_encoding\":\"utf-16\",\"target\":{},\"interface_risk\":{},\"interface_scope\":[{}],\"scope_total\":{},\"confirmed_total\":{confirmed_total},\"confirmed_truncated\":{},\"confirmed\":[{}],\"potential\":{{\"total\":{total},\"results\":[{potential_json}]}},\"offset\":{offset},\"next_offset\":{next},\"depth_limited\":{depth_limited},\"related_units\":[{unit_json}],\"unverified\":[{unverified_json}]}}",
+        quote(snapshot), summary(project, catalog, snapshot, root), quote(interface_risk), interface_scope, scope_total, stop < confirmed_total, confirmed_json)
+}

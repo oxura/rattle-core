@@ -1,0 +1,342 @@
+#![dialect(Rust)]
+
+pub mod worker;
+
+use crate::agent::State;
+use crate::catalog::Catalog;
+use crate::json::{Value, quote};
+use crate::project::Project;
+use crate::response::{View, relative};
+use std::collections::HashSet;
+use std::fmt::Write;
+use worker::Worker;
+
+const SDK: &[&str] = &["core", "os", "access", "heap", "global", "alloc", "std"];
+
+pub struct Plan {
+    prefix: String,
+    std: bool,
+    binary: bool,
+    unsupported: Option<String>,
+}
+
+impl Plan {
+    pub fn new(unit: &Value, package: &str) -> Plan {
+        Plan {
+            prefix: if package.is_empty() { String::new() } else { format!("{package}/") },
+            std: matches!(unit.get("std"), Some(Value::Bool(true))),
+            binary: matches!(unit.get("binary"), Some(Value::Bool(true))),
+            unsupported: unit.get("proof_unsupported").and_then(Value::string).filter(|s| !s.is_empty()).map(String::from)
+                .or_else(|| unit.get("interfaces").and_then(Value::array).filter(|list| !list.is_empty())
+                    .map(|_| String::from("additional SDK dependencies require their own proof plan"))),
+        }
+    }
+
+    fn module<'a>(&self, path: &'a str) -> Option<(&'a str, &'a str)> {
+        let (dir, file) = path.strip_prefix(self.prefix.as_str())?.split_once('/')?;
+        if matches!(dir, "specs" | "lemmas" | "proofs") && file.ends_with(".antt") { Some((dir, file)) } else { None }
+    }
+}
+
+// Upstream reads these proofs at contracts time. They are specifications,
+// not interchangeable proof scripts (bazel/proofs.bzl: read_by_contracts).
+fn impls(file: &str) -> bool { file == "Impls.antt" || file.starts_with("Impls/") }
+
+fn closure(project: &Project, root: usize) -> Vec<bool> {
+    let mut selected = vec![false; project.units.len()];
+    selected[root] = true;
+    for i in (0..=root).rev() {
+        if selected[i] { for &dep in &project.units[i].deps { selected[dep] = true; } }
+    }
+    selected
+}
+
+pub struct Request<'a> {
+    plans: &'a [Plan],
+    selected: Vec<bool>,
+    programs: Vec<bool>,
+    focus: Option<(usize, String)>,
+    trial: bool,
+    files: Vec<(String, String)>,
+    proposed: Vec<&'a str>,
+    limit: usize,
+    offset: usize,
+}
+
+impl<'a> Request<'a> {
+    pub fn new(view: &View<'_>, catalog: &Catalog, params: &'a Value, state: &'a State, trial: bool) -> Result<Request<'a>, String> {
+        let project = view.project;
+        let focus = if let Some(target) = view.request.target {
+            let e = &catalog.entities[view.resolve(catalog, target, true)?];
+            Some((e.unit, e.path.clone()))
+        } else { None };
+        let selected = if let Some((unit, _)) = &focus { closure(project, *unit) }
+            else if let Some(name) = view.request.unit {
+                let mut matching = project.units.iter().enumerate().filter(|(_, u)| u.name.as_str() == name);
+                let Some((i, _)) = matching.next() else { return Err(format!("unknown unit: {name}")) };
+                if matching.next().is_some() { return Err(format!("ambiguous unit: {name}")); }
+                closure(project, i)
+            } else { vec![true; project.units.len()] };
+        let mut programs = Vec::new();
+        for (i, unit) in project.units.iter().enumerate() {
+            programs.push(state.proof_plan[i].binary || has_main(project, i, unit.name.as_str()));
+        }
+        let mut files = crate::specs::capture(&state.packages, state.specs)?;
+        files.retain(|(path, _)| state.proof_plan.iter().enumerate().any(|(i, plan)| selected[i] && plan.module(path.as_str()).is_some()));
+        let mut proposed = Vec::new();
+        if let Some(value) = params.get("proofs") {
+            let Some(list) = value.array() else { return Err(String::from("expected proofs array")) };
+            if list.is_empty() || list.len() > 64 { return Err(String::from("expected 1..64 proof files")); }
+            for entry in list {
+                crate::preview::fields(entry, &["file", "text", "expected"])?;
+                let Some(path) = entry.get("file").and_then(Value::string) else { return Err(String::from("missing proof file")) };
+                let Some(text) = entry.get("text").and_then(Value::string) else { return Err(String::from("missing proof text")) };
+                let mut found = false;
+                if path.split('/').any(|segment| matches!(segment, "specs" | "lemmas" | "Impls" | "Impls.antt")) {
+                    return Err(String::from("specifications and Impls are protected"));
+                }
+                for (i, plan) in state.proof_plan.iter().enumerate() {
+                    if let Some((dir, name)) = plan.module(path) {
+                        if dir != "proofs" || impls(name) { return Err(String::from("specifications and Impls are protected")); }
+                        found |= selected[i];
+                    }
+                }
+                if !found || path.contains('=') || path.contains('\\') || path.chars().any(|c| c.is_control())
+                    || path.split('/').any(|s| matches!(s, "" | "." | "..")) || proposed.contains(&path) {
+                    return Err(format!("invalid or duplicate proof path: {path}"));
+                }
+                let existing = files.iter_mut().find(|entry| entry.0.as_str() == path);
+                if let Some(expected) = entry.get("expected") && (expected.string().is_none()
+                    || expected.string() != existing.as_ref().map(|entry| entry.1.as_str())) {
+                    return Err(format!("expected proof text mismatch in {path}"));
+                }
+                if let Some(old) = existing { old.1 = String::from(text); }
+                else { files.push((String::from(path), String::from(text))); }
+                proposed.push(path);
+            }
+            files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        Ok(Request { plans: &state.proof_plan, selected, programs, focus, trial, files, proposed,
+            limit: view.request.limit, offset: view.request.offset })
+    }
+
+    fn context(&self, project: &Project, catalog: &Catalog) -> String {
+        let mut total = 0usize;
+        let mut contracts = String::new();
+        for e in &catalog.entities {
+            if !self.selected[e.unit] || !matches!(e.kind, "method" | "function") { continue; }
+            if self.focus.as_ref().is_some_and(|(u, p)| e.unit != *u || e.path != *p) { continue; }
+            let doc = &project.docs[e.file];
+            let header = e.symbol.detail;
+            let mut clauses = String::new();
+            for &span in &doc.index.protected {
+                if span.start >= header.start && span.end <= header.end {
+                    if !clauses.is_empty() { clauses.push(','); }
+                    clauses.push_str(quote(doc.slice(span)).as_str());
+                }
+            }
+            if clauses.is_empty() && self.focus.is_none() { continue; }
+            total += 1;
+            if total <= self.offset || total > self.offset + self.limit { continue; }
+            if !contracts.is_empty() { contracts.push(','); }
+            write!(contracts, "{{\"unit\":{},\"path\":{},\"file\":{},\"range\":{},\"written\":[{clauses}]}}",
+                quote(project.units[e.unit].name.as_str()), quote(e.path.as_str()), quote(relative(doc.path.as_str())), doc.range(header)).unwrap();
+        }
+        let next = if total > self.offset + self.limit { (self.offset + self.limit).to_string() } else { String::from("null") };
+        let mut proposed = String::new();
+        for path in &self.proposed {
+            if !proposed.is_empty() { proposed.push(','); }
+            proposed.push_str(quote(path).as_str());
+        }
+        format!("\"proposed_proofs\":[{proposed}],\"contract_total\":{total},\"next_offset\":{next},\"contracts\":[{contracts}]")
+    }
+
+    pub fn check(&self, view: &View<'_>, catalog: &Catalog, preserved: bool) -> Result<Outcome, String> {
+        let project = view.project;
+        let context = self.context(project, catalog);
+        let mut diagnostics = String::new();
+        let mut total = 0;
+        let mut checked = true;
+        let mut names = HashSet::new();
+        for (i, u) in project.units.iter().enumerate() {
+            if !self.selected[i] {
+                if u.files.iter().any(|&file| project.docs[file].version.is_some()) {
+                    return Err(String::from("preview includes edits outside the selected verification scope"));
+                }
+                continue;
+            }
+            checked &= u.checked;
+            for issue in &u.issues {
+                total += 1;
+                if total <= self.offset || total > self.offset + self.limit { continue; }
+                if !diagnostics.is_empty() { diagnostics.push(','); }
+                diagnostics.push_str(view.issue(i, issue).as_str());
+            }
+            if !names.insert(u.name.as_str()) || SDK.contains(&u.name.as_str()) {
+                return Ok(blocked(&context, "unsupported", "duplicate or reserved proof crate name"));
+            }
+            if let Some(reason) = &self.plans[i].unsupported { return Ok(blocked(&context, "unsupported", reason.as_str())); }
+        }
+        if !checked || total > 0 {
+            let reason = blocked(&context, "invalid", "static analysis failed");
+            return Ok(Outcome { passed: false, fields: format!("{},\"diagnostics\":{{\"total\":{total},\"offset\":{},\"results\":[{diagnostics}]}}", reason.fields, self.offset) });
+        }
+        for (i, u) in project.units.iter().enumerate() {
+            if self.selected[i] && self.programs[i] && !has_main(project, i, u.name.as_str()) {
+                return Ok(blocked(&context, "invalid", "program entry point is missing"));
+            }
+        }
+        if !preserved { return Ok(blocked(&context, "protected", "written contracts changed or could not be compared")); }
+        if let Some((unit, name)) = &self.focus && !catalog.entities.iter().any(|e| e.unit == *unit && e.path == *name) {
+            return Ok(blocked(&context, "unavailable", "the focused declaration no longer exists"));
+        }
+        // The launcher owns one immutable build plan. Distinguish selections
+        // even when two crates read exactly the same source bytes.
+        let mut scope = String::new();
+        if !self.trial {
+            for (i, &selected) in self.selected.iter().enumerate() {
+                scope.push(if !selected { '-' } else if self.programs[i] { 'p' } else { 'l' });
+            }
+        }
+        let mut worker = match Worker::start(view.request.op != "edit", scope.as_str()) {
+            Ok(w) => w,
+            Err(reason) => return Ok(blocked(&context, "unavailable", reason.as_str())),
+        };
+        let mut verdicts = 0;
+        let result = self.execute(project, &mut worker, &mut verdicts);
+        let (status, reason) = match result {
+            Err(error) => ("unavailable", quote(error.as_str())),
+            Ok(false) => ("not_verified", String::from("\"see failed stage\"")),
+            Ok(true) if self.trial => ("trial_passed", String::from("null")),
+            Ok(true) if verdicts == 0 => ("typed_theorems", String::from("null")),
+            Ok(true) => ("mir_verdict", String::from("null")),
+        };
+        let passed = matches!(status, "trial_passed" | "typed_theorems" | "mir_verdict");
+        if status == "unavailable" { verdicts = 0; }
+        let fields = format!(concat!("{},\"status\":\"{}\",\"reason\":{},\"environment\":{},\"inputs_sha256\":{},",
+            "\"mir_verdicts\":{},\"stages\":[{}]"), context, status, reason, quote(worker.environment.as_str()),
+            quote(worker.inputs.as_str()), verdicts, worker.stages);
+        Ok(Outcome { passed, fields })
+    }
+
+    fn upload(&self, project: &Project, worker: &mut Worker) -> Result<(), String> {
+        let sources = project.sources(Some(&self.selected))?;
+        for (&path, &text) in sources.iter() { worker.file(relative(path), text)?; }
+        for (path, text) in &self.files {
+            if sources.contains_key(format!("/workspace/{path}").as_str()) {
+                return Err(format!("{path} is both a compiler input and a proof file"));
+            }
+            worker.file(path.as_str(), text.as_str())?;
+        }
+        Ok(())
+    }
+
+    fn execute(&self, project: &Project, worker: &mut Worker, verdicts: &mut usize) -> Result<bool, String> {
+        self.upload(project, worker)?;
+        let mut success = true;
+        let mut available = vec![false; project.units.len()];
+        for (i, unit) in project.units.iter().enumerate() {
+            if !self.selected[i] { continue; }
+            let name = unit.name.as_str();
+            let plan = &self.plans[i];
+            if unit.deps.iter().any(|&dep| !available[dep]) {
+                if !worker.stages.is_empty() { worker.stages.push(','); }
+                write!(worker.stages, "{{\"unit\":{},\"stage\":\"contracts\",\"status\":\"blocked\",\"reason\":\"dependency contracts or interface unavailable\"}}", quote(name)).unwrap();
+                success = false;
+                continue;
+            }
+            let below = closure(project, i);
+            let has_std = self.plans.iter().enumerate().any(|(j, p)| below[j] && p.std);
+            let library = if has_std { SDK } else { &SDK[..1] };
+            let root = unit.root.clone();
+            let mut args = vec![String::from("--crate-name"), unit.name.clone()];
+            for &dep in library {
+                if dep == "core" || (dep == "std" && plan.std) {
+                    option(&mut args, "--interface", format!("/sdk/lib/{dep}.rti"));
+                    option(&mut args, "--codegen-interface", format!("/sdk/lib/{dep}.rtc"));
+                }
+            }
+            for dep in &unit.deps {
+                option(&mut args, "--interface", format!("/out/u{dep}.rti"));
+                option(&mut args, "--codegen-interface", format!("/out/u{dep}.rtc"));
+            }
+            let shared = project.units.iter().enumerate().any(|(j, u)| self.selected[j] && u.deps.contains(&i));
+            if shared {
+                let mut interface = args.clone();
+                option(&mut interface, "--codegen-output", format!("/out/u{i}.rtc"));
+                interface.push(root.clone());
+                if !worker.stage(name, "interface", &interface, format!("u{i}.rti").as_str())? { success = false; continue; }
+            }
+            for &dep in library { option(&mut args, "--contracts", format!("/library/{dep}/{dep}.contracts")); }
+            for dep in &unit.deps { option(&mut args, "--contracts", format!("/out/u{dep}.contracts")); }
+            let mut contracts = args.clone();
+            option(&mut contracts, "--library-crates", library.join(","));
+            option(&mut args, "--contracts", format!("/out/u{i}.contracts"));
+            for (file, _) in &self.files {
+                let Some((dir, path)) = plan.module(file.as_str()) else { continue };
+                if path.contains('=') { return Err(format!("invalid AnTT module path: {file}")); }
+                if dir == "proofs" {
+                    option(&mut args, "--antt", format!("{path}=/workspace/{file}"));
+                    if impls(path) { option(&mut contracts, "--antt", format!("../proofs/{path}=/workspace/{file}")); }
+                } else if dir == "lemmas" { option(&mut contracts, "--antt", format!("Lemmas/{path}=/workspace/{file}")); }
+                else { option(&mut contracts, "--antt", format!("{path}=/workspace/{file}")); }
+            }
+            contracts.push(root.clone());
+            if !worker.stage(name, "contracts", &contracts, format!("u{i}.contracts").as_str())? { success = false; continue; }
+            // A trial can diagnose callers against the contracts even when a
+            // callee's proof is missing. It cannot make a program verdict.
+            if self.trial {
+                available[i] = true;
+                args.push(String::from("--trial"));
+                args.push(root);
+                if !worker.stage(name, "trial", &args, format!("u{i}.trial").as_str())? { success = false; }
+                continue;
+            }
+            args.push(root);
+            if !worker.stage(name, "theorem", &args, format!("u{i}.theorem").as_str())? { success = false; continue; }
+            let program = self.programs[i] || has_main(project, i, name);
+            if !program || shared {
+                let mut typing = vec![String::from("--crate-name"), unit.name.clone()];
+                for &dep in library { option(&mut typing, "--contracts", format!("/library/{dep}/{dep}.contracts")); }
+                for j in 0..i {
+                    if below[j] { option(&mut typing, "--contracts", format!("/out/u{j}.contracts")); }
+                }
+                typing.push(format!("/out/u{i}.theorem"));
+                if !worker.stage(name, "typing", &typing, format!("u{i}.typed").as_str())? { success = false; continue; }
+            }
+            available[i] = true;
+            if program {
+                // The original verdict checks the entry point's typing and
+                // links against the actual SDK theorems. Do not emit or run an ELF.
+                let mut link = vec![String::from("--crate-name"), unit.name.clone(), String::from("--mir")];
+                for &dep in library { link.push(format!("/library/{dep}/{dep}.theorem")); }
+                for j in 0..i { if below[j] { link.push(format!("/out/u{j}.typed")); } }
+                link.push(format!("/out/u{i}.theorem"));
+                if worker.stage(name, "verdict", &link, format!("u{i}.verdict").as_str())? { *verdicts += 1; }
+                else { success = false; }
+            }
+        }
+        if success && !self.trial { worker.finish()?; }
+        Ok(success)
+    }
+}
+
+fn option(args: &mut Vec<String>, key: &str, value: String) {
+    args.push(String::from(key));
+    args.push(value);
+}
+
+fn has_main(project: &Project, unit: usize, name: &str) -> bool {
+    let id = base::ItemId::root(name).child("main");
+    project.analysis(unit).and_then(|a| a.defs.items().find(id)).is_some_and(|item| matches!(item.kind(), types::ItemKind::Function(_)))
+}
+
+pub struct Outcome {
+    pub passed: bool,
+    pub fields: String,
+}
+
+fn blocked(context: &str, status: &str, reason: &str) -> Outcome {
+    let fields = format!("{context},\"status\":\"{status}\",\"reason\":{},\"mir_verdicts\":0,\"stages\":[]", quote(reason));
+    Outcome { passed: false, fields }
+}

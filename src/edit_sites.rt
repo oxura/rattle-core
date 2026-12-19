@@ -1,0 +1,332 @@
+#![dialect(Rust)]
+
+use crate::catalog::{Catalog, Entity};
+use crate::json::quote;
+use crate::lookup::Context;
+use crate::model::Span;
+use crate::project::Project;
+use crate::response::View;
+use crate::semantic::{Facts, Key};
+use base::ItemId;
+use std::collections::HashMap;
+use std::fmt::Write;
+use syntax::{ExprKind as E, ItemKind as Written, StatementKind};
+use types::{Head, Inference, ItemKind, Ty};
+
+#[derive(Clone, Copy)]
+enum Root<'a> {
+    Function(syntax::BodyText<'a>),
+    Initializer(syntax::Expr<'a>),
+}
+
+struct Sites<'a> {
+    cx: Context<'a>,
+    id: ItemId,
+    declaration: Span,
+    declared: Option<Ty>,
+    root: Option<(Root<'a>, &'a Facts)>,
+}
+
+impl<'a> Sites<'a> {
+    fn new(project: &'a Project, entity: &Entity) -> Option<Self> {
+        if entity.evidence != "compiler" { return None; }
+        let cx = entity.context(project)?;
+        let key = entity.key?;
+        let id = key.item()?;
+        let items = cx.analysis.defs.items();
+        let item = items.find(id)?;
+        let (module, written) = project.units[entity.unit].session.as_ref()?.written(id)?;
+        let whole = Span::from(0, written.span());
+        let symbol = entity.symbol;
+        // A generated member can share its source's position. Require the
+        // driver's own item in this module, not an expansion's mapped range.
+        if module != cx.source.module || cx.source.repaired.is_some() || !items.is_closed()
+            || cx.doc.text().get(whole.start..whole.end)? != written.written().as_str()
+            || !written.calls().is_empty() { return None; }
+        let mut source = None;
+        let declared = match (key, written.kind(), item.kind()) {
+            (Key::Item(_), Written::Function(f), ItemKind::Function(sig)) => {
+                source = f.body().map(Root::Function);
+                Some(sig.ty())
+            }
+            (Key::Item(_), Written::Const { value, .. }, _) => {
+                source = value.map(Root::Initializer);
+                Some(item.constant_ty()?)
+            }
+            (Key::Item(_), Written::Static { value, .. }, ItemKind::Static(ty) | ItemKind::ThreadLocal(ty)) => {
+                source = value.map(Root::Initializer);
+                Some(*ty)
+            }
+            (Key::Item(_), Written::TypeAlias { .. }, ItemKind::Alias(ty)) => Some(*ty),
+            (Key::Item(_), Written::Struct(_) | Written::Enum(_), ItemKind::Type(_)) => None,
+            (Key::Field(_, n), Written::Struct(s), ItemKind::Type(def)) => {
+                let field = def.variants().first()?.fields().get(n as usize)?;
+                if symbol.owner != Some(Span::from(0, s.name().span())) || field.name() != entity.name(project) { return None; }
+                Some(field.ty())
+            }
+            (Key::VariantField(_, v, n), Written::Enum(e), ItemKind::Type(def)) => {
+                let owner = e.variants().get(v as usize)?;
+                let variant = def.variants().get(v as usize)?;
+                let field = variant.fields().get(n as usize)?;
+                if symbol.owner != Some(Span::from(0, owner.name().span()))
+                    || variant.name() != owner.name().as_str() || field.name() != entity.name(project) { return None; }
+                Some(field.ty())
+            }
+            (Key::Variant(_, n), Written::Enum(e), ItemKind::Type(def)) => {
+                if symbol.owner != Some(Span::from(0, e.name().span()))
+                    || def.variants().get(n as usize)?.name() != entity.name(project) { return None; }
+                None
+            }
+            _ => return None,
+        };
+        // The index records the outer Item (attributes and visibility), or
+        // the entire Field/Variant node, without the enclosing list's comma.
+        if matches!(key, Key::Item(_)) && whole != symbol.extent { return None; }
+        let root = if let Some(source) = source {
+            let (owner, facts) = cx.facts(symbol.name.start)?;
+            if owner != id || !facts.clean || facts.expanded { return None; }
+            Some((source, facts))
+        } else { None };
+        Some(Sites { cx, id, declaration: symbol.extent, declared, root })
+    }
+
+    fn span(&self, part: &str) -> Option<Span> {
+        match (part, self.root) {
+            ("declaration", _) => Some(self.declaration),
+            ("body", Some((Root::Function(body), _))) => Some(Span::from(0, body.span())),
+            _ => None,
+        }
+    }
+
+    fn declared_type(&self, part: &str) -> Option<String> {
+        let ty = self.declared?;
+        let items = self.cx.analysis.defs.items();
+        let table = items.find(self.id)?.table();
+        let ty = if part == "body" { *table.children_at(ty).first()? } else { ty };
+        let mut types = Inference::new();
+        let args = (0..table.parameters_needed()).map(|i| types.leaf(Head::Parameter(i as u32))).collect::<Vec<_>>();
+        let ty = types.inner.instantiate(table, ty, args.as_slice(), &mut Vec::new());
+        typeck::name_of_type(items, &types.inner, self.id, ty)
+    }
+
+    fn expressions(&self, pick: Pick) -> Vec<(Span, Ty)> {
+        let Some((root, facts)) = self.root else { return Vec::new() };
+        // Type checking introduces implicit operations. A range with two
+        // different inferred types has no unique source-level edit address.
+        let mut typed = HashMap::new();
+        let types = facts.inference.lock().unwrap();
+        for &(span, ty) in &facts.expressions {
+            match pick {
+                Pick::At(at) if span != at => continue,
+                Pick::Token(seed, token) if address(seed, span) != token => continue,
+                _ => {}
+            }
+            let ty = types.inner.resolve(ty);
+            let known = (!types.inner.has_error(ty) && !types.inner.has_unknown(ty)).then_some(ty);
+            if let Some(previous) = typed.get_mut(&span) {
+                if *previous != known { *previous = None; }
+            } else { typed.insert(span, known); }
+        }
+        drop(types);
+        if typed.is_empty() { return Vec::new(); }
+        match root {
+            Root::Initializer(value) => written_expressions(Node::Expr(value), 0, typed),
+            Root::Function(text) => {
+                let Ok(body) = syntax::parse_body_text(text, &mut syntax::Scratch::new()) else { return Vec::new() };
+                written_expressions(Node::Block(body.block()), text.span().start() as usize, typed)
+            }
+        }
+    }
+}
+
+enum Pick {
+    All,
+    At(Span),
+    Token(u64, u64),
+}
+
+enum Node<'a> {
+    Expr(syntax::Expr<'a>),
+    Block(syntax::Block<'a>),
+}
+
+// Follow expression slots, not arbitrary token spans: patterns, names of
+// methods, shorthand field labels and nested item statements are not sites.
+fn written_expressions(root: Node<'_>, origin: usize, mut typed: HashMap<Span, Option<Ty>>) -> Vec<(Span, Ty)> {
+    use Node::{Block, Expr};
+    let mut result = Vec::new();
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        let value = match node {
+            Expr(value) => value,
+            Block(block) => {
+                let statements = block.statements();
+                for i in (0..statements.len()).rev() {
+                    match statements.element(i).kind() {
+                        StatementKind::Expr { value, .. } => pending.push(Expr(value)),
+                        StatementKind::Let { value, otherwise, .. } => {
+                            if let Some(block) = otherwise { pending.push(Block(block)); }
+                            if let Some(value) = value { pending.push(Expr(value)); }
+                        }
+                        StatementKind::Item(_) => {}
+                    }
+                }
+                continue;
+            }
+        };
+        let kind = value.kind();
+        if matches!(kind, E::Macro { .. } | E::GhostMacro { .. }) { continue; }
+        let span = Span::from(origin, value.span());
+        if let Some(Some(ty)) = typed.remove(&span) { result.push((span, ty)); }
+        if typed.is_empty() { break; }
+        match kind {
+            E::Deref(x) | E::Try(x) | E::Await(x) | E::AsyncClosure(x) | E::Unary { operand: x, .. }
+            | E::Borrow { place: x, .. } | E::RawBorrow { place: x, .. } | E::Cast { operand: x, .. }
+            | E::Field { operand: x, .. } | E::Let { value: x, .. } => pending.push(Expr(x)),
+            E::Assign { place: a, value: b, .. } | E::Binary { left: a, right: b, .. }
+            | E::Index { operand: a, index: b } | E::Repeat { value: a, count: b } => {
+                pending.push(Expr(b)); pending.push(Expr(a));
+            }
+            E::Range { start, end, .. } => {
+                if let Some(x) = end { pending.push(Expr(x)); }
+                if let Some(x) = start { pending.push(Expr(x)); }
+            }
+            E::Call { callee, arguments } | E::MethodCall { receiver: callee, arguments, .. } => {
+                for i in (0..arguments.len()).rev() { pending.push(Expr(arguments.element(i))); }
+                pending.push(Expr(callee));
+            }
+            E::Struct { fields, base, .. } => {
+                if let Some(x) = base { pending.push(Expr(x)); }
+                for i in (0..fields.len()).rev() {
+                    let field = fields.element(i);
+                    if field.name().span() != field.value().span() { pending.push(Expr(field.value())); }
+                }
+            }
+            E::Tuple(list) | E::Array(list) => {
+                for i in (0..list.len()).rev() { pending.push(Expr(list.element(i))); }
+            }
+            E::Closure(c) => pending.push(Expr(c.body())),
+            E::Return(Some(x)) | E::Break { value: Some(x), .. } => pending.push(Expr(x)),
+            E::Block { block, .. } | E::Unsafe(block) | E::Const(block) | E::Async { block, .. }
+            | E::Loop { body: block, .. } => pending.push(Block(block)),
+            E::DoFinally { body, cleanup } => { pending.push(Block(cleanup)); pending.push(Block(body)); }
+            E::If { condition, body, otherwise } => {
+                if let Some(x) = otherwise { pending.push(Expr(x)); }
+                pending.push(Block(body)); pending.push(Expr(condition));
+            }
+            E::While { condition, body, .. } | E::For { iterator: condition, body, .. } => {
+                pending.push(Block(body)); pending.push(Expr(condition));
+            }
+            E::Match { scrutinee, arms } => {
+                for i in (0..arms.len()).rev() {
+                    let arm = arms.element(i);
+                    pending.push(Expr(arm.body()));
+                    if let Some(x) = arm.guard() { pending.push(Expr(x)); }
+                }
+                pending.push(Expr(scrutinee));
+            }
+            _ => {}
+        }
+    }
+    result
+}
+
+fn seed(view: &View<'_>, index: usize) -> u64 {
+    base::hash_with(base::hash_with(0, view.snapshot.as_bytes()), &index.to_le_bytes())
+}
+
+fn address(seed: u64, span: Span) -> u64 {
+    base::hash_with(base::hash_with(seed, &span.start.to_le_bytes()), &span.end.to_le_bytes())
+}
+
+// For a broken body, accept only a complete, directly written function
+// identified in the original session. Never edit inferred recovery text.
+// The candidate itself must pass the ordinary strict Sites::new checks.
+fn repair_body(project: &Project, e: &Entity) -> Option<Span> {
+    let unit = &project.units[e.unit];
+    if unit.checked { return None; }
+    let Key::Item(id) = e.key? else { return None };
+    let session = unit.session.as_ref()?;
+    let (module, item) = session.written(id)?;
+    let Written::Function(f) = item.kind() else { return None };
+    let doc = &project.docs[e.file];
+    let whole = e.symbol.extent;
+    if module != session.modules()[e.slot].id() || Span::from(0, item.span()) != whole
+        || Span::from(0, f.name().span()) != e.symbol.name || item.written().as_str() != doc.slice(whole)
+        || doc.index.contracts_unknown || !item.calls().is_empty() { return None; }
+    let body = f.body()?;
+    let span = Span::from(0, body.span());
+    if !unit.has_error(e.file, span.start, span.end) { return None; }
+    if let Ok(parsed) = syntax::parse_body_text(body, &mut syntax::Scratch::new()) && parsed.has_calls() {
+        return None;
+    }
+    Some(span)
+}
+
+pub fn inspect(view: &View<'_>, catalog: &Catalog, index: usize) -> String {
+    let mut total = 0usize;
+    let mut results = String::new();
+    let next = view.request.offset + view.request.limit;
+    if let Some(sites) = Sites::new(view.project, &catalog.entities[index]) {
+        let seed = seed(view, index);
+        let mut push = |part: &str, span: Span, ty: Option<Ty>| {
+            total += 1;
+            if total <= view.request.offset || total > next { return; }
+            if !results.is_empty() { results.push(','); }
+            write!(results, "{{\"part\":\"{part}\",\"bytes\":[{},{}],\"text\":{}", span.start, span.end,
+                quote(sites.cx.doc.slice(span))).unwrap();
+            let name = if let Some(ty) = ty && let Some((_, facts)) = sites.root {
+                write!(results, ",\"expression\":\"x{:016x}\"", address(seed, span)).unwrap();
+                let types = facts.inference.lock().unwrap();
+                typeck::name_of_type(sites.cx.analysis.defs.items(), &types.inner, sites.id, ty)
+            } else { sites.declared_type(part) };
+            if let Some(name) = name { write!(results, ",\"type\":{}", quote(name.as_str())).unwrap(); }
+            results.push('}');
+        };
+        push("declaration", sites.declaration, None);
+        if let Some(span) = sites.span("body") { push("body", span, None); }
+        for (span, ty) in sites.expressions(Pick::All) { push("expression", span, Some(ty)); }
+    } else if let Some(span) = repair_body(view.project, &catalog.entities[index]) {
+        total = 1;
+        if view.request.offset == 0 {
+            let doc = &view.project.docs[catalog.entities[index].file];
+            write!(results, "{{\"part\":\"body\",\"evidence\":\"written_repair\",\"bytes\":[{},{}],\"text\":{}}}",
+                span.start, span.end, quote(doc.slice(span))).unwrap();
+        }
+    }
+    let next = if total > next { format!("{next}") } else { String::from("null") };
+    format!("{{\"total\":{total},\"next_offset\":{next},\"results\":[{results}]}}")
+}
+
+pub fn resolve(view: &View<'_>, catalog: &Catalog, index: usize, part: &str, expression: Option<&str>) -> Result<Span, String> {
+    let Some(sites) = Sites::new(view.project, &catalog.entities[index]) else {
+        if part == "body" && expression.is_none()
+            && let Some(span) = repair_body(view.project, &catalog.entities[index]) { return Ok(span); }
+        return Err(String::from("target has no compiler-confirmed, unexpanded edit site"));
+    };
+    if part != "expression" {
+        if expression.is_some() { return Err(String::from("expression token requires part expression")); }
+        return sites.span(part).ok_or_else(|| format!("no editable {part} for this declaration"));
+    }
+    let Some(token) = expression else { return Err(String::from("missing expression token from inspect")) };
+    if let Some(raw) = token.strip_prefix("x") && raw.len() == 16 && let Ok(value) = u64::from_str_radix(raw, 16)
+        && token == format!("x{value:016x}").as_str() {
+        let found = sites.expressions(Pick::Token(seed(view, index), value));
+        if found.len() == 1 { return Ok(found[0].0); }
+    }
+    Err(String::from("unknown, ambiguous or stale expression token for this target"))
+}
+
+pub fn matches(project: &Project, entity: &Entity, part: &str, span: Span) -> bool {
+    let Some(sites) = Sites::new(project, entity) else { return false };
+    if part != "expression" { return sites.span(part) == Some(span); }
+    // Parsing the replacement alone checks its outer delimiters and full
+    // consumption. Grouping parentheses leave no node in the compiler tree.
+    // Its root must still be exactly one typed expression *in context*.
+    let Some(text) = sites.cx.doc.text().get(span.start..span.end) else { return false };
+    let Ok(piece) = syntax::parse_piece(syntax::Nonterminal::Expression, syntax::Input::source(text)) else { return false };
+    if piece.root().span().start() != 0 || piece.end() as usize != text.len() { return false; }
+    let Some(root) = piece.root().children().get(0) else { return false };
+    let at = Span::from(span.start, root.span());
+    sites.expressions(Pick::At(at)).len() == 1
+}

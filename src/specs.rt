@@ -1,0 +1,108 @@
+#![dialect(Rust)]
+
+use crate::model::{Document, Span};
+use crate::workspace::Overlay;
+use std::fs;
+
+// These are inputs to a proof, not evidence that any proof was checked.
+// The build planner identifies packages; never walk the entire repository
+// or follow links into another tree to discover proof dependencies.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Inventory {
+    pub stamp: u64,
+    pub files: usize,
+}
+
+pub fn inventory(packages: &[String]) -> Result<Inventory, String> {
+    scan(packages, None)
+}
+
+// Take exactly the bytes that were fingerprinted, before starting any prover.
+// Never pass a directory, symlink or client-provided artifact to AnTT.
+pub fn capture(packages: &[String], expected: Inventory) -> Result<Vec<(String, String)>, String> {
+    let mut result = Vec::new();
+    if scan(packages, Some(&mut result))? != expected {
+        return Err(String::from("specifications changed during capture; retry with a fresh snapshot"));
+    }
+    Ok(result)
+}
+
+pub fn paths(packages: &[String], strict: bool) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    for package in packages {
+        let mut pending = vec![package.clone()];
+        while let Some(folder) = pending.pop() {
+            let entries = fs::read_dir(folder.as_str()).map_err(|e| format!("cannot inspect {folder}: {e}"))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("cannot list {folder}: {e}"))?;
+                let path = entry.path();
+                let Some(path) = path.as_path().to_str() else {
+                    if strict { return Err(format!("non-UTF-8 path in {folder}")); }
+                    continue;
+                };
+                let name = path.rsplit_once('/').map_or(path, |parts| parts.1);
+                if folder == *package && !matches!(name, "specs" | "proofs" | "lemmas" | "logic" | "src" | "antt-project.json")
+                    && !name.ends_with(".antt") { continue; }
+                let kind = entry.file_type().map_err(|e| format!("cannot inspect {path}: {e}"))?;
+                if strict && kind.is_symlink()
+                    && (matches!(name, "proofs" | "specs" | "lemmas") || name.ends_with(".antt")
+                        || path.contains("/proofs/") || path.contains("/specs/") || path.contains("/lemmas/")) {
+                    return Err(format!("symlink in proof inputs not supported: {path}"));
+                }
+                if kind.is_dir() {
+                    pending.push(String::from(path));
+                } else if name.ends_with(".antt") || matches!(name, "antt-project.json" | "BUILD.bazel") {
+                    paths.push(String::from(path));
+                }
+            }
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn scan(packages: &[String], mut contents: Option<&mut Vec<(String, String)>>) -> Result<Inventory, String> {
+    let paths = paths(packages, contents.is_some())?;
+    let disk = Overlay::new(&[]);
+    let mut stamp = 0;
+    for path in &paths {
+        let data = disk.contents(path.as_str()).map_err(|e| format!("cannot inspect {path}: {e}"))?;
+        stamp = base::hash_with(stamp, &path.len().to_le_bytes());
+        stamp = base::hash_with(stamp, path.as_bytes());
+        stamp = base::hash_with(stamp, &data.len().to_le_bytes());
+        stamp = base::hash_with(stamp, data.as_slice());
+        if let Some(entries) = &mut contents && path.ends_with(".antt") {
+            let text = String::from_utf8(data).map_err(|_| format!("{path} is not UTF-8"))?;
+            entries.push((String::from(crate::response::relative(path.as_str())), text));
+        }
+    }
+    Ok(Inventory { stamp, files: paths.len() })
+}
+
+// A clause must remain on the same written declaration. Comparing a bag of
+// strings would miss moving a postcondition to a different function.
+fn owner(doc: &Document, at: Span) -> String {
+    let mut path = String::new();
+    for s in &doc.index.symbols {
+        if s.extent.start > at.start || s.extent.end < at.end || matches!(s.kind, 13 | 26) { continue; }
+        if let Some(parent) = s.owner && s.kind == 6 {
+            path.push_str(doc.slice(parent));
+            path.push_str("::");
+        }
+        // The same postcondition under reordered parameters need not be
+        // the same promise. Bind it to the entire written function header.
+        let identity = if s.form == syntax::Form::Function { s.detail } else { s.name };
+        path.push_str(doc.slice(identity));
+        path.push_str("::");
+    }
+    path
+}
+
+pub fn same(old: &Document, new: &Document) -> bool {
+    let before = &old.index.protected;
+    let after = &new.index.protected;
+    before.len() == after.len() && before.iter().zip(after.iter()).all(|(&a, &b)| {
+        old.slice(a) == new.slice(b) && owner(old, a) == owner(new, b)
+    })
+}

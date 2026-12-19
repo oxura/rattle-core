@@ -1,0 +1,24 @@
+#![total]
+mod inventory;
+mod journal;
+use inventory::{Stock, post};
+use journal::{Receipt, record};
+
+pub fn dispatch(s: Stock, qty: u8, serial: u8) -> Receipt
+    requires { qty ≤ s.held }
+    requires { s.sent + qty < 256 }
+    ensures { result.serial ≡ serial }
+    ensures { result.remaining ≡ s.free }
+    ensures { result.open + qty ≡ s.held }
+    ensures { result.delivered ≡ s.sent + qty }
+{
+    let after = post(s, qty);
+    record(s, serial)
+}
+
+fn main() -> u8
+    ensures { result ≡ 13 }
+{
+    let initial = Stock { free: 4, held: 8, sent: 10 };
+    dispatch(initial, 3, 27).delivered
+}

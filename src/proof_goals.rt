@@ -1,0 +1,189 @@
+#![dialect(Rust)]
+
+use crate::json::quote;
+use std::collections::HashSet;
+use std::fmt::Write;
+
+fn subject(header: &str) -> Option<&str> {
+    let (name, reason) = header.strip_prefix("error: `")?.split_once("` has goals that ")?;
+    if name.is_empty() || !matches!(reason, "proofs/ doesn't answer" | "its tactic doesn't prove") {
+        return None;
+    }
+    Some(name)
+}
+
+// The arrow points at the function. A goal can have its own line, but no column.
+fn location(site: &str) -> Option<String> {
+    let (rest, column) = site.rsplit_once(':')?;
+    let (file, line) = rest.rsplit_once(':')?;
+    let line = line.parse::<usize>().ok()?;
+    let column = column.parse::<usize>().ok()?;
+    Some(format!("{{\"file\":{},\"line\":{line},\"column\":{column}}}", quote(file)))
+}
+
+fn claim(line: &str) -> Option<(&str, Option<usize>, &str)> {
+    let (label, goal) = line.strip_prefix("goal ")?.split_once(" : ")?;
+    let (name, number) = match label.split_once(", line ") {
+        Some((name, n)) => (name, Some(n.parse::<usize>().ok()?)),
+        None => (label, None),
+    };
+    if name.is_empty() || name.contains(' ') || name.contains(',') || goal.is_empty() { return None; }
+    Some((name, number, goal))
+}
+
+// The prover gives just one example, not an answer for every goal in the report.
+fn template<'a>(function: &str, lines: &[&'a str]) -> Option<(&'a str, String)> {
+    let start = lines.iter().position(|line| {
+        line.ends_with("answer each goal in proofs/, like this:")
+            || line.ends_with("answer each other goal in proofs/, like this:")
+    })?;
+    let mut code = String::new();
+    for &line in &lines[start + 1..] {
+        let text = line.strip_prefix("  ")?;
+        code.push_str(text);
+        code.push('\n');
+        if text.ends_with(" = grind_qf") {
+            let (answer, _) = text.split_once(' ')?;
+            return Some((answer.strip_prefix(function)?.strip_prefix('-')?, code));
+        }
+    }
+    None
+}
+
+fn append(list: &mut String, value: &str) {
+    if !list.is_empty() { list.push(','); }
+    list.push_str(value);
+}
+
+// Keep the prover's clause delimiters distinct from any nested brackets in the
+// source. Substitutions stay verbatim in the goal or hypothesis that cites it.
+fn clauses(text: &str, list: &mut String) {
+    if !text.contains('⟦') { return; }
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        if c == '⟦' {
+            if depth == 0 { start = at + c.len_utf8(); }
+            depth += 1;
+        } else if c == '⟧' && depth > 0 {
+            depth -= 1;
+            if depth == 0 { append(list, quote(&text[start..at]).as_str()); }
+        }
+    }
+}
+
+struct Fact<'a> {
+    name: &'a str,
+    quoted: String,
+    contracts: String,
+}
+
+// A join's alternatives, including their nested facts, are one entry. Do not
+// promote an individual branch's facts to unconditional hypotheses.
+fn fact<'a>(name: &'a str, first: &str, lines: &[&str], at: &mut usize) -> Fact<'a> {
+    let mut whole = String::new();
+    while let Some(&line) = lines.get(*at) {
+        if !line.starts_with("    ") && !line.starts_with("  | ") && line != "  }" { break; }
+        if whole.is_empty() { whole.push_str(first); }
+        whole.push('\n');
+        whole.push_str(&line[2..]);
+        *at += 1;
+    }
+    let text = if whole.is_empty() { first } else { whole.as_str() };
+    let mut contracts = String::new();
+    clauses(text, &mut contracts);
+    Fact { name, quoted: quote(text), contracts }
+}
+
+fn report(output: &mut String, function: &str, site: Option<String>, lines: &[&str]) {
+    // Inferred contracts of closures have their own context before this marker.
+    let lines = match lines.iter().position(|line| line.starts_with("-- the goals of `")) {
+        Some(at) => &lines[at + 1..],
+        None => lines,
+    };
+    let example = template(function, lines);
+    let mut missing = HashSet::new();
+    for &line in lines {
+        if let Some(answer) = line.strip_prefix("-- `").and_then(|s| s.strip_suffix("` is missing"))
+            && let Some(name) = answer.strip_prefix(function).and_then(|s| s.strip_prefix('-')) {
+            missing.insert(name);
+        }
+    }
+    let mut header = format!("{{\"function\":{}", quote(function));
+    if let Some(location) = site { write!(header, ",\"function_location\":{location}").unwrap(); }
+    let mut givens = String::new();
+    let mut known: Vec<Fact<'_>> = Vec::new();
+    let mut at = 0;
+    while let Some(&line) = lines.get(at) {
+        at += 1;
+        // The prover prints only the changes since the preceding goal.
+        if let Some(lost) = line.strip_prefix("  -- no longer known: ") {
+            known.retain(|entry| !lost.split(", ").any(|name| name == entry.name));
+        } else if let Some(entry) = line.strip_prefix("  ") {
+            if let Some((name, _)) = entry.split_once(" : ") && !name.contains(' ') {
+                known.push(fact(name, entry, lines, &mut at));
+            }
+        } else if let Some(given) = line.strip_prefix("given ") {
+            append(&mut givens, quote(given).as_str());
+        } else if let Some((name, number, goal)) = claim(line) {
+            // A partially supplied proof prints the full sequence for context,
+            // then explicitly lists the missing answers at the end.
+            if !missing.is_empty() && !missing.contains(&name) { continue; }
+            // Repeating a large shared context for hundreds of goals can
+            // amplify a bounded compiler log. The raw report is still returned.
+            if output.len() >= 256 * 1024 { return; }
+            if output.len() > 1 { output.push(','); }
+            output.push_str(header.as_str());
+            write!(output, ",\"name\":{},\"goal\":{}", quote(name), quote(goal)).unwrap();
+            if let Some(n) = number { write!(output, ",\"line\":{n}").unwrap(); }
+            if !givens.is_empty() { write!(output, ",\"givens\":[{givens}]").unwrap(); }
+            let mut contracts = String::new();
+            clauses(goal, &mut contracts);
+            output.push_str(",\"hypotheses\":[");
+            for (i, entry) in known.iter().enumerate() {
+                if i > 0 { output.push(','); }
+                output.push_str(entry.quoted.as_str());
+                if !entry.contracts.is_empty() { append(&mut contracts, entry.contracts.as_str()); }
+            }
+            output.push(']');
+            let mut notes = String::new();
+            while let Some(note) = lines.get(at).and_then(|s| s.strip_prefix("  -- ")) {
+                if note.starts_with("no longer known: ") { break; }
+                append(&mut notes, quote(note).as_str());
+                clauses(note, &mut contracts);
+                at += 1;
+            }
+            if !notes.is_empty() { write!(output, ",\"notes\":[{notes}]").unwrap(); }
+            write!(output, ",\"contracts\":[{contracts}]").unwrap();
+            if let Some((target, code)) = &example && *target == name {
+                write!(output, ",\"proof_template\":{}", quote(code.as_str())).unwrap();
+            }
+            output.push('}');
+        }
+    }
+}
+
+pub fn render(log: &str) -> String {
+    let mut output = String::from("[");
+    let mut input = log.lines();
+    while let Some(header) = input.next() {
+        let Some(function) = subject(header) else { continue };
+        if output.len() >= 256 * 1024 { break; }
+        let mut lines = Vec::new();
+        let mut site = None;
+        let mut indent = "";
+        while let Some(line) = input.next() {
+            if line.is_empty() { break; }
+            // cli/rattle adds four spaces only when it has a source excerpt.
+            if lines.is_empty() && let Some(path) = line.trim_start().strip_prefix("--> ") {
+                site = location(path);
+                indent = "    ";
+            } else if let Some(text) = line.strip_prefix(indent) {
+                lines.push(text);
+            }
+        }
+        report(&mut output, function, site, lines.as_slice());
+    }
+    output.push(']');
+    output
+}

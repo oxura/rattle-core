@@ -1,0 +1,13 @@
+use crate::inventory::Stock;
+
+#[derive(Clone, Copy)]
+pub struct Receipt { pub serial: u8, pub remaining: u8, pub open: u8, pub delivered: u8 }
+
+pub fn record(s: Stock, serial: u8) -> Receipt
+    ensures { result.serial ≡ serial }
+    ensures { result.remaining ≡ s.free }
+    ensures { result.open ≡ s.held }
+    ensures { result.delivered ≡ s.sent }
+{
+    Receipt { serial, remaining: s.free, open: s.held, delivered: s.sent }
+}

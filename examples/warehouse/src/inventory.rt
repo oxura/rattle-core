@@ -1,0 +1,28 @@
+#[derive(Clone, Copy)]
+pub struct Stock { pub free: u8, pub held: u8, pub sent: u8 }
+
+fn release(count: u8, qty: u8) -> u8
+    requires { qty ≤ count }
+    ensures { result + qty ≡ count }
+{
+    count - qty
+}
+
+fn credit(count: u8, qty: u8) -> u8
+    requires { count + qty < 256 }
+    ensures { result ≡ count + qty }
+{
+    count + qty
+}
+
+pub fn post(s: Stock, qty: u8) -> Stock
+    requires { qty ≤ s.held }
+    requires { s.sent + qty < 256 }
+    ensures { result.free ≡ s.free }
+    ensures { result.held + qty ≡ s.held }
+    ensures { result.sent ≡ s.sent + qty }
+{
+    let open = release(s.held, qty);
+    let total = credit(s.sent, qty);
+    Stock { free: s.free, held: open, sent: total }
+}

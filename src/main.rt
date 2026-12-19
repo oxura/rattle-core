@@ -1,0 +1,221 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod agent;
+mod agent_io;
+mod catalog;
+mod check;
+mod completion;
+mod context;
+mod delta;
+mod edit;
+mod edit_sites;
+mod impact;
+mod features;
+mod index;
+mod json;
+mod lookup;
+mod model;
+mod preview;
+mod proof;
+mod proof_goals;
+mod project;
+mod recovery;
+mod rename;
+mod response;
+mod semantic;
+mod signature;
+mod specs;
+mod wire;
+mod workspace;
+
+use json::{Value, quote};
+use model::Document;
+use project::Project;
+use std::io;
+
+const INITIALIZE: &str = r#"{
+    "serverInfo":{"name":"rattle-lsp"},
+    "capabilities":{
+        "positionEncoding":"utf-16",
+        "textDocumentSync":{"openClose":true,"change":2},
+        "documentSymbolProvider":true,
+        "workspaceSymbolProvider":true,
+        "definitionProvider":true,
+        "referencesProvider":true,
+        "hoverProvider":true,
+        "completionProvider":{"triggerCharacters":[".",":"]},
+        "signatureHelpProvider":{"triggerCharacters":["(",","]},
+        "renameProvider":{"prepareProvider":true},
+        "documentFormattingProvider":true
+    }
+}"#;
+
+fn error(id: &str, code: i32, message: &str) -> io::Result<()> {
+    wire::send(format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":{}}}}}",
+        quote(message)
+    ).as_str())
+}
+
+fn reply(id: &str, result: &str) -> io::Result<()> {
+    wire::send(format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}").as_str())
+}
+
+fn workspace_symbols(documents: &[Document], query: &str) -> String {
+    let mut result = String::from("[");
+    let needle = query.to_ascii_lowercase();
+    for doc in documents {
+        let uri = quote(doc.uri.as_str());
+        for symbol in &doc.index.symbols {
+            if matches!(symbol.kind, 13 | 26) {
+                continue;
+            }
+            let name = doc.slice(symbol.name);
+            if !needle.is_empty() && !name.to_ascii_lowercase().as_str().contains(needle.as_str()) {
+                continue;
+            }
+            if result.len() > 1 {
+                result.push(',');
+            }
+            result.push_str(format!(
+                "{{\"name\":{},\"kind\":{},\"location\":{{\"uri\":{uri},\"range\":{}}}}}",
+                quote(name), symbol.kind, doc.range(symbol.name)
+            ).as_str());
+        }
+    }
+    result.push(']');
+    result
+}
+
+fn request(project: &Project, method: &str, params: &Value) -> Option<String> {
+    if method == "workspace/symbol" {
+        return Some(workspace_symbols(project.docs.as_slice(), params.get("query")?.string()?));
+    }
+    let uri = params.get("textDocument")?.get("uri")?.string()?;
+    let file = project.find(uri)?;
+    let doc = &project.docs[file];
+    match method {
+        "textDocument/documentSymbol" => return Some(features::symbols(doc)),
+        "textDocument/formatting" => return Some(features::formatting(doc)),
+        _ => {}
+    }
+    let pos = doc.position(params.get("position")?)?;
+    Some(match method {
+        "textDocument/definition" => features::definition(project, file, pos),
+        "textDocument/hover" => features::hover(project, file, pos),
+        "textDocument/completion" => completion::complete(project, file, pos),
+        "textDocument/signatureHelp" => signature::help(project, file, pos),
+        "textDocument/prepareRename" => rename::prepare(project, file, pos),
+        "textDocument/references" => {
+            let Value::Bool(include) = params.get("context")?.get("includeDeclaration")? else {
+                return None;
+            };
+            features::references(project, file, pos, *include)
+        }
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State { Waiting, Running, Shutdown }
+
+fn serve(mut project: Project) -> io::Result<u8> {
+    let mut state = State::Waiting;
+    while let Some(frame) = wire::read()? {
+        let Some(mut packet) = json::parse(frame.as_str()) else {
+            error("null", -32700, "Parse error")?;
+            continue;
+        };
+        drop(frame);
+        let params = packet.take("params").unwrap_or(Value::Null);
+        let method = packet.get("method").and_then(|value| value.string());
+        let protocol = packet.get("jsonrpc").and_then(|value| value.string());
+        let Some(method) = method else {
+            error("null", -32600, "Invalid Request")?;
+            continue;
+        };
+        if protocol != Some("2.0") {
+            error("null", -32600, "Expected JSON-RPC 2.0")?;
+            continue;
+        }
+        let Some(id) = packet.get("id") else {
+            if method == "exit" {
+                return Ok(if state == State::Shutdown { 0 } else { 1 });
+            }
+            if state == State::Running {
+                if let Some(events) = project.notify(method, params) {
+                    for event in events { wire::send(event.as_str())?; }
+                }
+            }
+            continue;
+        };
+        let id = match id {
+            Value::Number(n) => n.clone(),
+            Value::Str(s) => quote(s.as_str()),
+            _ => {
+                error("null", -32600, "Invalid request id")?;
+                continue;
+            }
+        };
+        let id = id.as_str();
+        match (state, method) {
+            (State::Waiting, "initialize") => {
+                project.document_changes = matches!(params.get("capabilities")
+                    .and_then(|it| it.get("workspace")).and_then(|it| it.get("workspaceEdit"))
+                    .and_then(|it| it.get("documentChanges")), Some(Value::Bool(true)));
+                state = State::Running;
+                reply(id, INITIALIZE)?;
+            }
+            (State::Waiting, _) => error(id, -32002, "Server not initialized")?,
+            (State::Shutdown, _) | (_, "initialize") => error(id, -32600, "Invalid Request")?,
+            (_, "shutdown") => {
+                state = State::Shutdown;
+                reply(id, "null")?;
+            }
+            (_, "textDocument/rename") => {
+                match rename::request(&project, &params) {
+                    Ok(edit) => reply(id, edit.as_str())?,
+                    Err(reason) => error(id, -32602, reason.as_str())?,
+                }
+            }
+            (_, "workspace/symbol" | "textDocument/documentSymbol" | "textDocument/formatting" | "textDocument/hover"
+                | "textDocument/definition" | "textDocument/references" | "textDocument/completion"
+                | "textDocument/signatureHelp" | "textDocument/prepareRename") => {
+                match request(&project, method, &params) {
+                    Some(result) => reply(id, result.as_str())?,
+                    None => error(id, -32602, "Expected an open document and valid parameters")?,
+                }
+            }
+            _ => error(id, -32601, "Method not found")?,
+        }
+    }
+    Ok(if state == State::Shutdown { 0 } else { 1 })
+}
+
+fn main() -> u8 {
+    let Ok(mut args) = std::env::try_args() else { return 1 };
+    let Some(path) = args.nth(1) else {
+        eprintln!("usage: rattle-lsp <rattle library directory> [project.json]");
+        return 1;
+    };
+    let Some(libs) = check::interfaces(path.as_str()) else {
+        eprintln!("rattle-lsp: cannot load core and std interfaces from {path}");
+        return 1;
+    };
+    let Some(project) = Project::new(libs, args.next()) else {
+        eprintln!("rattle-lsp: cannot load project plan or dependency interfaces");
+        return 1;
+    };
+    let result = match args.next() {
+        Some(mode) => agent_io::serve(project, mode.as_str(), args.next()),
+        None => serve(project),
+    };
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("rattle-lsp: {error}");
+            1
+        }
+    }
+}

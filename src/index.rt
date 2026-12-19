@@ -1,0 +1,326 @@
+#![dialect(Rust)]
+
+use crate::check::syntax_message;
+use crate::model::{Index, Span, Symbol};
+use syntax::{AnyNode, Form, Reader, Scratch, Step, TokenKind};
+
+#[derive(Clone, Copy)]
+struct Region {
+    form: Form,
+    scope: Span,
+    owner: Option<Span>,
+}
+
+struct Builder<'a> {
+    text: &'a str,
+    index: Index,
+    scratch: Scratch,
+    // The body parser keeps an item statement as a single opaque token.
+    items: Vec<(Span, Span)>,
+}
+
+pub fn analyze(text: &str) -> Index {
+    let mut builder = Builder {
+        text,
+        index: Index::new(),
+        scratch: Scratch::new(),
+        items: Vec::new(),
+    };
+    let document = Span { start: 0, end: text.len() };
+    builder.file(document, document);
+    if !builder.items.is_empty() {
+        // Parse block items as files, not by recursing down nested functions.
+        while let Some((item, scope)) = builder.items.pop() {
+            builder.file(item, scope);
+        }
+        builder.index.words.sort_unstable_by_key(|word| word.start);
+        builder.index.symbols.sort_unstable_by_key(|symbol| symbol.name.start);
+        builder.index.calls.sort_unstable_by_key(|call| (call.0.start, usize::MAX - call.0.end));
+    }
+    builder.index.errors.sort_unstable_by_key(|error| error.0.start());
+    builder.index
+}
+
+fn child<'a>(node: AnyNode<'a>, index: usize) -> Option<AnyNode<'a>> {
+    let part = node.children().get(index)?;
+    if part.form() == Form::Absent { None } else { Some(part) }
+}
+
+fn part(origin: usize, node: AnyNode<'_>, index: usize) -> Option<Span> {
+    Some(Span::from(origin, child(node, index)?.span()))
+}
+
+// In `impl Trait for module::Type<T>`, the owner is `Type`, not `Trait` or `T`.
+fn impl_owner(origin: usize, node: AnyNode<'_>) -> Option<Span> {
+    let mut ty = match child(node, 3) {
+        Some(receiver) => receiver,
+        None => child(node, 2)?,
+    };
+    loop {
+        ty = match ty.form() {
+            Form::Token => return Some(Span::from(origin, ty.span())),
+            Form::Path => child(ty, ty.children().len().checked_sub(1)?)?,
+            Form::Segment | Form::FnSegment | Form::LevelFnSegment => child(ty, 0)?,
+            Form::ReferenceType => child(ty, 3)?,
+            Form::PointerType => child(ty, 1)?,
+            _ => return None,
+        };
+    }
+}
+
+impl Builder<'_> {
+    fn file(&mut self, item: Span, scope: Span) {
+        let text = self.text;
+        let file = syntax::parse_file(&text[item.start..item.end]);
+        for &(span, error) in file.errors() {
+            self.index.contracts_unknown = true;
+            self.error(item.start, span, error);
+        }
+        crate::semantic::imports(&file, item.start, scope, &mut self.index.imports);
+        self.walk(file.reader(), item.start, scope);
+    }
+
+    fn error(&mut self, origin: usize, span: base::Span, error: syntax::Error) {
+        let absolute = base::Span::new(origin as u32 + span.start(), span.len());
+        self.index.errors.push((absolute, syntax_message(error)));
+    }
+
+    fn walk(&mut self, mut reader: Reader<'_, '_>, origin: usize, scope: Span) {
+        let mut here = Region { form: Form::Absent, scope, owner: None };
+        let mut outer = Vec::new();
+        while let Some(step) = reader.step() {
+            let (node, parent) = match step {
+                Step::Enter { node, parent, .. } => (node, parent),
+                Step::Leave(node) => {
+                    if here.form == node.form() {
+                        if let Some(previous) = outer.pop() {
+                            here = previous;
+                        }
+                    }
+                    continue;
+                }
+            };
+            let span = Span::from(origin, node.span());
+            match node.form() {
+                Form::Clause | Form::GhostUse | Form::GhostMacro | Form::Ghost | Form::GhostField
+                | Form::Logic | Form::LevelParameter => self.index.protected.push(span),
+                Form::Attribute => {
+                    if let Some(name) = part(origin, node, 1) {
+                        let attribute = &self.text[name.start..name.end];
+                        if syntax::is_contract_attribute(attribute)
+                            || matches!(attribute, "cfg" | "cfg_attr" | "dialect" | "test" | "targets") {
+                            self.index.protected.push(span);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            match node.form() {
+                Form::Token => {
+                    if let Some(body_text) = step.body() {
+                        // A body tree never contains another Function node. Its
+                        // item statements go on the separate work list above.
+                        match syntax::parse_body_text(body_text, &mut self.scratch) {
+                            Ok(body) => {
+                                self.walk(body.reader(), span.start, span);
+                                body.recycle(&mut self.scratch);
+                            }
+                            Err((at, error)) => {
+                                // A body parse can fail while parse_file still knows
+                                // the exact header and brace boundaries. Never infer
+                                // the absence of ghost code from a partial tree.
+                                let body = &self.text[span.start..span.end];
+                                self.index.contracts_unknown |= syntax::may_have_antt(body)
+                                    || body.contains('#') || body.contains('!');
+                                self.error(span.start, at, error);
+                            }
+                        }
+                    } else if matches!(node.token(), TokenKind::Identifier | TokenKind::SelfValue
+                        | TokenKind::SelfType | TokenKind::Super | TokenKind::Crate)
+                    {
+                        self.index.words.push(span);
+                    }
+                    reader.pass();
+                }
+                Form::Call | Form::MethodCall | Form::FieldAccess | Form::StructLiteral
+                | Form::StructPattern | Form::VariantPattern => {
+                    if let Some(name) = crate::semantic::call_name(origin, node) {
+                        self.index.calls.push((span, name));
+                    }
+                    if matches!(node.form(), Form::StructLiteral | Form::StructPattern) && let Some(fields) = child(node, 1) {
+                        for i in 0..fields.children().len() {
+                            let field = fields.children().element(i);
+                            let (label, value) = match field.form() {
+                                Form::Token => (Some(Span::from(origin, field.span())), Some(Span::from(origin, field.span()))),
+                                Form::Binding => (part(origin, field, 3), Some(Span::from(origin, field.span()))),
+                                _ => (part(origin, field, 0), part(origin, field, 1)),
+                            };
+                            if let (Some(label), Some(value)) = (label, value) {
+                                self.index.labels.push((span, label, value.start));
+                            }
+                        }
+                    }
+                }
+                Form::ItemStatement => {
+                    self.items.push((span, here.scope));
+                    reader.pass();
+                }
+                Form::Clause | Form::GhostUse | Form::GhostMacro => {
+                    self.index.opaque.push(span);
+                    reader.pass();
+                }
+                _ => {
+                    if let Some(inner) = self.enter(origin, node, parent, span, here) {
+                        outer.push(here);
+                        here = inner;
+                    }
+                }
+            }
+        }
+    }
+
+    fn enter(
+        &mut self,
+        origin: usize,
+        node: AnyNode<'_>,
+        parent: AnyNode<'_>,
+        span: Span,
+        here: Region,
+    ) -> Option<Region> {
+        let form = node.form();
+        if matches!(form, Form::Macro | Form::MacroItem | Form::MacroType | Form::MacroPattern | Form::MacroRules) {
+            self.index.opaque.push(span);
+        }
+        match form {
+            Form::Block => return Some(Region { form, scope: span, owner: None }),
+            Form::Closure | Form::If | Form::While => {
+                // A let-chain ends with the successful branch, never the else.
+                let block = match form { Form::Closure => 4, Form::If => 1, _ => 2 };
+                return Some(Region { form, scope: part(origin, node, block)?, owner: None });
+            }
+            Form::Impl => return Some(Region {
+                form, scope: part(origin, node, 6)?, owner: impl_owner(origin, node),
+            }),
+            Form::TypeParameter | Form::ConstParameter => {
+                let name = part(origin, node, 1)?;
+                self.index.symbols.push(Symbol {
+                    name, extent: span, detail: span, kind: 26, owner: None, form,
+                    scope: Span { start: name.start, end: here.scope.end },
+                });
+                return None;
+            }
+            Form::LetStatement | Form::Let | Form::For | Form::Arm | Form::Parameter | Form::Receiver => {
+                let slot = match form { Form::For => 1, Form::Receiver => 3, _ => 0 };
+                let pattern = child(node, slot)?;
+                let binding = Span::from(origin, pattern.span());
+                let mut detail = span;
+                let scope = match form {
+                    Form::Parameter | Form::Receiver => here.scope,
+                    Form::For => {
+                        detail.end = binding.end;
+                        part(origin, node, 3)?
+                    }
+                    Form::Arm => {
+                        detail = binding;
+                        Span { start: binding.end, end: span.end }
+                    }
+                    _ => {
+                        // Do not shadow an outer binding in this initializer or let-else.
+                        detail.end = if form == Form::LetStatement {
+                            part(origin, node, 1).unwrap_or(binding).end
+                        } else {
+                            binding.end
+                        };
+                        Span { start: span.end, end: here.scope.end }
+                    }
+                };
+                self.bindings(origin, pattern, span, detail, scope);
+                if form == Form::Arm {
+                    return Some(Region { form, scope, owner: None });
+                }
+                return None;
+            }
+            _ => {}
+        }
+
+        // Child slots follow syntax::Form: name, LSP SymbolKind, contents.
+        let (slot, kind, contents): (usize, u32, Option<usize>) = match form {
+            Form::Function => {
+                let method = matches!(here.form, Form::Impl | Form::Trait);
+                (1, if method { 6 } else { 12 }, Some(7))
+            }
+            Form::Module => (0, 2, Some(1)),
+            Form::Struct => (0, 23, Some(3)),
+            Form::TupleStruct => (0, 23, Some(2)),
+            Form::Enum => (0, 10, Some(3)),
+            Form::Variant => (1, 22, Some(2)),
+            Form::Trait => (0, 11, Some(4)),
+            Form::Field => (3, 8, None),
+            Form::GhostField => (2, 8, None),
+            Form::TypeAlias => (0, 5, None),
+            Form::Const | Form::Ghost => (0, 14, None),
+            Form::Static => (1, 14, None),
+            Form::MacroRules => (0, 12, Some(1)),
+            _ => return None,
+        };
+        let token = child(node, slot)?;
+        if token.token() != TokenKind::Identifier {
+            return None;
+        }
+        let name = Span::from(origin, token.span());
+        let extent = if parent.form() == Form::Item { Span::from(origin, parent.span()) } else { span };
+        let body = contents.and_then(|index| part(origin, node, index));
+        let mut detail = extent;
+        if let Some(body) = body {
+            if !matches!(form, Form::TupleStruct | Form::Variant) {
+                let header = &self.text[extent.start..body.start];
+                detail.end = extent.start + header.trim_end().len();
+            }
+        }
+        self.index.symbols.push(Symbol { name, extent, detail, scope: here.scope, owner: here.owner, kind, form });
+        if contents.is_some() || form == Form::TypeAlias {
+            let scope = body.unwrap_or(extent);
+            return Some(Region { form, scope, owner: Some(name) });
+        }
+        None
+    }
+
+    // Follow only binding positions: e.g. in Some(Point { x: y }), only y binds.
+    fn bindings(
+        &mut self,
+        origin: usize,
+        pattern: AnyNode<'_>,
+        extent: Span,
+        detail: Span,
+        scope: Span,
+    ) {
+        let mut pending = Vec::new();
+        let mut next = Some(pattern);
+        while let Some(node) = next {
+            next = match node.form() {
+                Form::Token => {
+                    if matches!(node.token(), TokenKind::Identifier | TokenKind::SelfValue) {
+                        let name = Span::from(origin, node.span());
+                        self.index.symbols.push(Symbol { name, extent, detail, scope, kind: 13, owner: None, form: node.form() });
+                    }
+                    None
+                }
+                Form::Binding => child(node, 3),
+                Form::ReferencePattern | Form::VariantPattern | Form::StructPattern | Form::FieldPattern => child(node, 1),
+                // Alternatives declare the same names in a single scope.
+                Form::OrPattern => child(node, 0),
+                Form::List | Form::TuplePattern | Form::SlicePattern | Form::AtPattern => {
+                    let parts = node.children();
+                    for index in (1..parts.len()).rev() {
+                        pending.push(parts.element(index));
+                    }
+                    parts.get(0)
+                }
+                _ => None,
+            };
+            if next.is_none() {
+                next = pending.pop();
+            }
+        }
+    }
+}

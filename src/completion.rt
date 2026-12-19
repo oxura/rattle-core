@@ -1,0 +1,298 @@
+#![dialect(Rust)]
+
+use crate::json::quote;
+use crate::lookup::{self, Context};
+use crate::project::Project;
+use crate::semantic::{Analysis, Key, symbol_at};
+use base::SmallVec;
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use types::{Head, ItemKind, LangItem, Lifetime, Owner, Ty};
+
+pub struct Member {
+    pub name: String,
+    pub key: Key,
+    kind: u32,
+    detail: String,
+}
+
+// Items::all decodes every packed dependency. Paths are separately indexed:
+// only names admitted by BodyScope need a full signature.
+fn paths(items: &types::Items) -> impl Iterator<Item = &str> {
+    let libraries = items.libraries().iter().flat_map(|library| {
+        (0..library.len()).filter_map(move |i| std::str::from_utf8(library.path(i)?).ok())
+    });
+    libraries.chain(items.added().iter().map(|it| it.path().as_str()))
+}
+
+fn method_names(analysis: &Analysis) -> &[String] {
+    if let Some(names) = analysis.methods.get() { return names.as_slice(); }
+    let mut names = Vec::new();
+    for path in paths(analysis.defs.items()) {
+        if let Some((_, name)) = path.rsplit_once("::") && name.as_bytes().iter().all(|&b| syntax::is_word(b)) {
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    analysis.methods.get_or_insert(names.into_iter().map(String::from).collect()).as_slice()
+}
+
+fn detail(cx: Context<'_>, key: Key) -> String {
+    if let Some((file, span)) = cx.declaration(key) {
+        let doc = &cx.project.docs[file];
+        if let Some(s) = symbol_at(doc, span) {
+            return String::from(doc.slice(s.detail).trim().lines().next().unwrap_or(""));
+        }
+    }
+    if let Key::Item(id) = key && let Some((label, _)) = lookup::signature(cx, id) { return label; }
+    String::new()
+}
+
+fn target(items: &types::Items, solver: &traits::Solver<'_>, types: &mut types::Inference, ty: Ty) -> Option<Ty> {
+    let head = types.inner.head(ty);
+    match head {
+        Head::Reference(_) => return types.inner.children(ty).first().copied(),
+        Head::Array => {
+            let element = *types.inner.children(ty).first()?;
+            return Some(types.inner.make(Head::Named(items.lang(LangItem::RefSlice)?), &[Lifetime::Inferred], &[element]));
+        }
+        Head::Named(id) if items.lang(LangItem::RefSlice) == Some(id) || items.lang(LangItem::RefStr) == Some(id) => return None,
+        Head::Named(_) | Head::Parameter(_) | Head::Part(_) => {}
+        _ => return None,
+    }
+    for lang in [LangItem::Deref, LangItem::DerefSlice, LangItem::DerefStr, LangItem::DerefUnsized] {
+        let Some(id) = items.lang(lang) else { continue };
+        if !solver.proved().has_candidate(&types.inner, id, ty) { continue; }
+        if lang == LangItem::DerefStr {
+            if solver.proved().probe(&mut types.inner, id, ty) == traits::Implements::Maybe {
+                return Some(types.inner.make(Head::Named(items.lang(LangItem::RefStr)?), &[Lifetime::Inferred], &[]));
+            }
+            continue;
+        }
+        let ItemKind::Trait(trait_def) = items.find(id)?.kind() else { continue };
+        let index = trait_def.parts().iter().enumerate().skip(1)
+            .find_map(|(i, p)| matches!(p, types::Part::Type(_)).then_some(i as u32))?;
+        let Some(out) = solver.proved().possible_part(&mut types.inner, id, index, ty) else { continue };
+        if matches!(types.inner.head(out), Head::Error | Head::Unknown(_)) { continue; }
+        if lang == LangItem::DerefSlice {
+            return Some(types.inner.make(Head::Named(items.lang(LangItem::RefSlice)?), &[Lifetime::Inferred], &[out]));
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn expression_type(facts: &crate::semantic::Facts, end: usize, types: &types::Inference) -> Option<Ty> {
+    facts.expressions.iter().filter(|(span, ty)| {
+        span.end == end && !matches!(types.inner.head(*ty), Head::Error | Head::Unknown(_))
+    }).min_by_key(|site| site.0.start).map(|site| site.1)
+}
+
+// An unfinished call may not yet have an instantiated Callee in the tree.
+// Let the solver match its receiver against the selected impl.
+pub fn method_signature(cx: Context<'_>, owner: base::ItemId, method: base::ItemId, facts: &crate::semantic::Facts,
+    end: usize, types: &mut types::Inference) -> Option<(String, Vec<String>)> {
+    let items = cx.analysis.defs.items();
+    let item = items.find(method)?;
+    let ItemKind::Function(sig) = item.kind() else { return None };
+    let solver = traits::Solver::new(items, &cx.analysis.impls, types, owner)?;
+    let mut ty = expression_type(facts, end, types)?;
+    for _ in 0..items.limits().search_depth() {
+        let mut args = SmallVec::new();
+        if solver.proved().method_arguments(&mut types.inner, item, sig.owner(), ty, &mut args).is_some() {
+            return lookup::instantiated(cx, method, owner, types, args.as_slice());
+        }
+        ty = target(items, &solver, types, ty)?;
+    }
+    None
+}
+
+fn suggest(cx: Context<'_>, owner: base::ItemId, mut ty: Ty, types: &mut types::Inference, prefix: &str) -> Option<Vec<Member>> {
+    let items = cx.analysis.defs.items();
+    let solver = traits::Solver::new(items, &cx.analysis.impls, types, owner)?;
+    let mut scope = resolve::BodyScope::new(&cx.analysis.defs, owner, &mut types.inner)?;
+    let mut result = Vec::new();
+    let mut receivers = vec![ty];
+    for _ in 0..items.limits().search_depth() {
+        let Some(next) = target(items, &solver, types, ty) else { break };
+        if receivers.iter().any(|&seen| traits::proved::are_equal(&types.inner, seen, next)) { break; }
+        receivers.push(next);
+        ty = next;
+    }
+    for &ty in &receivers {
+        let Head::Named(id) = types.inner.head(ty) else { continue };
+        let Some(item) = items.find(id) else { continue };
+        let ItemKind::Type(def) = item.kind() else { continue };
+        if def.is_enum() { continue; }
+        let Some(v) = def.variants().first() else { continue };
+        let args = types.inner.children(ty).to_vec();
+        for (index, field) in v.fields().iter().enumerate() {
+            let name = field.name();
+            if !name.starts_with(prefix) || !scope.can_see(field.visibility()) { continue; }
+            let key = Key::Field(id, index as u32);
+            let ty = types.inner.instantiate(item.table(), field.ty(), &args, &mut Vec::new());
+            let detail = typeck::name_of_type(items, &types.inner, owner, ty).map_or_else(
+                || detail(cx, key), |ty| format!("{name}: {ty}"));
+            result.push(Member { name: String::from(name), key, kind: 5, detail });
+        }
+    }
+    for name in method_names(cx.analysis) {
+        if !name.as_str().starts_with(prefix) { continue; }
+        let mut methods = SmallVec::new();
+        for &receiver in &receivers {
+            scope.add_inherent_methods(&types.inner, name.as_str(), receiver, &mut methods);
+        }
+        scope.add_trait_methods(name.as_str(), &mut methods);
+        for method in methods.as_slice() {
+            let applies = match method.signature.owner() {
+                Owner::Impl(id) => receivers.iter().any(|&receiver| {
+                    let Some(implementation) = items.find(id) else { return false };
+                    let ItemKind::Impl(header) = implementation.kind() else { return false };
+                    traits::may_match(implementation.own_table(), header.self_ty(), &types.inner, receiver)
+                        && !solver.proved().fails_impl(&mut types.inner, id, receiver)
+                }),
+                Owner::Trait(id, _) | Owner::Final(id) => receivers.iter().any(|&receiver| {
+                    solver.proved().probe(&mut types.inner, id, receiver) == traits::Implements::Maybe
+                }),
+                Owner::Module => false,
+            };
+            if !applies { continue; }
+            let key = Key::Item(method.item.id());
+            if !result.iter().any(|m| m.key == key) {
+                result.push(Member { name: name.clone(), key, kind: 2, detail: detail(cx, key) });
+            }
+        }
+    }
+    Some(result)
+}
+
+pub fn members(cx: Context<'_>, dot: usize, prefix: &str) -> Vec<Member> {
+    let Some((owner, facts)) = cx.facts(dot) else { return Vec::new() };
+    let end = cx.doc.text()[..dot].trim_end().len();
+    let mut types = facts.inference.lock().unwrap();
+    let Some(ty) = expression_type(facts, end, &types) else { return Vec::new() };
+    let mark = types.checkpoint();
+    let result = suggest(cx, owner, ty, &mut types, prefix).unwrap_or_default();
+    types.rewind(mark);
+    result
+}
+
+fn path_entries(cx: Context<'_>, pos: usize, path: &str, prefix: &str, entries: &mut BTreeMap<String, (u32, String)>) {
+    let items = cx.analysis.defs.items();
+    // Enumerate known names, but offer a path only if the original resolver
+    // accepts it here, including the crate's re-exports and private boundaries.
+    let mut names = Vec::new();
+    let owner = cx.resolve(pos, path);
+    if let Some(Key::Item(id)) = owner && let Some(item) = items.find(id)
+        && let ItemKind::Type(def) = item.kind() && def.is_enum() {
+        for variant in def.variants() {
+            if variant.name().starts_with(prefix) {
+                entries.insert(String::from(variant.name()), (20, String::from(item.name())));
+            }
+        }
+    }
+    let suffix = path.strip_prefix("std::").unwrap_or(path);
+    let mut children = BTreeMap::new();
+    for candidate in paths(items) {
+        let Some((module, name)) = candidate.rsplit_once("::") else { continue };
+        if let Some((krate, child)) = module.split_once("::")
+            && (krate == path || (path == "std" && matches!(krate, "core" | "alloc"))
+                || (path == "crate" && krate == cx.analysis.defs.krate()))
+            && child.starts_with(prefix) && child.as_bytes().iter().all(|&b| syntax::is_word(b)) {
+            children.entry(child).or_insert_with(Vec::new).push(name);
+        }
+        if !name.starts_with(prefix) { continue; }
+        let matches = module == suffix || module.strip_suffix(suffix).is_some_and(|s| s.ends_with("::"));
+        if matches || owner.is_some() || module.split("::").next() == Some(cx.analysis.defs.krate()) {
+            names.push(name);
+        }
+    }
+    // The public API doesn't expose the module namespace. Require a
+    // resolvable member before offering an inferred child module.
+    for (child, candidates) in children {
+        if candidates.iter().any(|name| cx.resolve(pos, format!("{path}::{child}::{name}").as_str()).is_some()) {
+            entries.insert(String::from(child), (9, String::new()));
+        }
+    }
+    for &dep in &cx.project.units[cx.unit].deps {
+        for &file in &cx.project.units[dep].files {
+            let doc = &cx.project.docs[file];
+            for s in &doc.index.symbols {
+                if !matches!(s.kind, 6 | 8 | 13 | 26) && doc.slice(s.name).starts_with(prefix) {
+                    names.push(doc.slice(s.name));
+                }
+            }
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        if !name.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            || !name.as_bytes().iter().all(|&b| syntax::is_word(b)) { continue; }
+        let full = format!("{path}::{name}");
+        if let Some(key) = cx.resolve(pos, full.as_str()) {
+            if owner == Some(key) { continue; }
+            let kind = match key.item().and_then(|id| items.find(id)).map(|it| it.kind()) {
+                Some(ItemKind::Function(_)) => 3,
+                Some(ItemKind::Type(_)) => 22,
+                _ => 21,
+            };
+            entries.insert(String::from(name), (kind, detail(cx, key)));
+        }
+    }
+}
+
+pub fn complete(project: &Project, file: usize, pos: usize) -> String {
+    let text = project.docs[file].text();
+    if !crate::recovery::in_code(text, pos) { return String::from("[]"); }
+    let prefix = crate::recovery::prefix(text, pos);
+    let before = text[..prefix.start].trim_end();
+    let start = lookup::path_start(text, prefix.start);
+    let spelling = &text[prefix.start..pos];
+    let context = Context::at(project, file);
+    let doc = context.map_or(&project.docs[file], |c| c.doc);
+    let mut entries = BTreeMap::new();
+    if before.ends_with('.') && !before.ends_with("..") {
+        if let Some(cx) = context {
+            for m in members(cx, before.len() - 1, spelling) {
+                entries.entry(m.name).or_insert((m.kind, m.detail));
+            }
+        }
+    } else if start < prefix.start && before.ends_with("::") {
+        if let Some(cx) = context {
+            path_entries(cx, pos, text[start..before.len()-2].trim_end(), spelling, &mut entries);
+        }
+    } else {
+        if let Some(cx) = context {
+            if spelling.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) {
+                for name in method_names(cx.analysis) {
+                    if name.as_str().starts_with(spelling) && let Some(key) = cx.resolve(pos, name.as_str()) {
+                        let kind = if matches!(key, Key::Variant(_, _)) { 20 } else { 22 };
+                        entries.insert(name.clone(), (kind, detail(cx, key)));
+                    }
+                }
+            }
+            for import in &doc.index.imports {
+                if !(import.scope.start <= pos && pos <= import.scope.end) { continue; }
+                if import.glob {
+                    if let Some(path) = import.path.as_str().strip_suffix("::") { path_entries(cx, pos, path, spelling, &mut entries); }
+                    continue;
+                }
+                let name = doc.slice(import.alias.unwrap_or(import.name));
+                if name.starts_with(spelling) {
+                    let description = cx.imported(import).map_or_else(|| import.path.clone(), |key| detail(cx, key));
+                    entries.insert(String::from(name), (9, description));
+                }
+            }
+        }
+        crate::features::local_entries(doc, pos, spelling, &mut entries);
+    }
+    let mut result = String::from("[");
+    for (name, (kind, detail)) in entries {
+        if result.len() > 1 { result.push(','); }
+        write!(result, "{{\"label\":{},\"kind\":{kind},\"detail\":{}}}", quote(name.as_str()), quote(detail.as_str())).unwrap();
+    }
+    result.push(']');
+    result
+}

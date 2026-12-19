@@ -1,0 +1,166 @@
+#![dialect(Rust)]
+
+mod receipt;
+
+use crate::agent::State;
+use crate::catalog::Catalog;
+use crate::edit_sites;
+use crate::json::{Value, quote};
+use crate::model::Span;
+use crate::preview::{Edit, Inputs, fields};
+use crate::project::Project;
+use crate::proof::worker::Worker;
+use crate::response::{View, relative};
+use std::collections::HashSet;
+use std::fmt::Write;
+
+struct Policy<'a> {
+    preserve_api: bool,
+    no_new_dependencies: bool,
+    require: &'a str,
+}
+
+fn policy(params: &Value) -> Result<Policy<'_>, String> {
+    let Some(c) = params.get("constraints") else {
+        return Ok(Policy { preserve_api: true, no_new_dependencies: false, require: "check" });
+    };
+    fields(c, &["preserve_api", "no_new_dependencies", "require"])?;
+    let flag = |name: &str, default: bool| match c.get(name) {
+        None => Ok(default), Some(Value::Bool(b)) => Ok(*b), _ => Err(format!("expected boolean {name}")),
+    };
+    let require = match c.get("require") {
+        None => "check",
+        Some(value) => value.string().filter(|s| matches!(*s, "check" | "trial" | "verify"))
+            .ok_or_else(|| String::from("require must be check, trial or verify"))?,
+    };
+    Ok(Policy { preserve_api: flag("preserve_api", true)?, no_new_dependencies: flag("no_new_dependencies", false)?, require })
+}
+
+struct Change<'a> {
+    index: usize,
+    part: &'a str,
+    expression: Option<&'a str>,
+    edit: Edit<'a>,
+}
+
+fn resolve<'a>(view: &View<'_>, catalog: &Catalog, value: &'a Value) -> Result<Change<'a>, String> {
+    fields(value, &["target", "part", "expression", "text", "expected"])?;
+    let field = |name: &str| value.get(name).and_then(Value::string).ok_or_else(|| format!("expected string {name}"));
+    let target = field("target")?;
+    let index = view.resolve(catalog, target, true)?;
+    if view.id(index).as_str() != target { return Err(String::from("edit requires an entity id from inspect")); }
+    let part = field("part")?;
+    let expression = if part == "expression" { Some(field("expression")?) }
+        else if value.get("expression").is_some() { return Err(String::from("unexpected expression selector")); }
+        else { None };
+    let span = edit_sites::resolve(view, catalog, index, part, expression)?;
+    let file = catalog.entities[index].file;
+    let doc = &view.project.docs[file];
+    let name = relative(doc.path.as_str());
+    if !name.ends_with(".rt") && !name.ends_with(".rs") { return Err(format!("not a Rattle source: {name}")); }
+    let before = doc.slice(span);
+    if field("expected")? != before { return Err(format!("expected text mismatch in {name}")); }
+    let text = field("text")?;
+    if text == before || text.is_empty() { return Err(String::from("expected a different, non-empty replacement node")); }
+    Ok(Change { index, part, expression, edit: Edit { file, span, text } })
+}
+
+// The replacement must be *one* compiler-backed node in the result. Merely
+// compiling the file also accepts an escaping brace, an injected sibling, or
+// a binary expression that re-associates with its unedited surroundings.
+fn structure(base: &Project, catalog: &Catalog, branch: &Project, next: &Catalog, changes: &[Change<'_>]) -> bool {
+    let mut file = None;
+    let mut removed = 0;
+    let mut added = 0;
+    for change in changes {
+        let edit = change.edit;
+        if file != Some(edit.file) { file = Some(edit.file); removed = 0; added = 0; }
+        let start = edit.span.start - removed + added;
+        removed += edit.span.end - edit.span.start;
+        added += edit.text.len();
+        let span = Span { start, end: start + edit.text.len() };
+        let a = &catalog.entities[change.index];
+        let Some(b) = a.key.and_then(|key| next.local(a.unit, key)) else { return false };
+        let left = &base.docs[a.file];
+        let right = &branch.docs[b.file];
+        if a.kind != b.kind || a.path != b.path || left.path != right.path || a.compiler_path(base) != b.compiler_path(branch)
+            || !edit_sites::matches(branch, b, change.part, span) { return false; }
+    }
+    true
+}
+
+fn plan(view: &View<'_>, changes: &[Change<'_>]) -> String {
+    let mut out = String::from("{\"coordinates\":\"base_utf8_half_open\",\"order\":\"descending_per_file\",\"edits\":[");
+    for change in changes.iter().rev() {
+        let edit = change.edit;
+        let doc = &view.project.docs[edit.file];
+        if !out.as_str().ends_with('[') { out.push(','); }
+        write!(out, "{{\"target\":\"{}\",\"part\":\"{}\",\"file\":{},\"start\":{},\"end\":{},\"expected\":{},\"text\":{}",
+            view.id(change.index), change.part, quote(relative(doc.path.as_str())), edit.span.start, edit.span.end,
+            quote(doc.slice(edit.span)), quote(edit.text)).unwrap();
+        if let Some(token) = change.expression { write!(out, ",\"expression\":{}", quote(token)).unwrap(); }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+pub fn run(view: &View<'_>, catalog: &Catalog, params: &Value, state: &State, branch: &mut Project) -> Result<String, String> {
+    let base = view.project;
+    let policy = policy(params)?;
+    let Some(items) = params.get("changes").and_then(Value::array) else { return Err(String::from("expected changes array")) };
+    if items.is_empty() || items.len() > 16 { return Err(String::from("expected 1..16 changes")); }
+    let mut changes = Vec::with_capacity(items.len());
+    for item in items { changes.push(resolve(view, catalog, item)?); }
+    changes.sort_unstable_by_key(|c| (c.edit.file, c.edit.span.start));
+    let mut inputs = Inputs::new(base);
+    let edits: Vec<_> = changes.iter().map(|c| c.edit).collect();
+    let (candidate, next, delta) = inputs.evaluate(view, catalog, branch, &edits, None)?;
+    let mut reasons = Vec::new();
+    if !delta.preserved { reasons.push("contracts_changed_or_unavailable"); }
+    if next.unavailable != 0 || branch.units.iter().any(|u| !u.checked || !u.issues.is_empty()) {
+        reasons.push("static_analysis_failed");
+    } else if !structure(base, catalog, branch, &next, &changes) {
+        reasons.push("node_or_contract_owner_changed");
+    }
+    if policy.preserve_api && !delta.same_api { reasons.push("api_changed_or_unavailable"); }
+    if policy.no_new_dependencies {
+        if delta.dependencies_added != 0 { reasons.push("dependency_added"); }
+        if delta.incomplete_graph { reasons.push("incomplete_dependency_comparison"); }
+    }
+    let mut impact = String::new();
+    let mut seen = HashSet::new();
+    for change in &changes {
+        if !seen.insert(change.index) { continue; }
+        if !impact.is_empty() { impact.push(','); }
+        impact.push_str(crate::impact::run(base, catalog, view.snapshot, change.index, 3, 5, 0).as_str());
+    }
+    let mut proof = String::from("null");
+    if policy.require != "check" && reasons.is_empty() {
+        let request = crate::proof::Request::new(view, catalog, params, state, policy.require == "trial")?;
+        let proposed = View { project: branch, snapshot: view.snapshot, request: view.request };
+        let outcome = request.check(&proposed, &next, delta.preserved)?;
+        if !outcome.passed { reasons.push("proof_requirement_failed"); }
+        let reuse = if policy.require == "verify" { "exact_session_trace" } else { "never" };
+        proof = format!("{{\"axiom_policy\":\"deny\",\"scope\":\"all_plan_units\",\"reuse_policy\":\"{reuse}\",{}}}", outcome.fields);
+    }
+    // Proof and hashing use separate, sequential connections to the same
+    // supervisor. Never hold a hash connection while waiting on the prover.
+    let mut worker = Worker::connect()?;
+    let files = receipt::manifest(base, branch, state, &mut worker)?;
+    let proposed = plan(view, &changes);
+    let proposal = worker.seal(proposed.as_str())?;
+    let status = if reasons.is_empty() { "ready" } else { "blocked" };
+    let accepted = if reasons.is_empty() { proposed.as_str() } else { "null" };
+    let refusals: Vec<_> = reasons.iter().map(|r| quote(r)).collect();
+    let record = format!(concat!("{{\"operation\":\"edit\",\"basis\":\"disk\",\"snapshot\":\"{}\",\"candidate\":\"{}\",\"applied\":false,",
+        "\"status\":\"{}\",\"reasons\":[{}],\"constraints\":{{\"preserve_api\":{},\"no_new_dependencies\":{},\"require\":\"{}\"}},",
+        "\"impact\":[{}],\"preview\":{{{}}},\"proof\":{},\"plan\":{},",
+        "\"provenance\":{{\"scheme\":\"sha256-sorted-compact-utf8-json-v1\",\"build_plan\":\"{}\",\"proposal_sha256\":\"{}\",\"files\":[{}]}},",
+        "\"client_requires\":[\"lock_workspace\",\"no_dirty_buffers\",\"replay_plan_id\",\"compare_all_inputs\",\"atomic_replace_not_in_place\",\"check_output_hashes\"]}}"),
+        view.snapshot, candidate, status, refusals.join(","), policy.preserve_api, policy.no_new_dependencies, policy.require,
+        impact, delta.fields, proof, accepted, state.plan, proposal, files);
+    let result = receipt::finish(record, params.get("plan_id").and_then(Value::string), &mut worker)?;
+    inputs.validate()?;
+    Ok(result)
+}

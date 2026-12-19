@@ -1,0 +1,596 @@
+#![dialect(Rust)]
+
+use crate::model::{Document, Span, Symbol};
+use crate::project::Project;
+use crate::workspace::Overlay;
+use base::ItemId;
+use resolve::{BodyScope, Definitions};
+use std::cell::OnceCell;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use syntax::{AnyNode, Form, ItemKind as Written, TokenKind};
+use typeck::{Callee, ExprKind};
+use types::{Head, Inference, ItemKind, Ty};
+
+pub fn call_name(origin: usize, node: AnyNode<'_>) -> Option<Span> {
+    let mut part = match node.form() {
+        Form::Call | Form::StructLiteral | Form::StructPattern | Form::VariantPattern => node.children().get(0)?,
+        Form::MethodCall | Form::FieldAccess => node.children().get(1)?,
+        _ => return None,
+    };
+    if part.form() == Form::Path {
+        let parts = part.children();
+        part = parts.get(parts.len().checked_sub(1)?)?;
+    }
+    if part.form() == Form::Segment { part = part.children().get(0)?; }
+    (part.form() == Form::Token && part.token() == TokenKind::Identifier)
+        .then_some(Span::from(origin, part.span()))
+}
+
+pub fn symbol_at(doc: &Document, name: Span) -> Option<&Symbol> {
+    let symbols = doc.index.symbols.as_slice();
+    let i = symbols.binary_search_by_key(&name.start, |s| s.name.start).ok()?;
+    (symbols[i].name == name).then_some(&symbols[i])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Key {
+    Item(ItemId),
+    Field(ItemId, u32),
+    Variant(ItemId, u32),
+    VariantField(ItemId, u32, u32),
+    Local(Span),
+}
+
+impl Key {
+    pub fn item(self) -> Option<ItemId> {
+        match self {
+            Key::Item(it) | Key::Field(it, _) | Key::Variant(it, _) | Key::VariantField(it, _, _) => Some(it),
+            Key::Local(_) => None,
+        }
+    }
+
+    fn field(id: ItemId, variant: Option<u32>, position: u32) -> Self {
+        match variant {
+            Some(n) => Key::VariantField(id, n, position),
+            None => Key::Field(id, position),
+        }
+    }
+}
+
+// File indices may change when a loose document is closed. Cache only module
+// slots, item IDs and byte ranges; translate to the current project at query time.
+pub struct Analysis {
+    pub defs: Definitions,
+    pub impls: traits::Impls,
+    pub sources: Vec<Source>,
+    pub methods: OnceCell<Vec<String>>,
+}
+
+pub struct Source {
+    pub module: ItemId,
+    pub repaired: Option<Document>,
+    pub declarations: Vec<(Key, Span)>,
+    pub bodies: Vec<Body>,
+}
+
+pub struct Import {
+    pub name: Span,
+    pub alias: Option<Span>,
+    pub scope: Span,
+    pub path: String,
+    pub glob: bool,
+}
+
+pub struct Body {
+    pub id: ItemId,
+    extent: Span,
+    origin: Option<Arc<resolve::Expansion>>,
+    written: syntax::KeptItem,
+    cache: OnceCell<Option<Facts>>,
+}
+
+pub struct Facts {
+    pub inference: Mutex<Inference>,
+    pub expressions: Vec<(Span, Ty)>,
+    pub sites: Vec<(Span, Key, Ty, &'static str)>,
+    // Compiler operations without a selectable identifier (desugaring or
+    // expansion) still participate in the graph, but not in editor rename.
+    pub implicit: Vec<(Span, Key, Option<Ty>, &'static str)>,
+    pub indirect: usize,
+    pub deferred: usize,
+    pub unmapped: usize,
+    pub expanded: bool,
+    pub clean: bool,
+    pub instances: Vec<(Span, ItemId, base::SmallVec<Ty>)>,
+}
+
+pub fn imports(file: &syntax::File<'_>, origin: usize, scope: Span, result: &mut Vec<Import>) {
+    let mut items = syntax::Walk::new(file.items(), scope);
+    while let Some(item) = items.next() {
+        if let Written::Module { items: Some(inner), .. } = item.kind() {
+            items.enter(inner, Span::from(origin, item.span()));
+        }
+        let Written::Use(root) = item.kind() else { continue };
+        let mut pending = vec![(root, String::new())];
+        while let Some((entry, mut path)) = pending.pop() {
+            use syntax::ImportKind;
+            match entry.kind() {
+                ImportKind::Within { name, rest } => {
+                    path.push_str(name.as_str());
+                    path.push_str("::");
+                    pending.push((rest, path));
+                }
+                ImportKind::Group(group) => {
+                    for i in 0..group.len() { pending.push((group.element(i), path.clone())); }
+                }
+                ImportKind::Name { name, alias } => {
+                    path.push_str(name.as_str());
+                    result.push(Import { name: Span::from(origin, name.span()), alias: alias.map(|a| Span::from(origin, a.span())),
+                        scope: *items.context(), path, glob: false });
+                }
+                ImportKind::Glob => result.push(Import { name: Span::from(origin, entry.span()), alias: None,
+                    scope: *items.context(), path, glob: true }),
+            }
+        }
+    }
+}
+
+// Only a local definition has written positions. The typed tree and imported
+// interfaces use the compiler's public-first indices, within each variant.
+fn named_fields(id: ItemId, variant: Option<u32>, written: syntax::Fields<'_>, data: &types::Variant,
+    declarations: &mut Vec<(Key, Span)>) {
+    let syntax::Fields::Named(fields) = written else { return };
+    let mut names = Vec::new();
+    for i in 0..fields.len() {
+        if let syntax::FieldKind::Real { name, .. } = fields.element(i).kind() { names.push(name); }
+    }
+    for (index, field) in data.fields().iter().enumerate() {
+        if let Some(&Some(name)) = names.get(field.position() as usize) && name.as_str() == field.name() {
+            declarations.push((Key::field(id, variant, index as u32), Span::from(0, name.span())));
+        }
+    }
+}
+
+impl Analysis {
+    pub fn build(project: &Project, index: usize) -> Option<Self> {
+        let unit = &project.units[index];
+        let mut repairs = Vec::new();
+        for &file in &unit.files {
+            let doc = &project.docs[file];
+            repairs.push(crate::recovery::repair(doc, unit, file).and_then(|text| {
+                Document::open(doc.uri.clone(), doc.path.clone(), doc.version, text)
+            }));
+        }
+        let mut files = Overlay::new(&project.docs);
+        for (slot, &file) in unit.files.iter().enumerate() {
+            let doc = repairs[slot].as_ref().unwrap_or(&project.docs[file]);
+            files.replace(doc.path.as_str(), doc.text());
+        }
+        let mut session = project.preview(index, &files, &[])?;
+        drop(files);
+        let mut sources = Vec::with_capacity(unit.files.len());
+        let mut slots = std::collections::HashMap::new();
+        for (slot, m) in session.modules().iter().enumerate() { slots.insert(m.id(), slot); }
+        let original = unit.session.as_ref()?.modules();
+        for (slot, &file) in unit.files.iter().enumerate() {
+            let module = &session.modules()[*slots.get(&original[slot].id())?];
+            if module.path() != project.docs[file].path.as_str() { return None; }
+            let mut declarations = Vec::new();
+            let mut bodies = Vec::new();
+            for (id, written) in session.items_in(module.id()) {
+                let kind = written.item().kind();
+                let name = match kind {
+                    // Opaque result types and their impls have the same
+                    // written item as the function. They do not own its name.
+                    Written::Function(f) if matches!(session.items().find(id).map(|i| i.kind()),
+                        Some(ItemKind::Function(_))) => f.name(),
+                    Written::Struct(it) => {
+                        // items_in also yields derived impls with the type's
+                        // *same* written item. Only the type owns its fields.
+                        let Some(ItemKind::Type(def)) = session.items().find(id).map(|i| i.kind()) else { continue };
+                        if let Some(v) = def.variants().first() { named_fields(id, None, it.fields(), v, &mut declarations); }
+                        it.name()
+                    }
+                    Written::Enum(it) => {
+                        let Some(ItemKind::Type(def)) = session.items().find(id).map(|i| i.kind()) else { continue };
+                        for i in 0..it.variants().len() {
+                            let variant = it.variants().element(i);
+                            let Some(data) = def.variants().get(i) else { continue };
+                            if data.name() != variant.name().as_str() { continue; }
+                            declarations.push((Key::Variant(id, i as u32), Span::from(0, variant.name().span())));
+                            named_fields(id, Some(i as u32), variant.fields(), data, &mut declarations);
+                        }
+                        it.name()
+                    }
+                    Written::Trait(it) => it.name(),
+                    Written::Const { name, .. } | Written::Static { name, .. } | Written::TypeAlias { name, .. } => name,
+                    _ => continue,
+                };
+                declarations.push((Key::Item(id), Span::from(0, name.span())));
+                if matches!(kind, Written::Function(f) if f.body().is_some()) || matches!(kind,
+                    Written::Const { value: Some(_), .. } | Written::Static { value: Some(_), .. }) {
+                    let extent = Span::from(0, written.item().span());
+                    bodies.push(Body { id, extent, origin: None, written, cache: OnceCell::new() });
+                }
+            }
+            sources.push(Source { module: module.id(), repaired: repairs[slot].take(), declarations, bodies });
+        }
+        // A macro in an initializer (e.g. concat!) can move the entire
+        // declaration into a separate compiler source. Only expose a name
+        // that the expansion maps exactly back to a written declaration.
+        slots.clear();
+        for (slot, source) in sources.iter().enumerate() { slots.insert(source.module, slot); }
+        for expansion in session.expansions() {
+            let Some(&slot) = slots.get(&expansion.parent) else { continue };
+            let source = &mut sources[slot];
+            let doc = source.repaired.as_ref().unwrap_or(&project.docs[unit.files[slot]]);
+            for (id, written) in session.items_in(expansion.id) {
+                let name = match written.item().kind() {
+                    Written::Function(f) if f.body().is_some() && matches!(session.items().find(id).map(|i| i.kind()),
+                        Some(ItemKind::Function(_))) => f.name(),
+                    Written::Const { name, value: Some(_), .. } | Written::Static { name, value: Some(_), .. } => name,
+                    _ => continue,
+                };
+                let at = Span::from(0, expansion.place(name.span()));
+                let Some(symbol) = symbol_at(doc, at) else { continue };
+                if !matches!(symbol.form, Form::Function | Form::Const | Form::Static)
+                    || doc.slice(at) != name.as_str() || source.declarations.iter().any(|it| it.1 == at) { continue; }
+                source.declarations.push((Key::Item(id), at));
+                source.bodies.push(Body { id, extent: symbol.extent, origin: Some(Arc::new(expansion.clone())),
+                    written, cache: OnceCell::new() });
+            }
+        }
+        let defs = session.take_definitions();
+        let impls = traits::Impls::new(defs.items());
+        Some(Analysis { defs, impls, sources, methods: OnceCell::new() })
+    }
+}
+
+impl Source {
+    pub fn body(&self, pos: usize) -> Option<&Body> {
+        self.bodies.iter().filter(|b| b.extent.start <= pos && pos < b.extent.end)
+            .min_by_key(|b| b.extent.end - b.extent.start)
+    }
+}
+
+// Elaboration uses the last inherited argument of a trait method as
+// its witness. A generic witness does not identify an implementation.
+enum Dispatch {
+    Direct,
+    Override(ItemId),
+    Dynamic,
+    Deferred,
+}
+
+fn dispatch(items: &types::Items, tree: &typeck::ClosedTree<'_>, inference: &Inference, id: ItemId, args: &[Ty]) -> Dispatch {
+    let Some(method) = items.find(id) else { return Dispatch::Deferred };
+    let ItemKind::Function(sig) = method.kind() else { return Dispatch::Direct };
+    let types::Owner::Trait(owner, _) = sig.owner() else { return Dispatch::Direct };
+    let Some(trait_item) = items.find(owner) else { return Dispatch::Deferred };
+    let inherited = trait_item.generics().parameters().len();
+    if inherited == 0 || inherited > args.len() { return Dispatch::Deferred; }
+    match inference.inner.head(args[inherited - 1]) {
+        Head::Impl(imp) if items.find(imp).is_some_and(|it| it.is_dyn_call()) => Dispatch::Dynamic,
+        Head::Impl(imp) if items.implemented_by(imp) == Some(owner) => {
+            let Some(member) = items.find_child(imp, method.name()) else { return Dispatch::Deferred };
+            let ItemKind::Function(selected) = member.kind() else { return Dispatch::Deferred };
+            if selected.owner() != types::Owner::Impl(imp) { return Dispatch::Deferred; }
+            if items.inherited_default(member.id()) == Some(id) { Dispatch::Direct }
+            else { Dispatch::Override(member.id()) }
+        }
+        Head::Parameter(n) if tree.openings().iter().any(|opening| opening.has(n)) => Dispatch::Dynamic,
+        _ => Dispatch::Deferred,
+    }
+}
+
+// Source labels need not be available after expansion. The field identity
+// still comes from the typed tree, never from a search for the same spelling.
+fn field_label(doc: &Document, span: Span, at: usize, field: &types::Field) -> Option<Span> {
+    let &(_, label, _) = doc.index.labels.iter().find(|&&(outer, _, start)| outer == span && start == at)?;
+    (doc.slice(label) == field.name()).then_some(label)
+}
+
+impl Body {
+    pub fn facts(&self, analysis: &Analysis, doc: &Document, session: Option<&driver::Session>) -> Option<&Facts> {
+        if let Some(facts) = self.cache.get() { return facts.as_ref(); }
+        self.cache.get_or_insert(self.typecheck(analysis, doc, session)).as_ref()
+    }
+
+    // Read the compiler's tree *before* elaboration erases field and variable
+    // accesses. Even when a later expression fails, earlier types are useful.
+    fn typecheck(&self, analysis: &Analysis, doc: &Document, session: Option<&driver::Session>) -> Option<Facts> {
+        let items = analysis.defs.items();
+        let mut inference = Inference::new();
+        let solver = traits::Solver::new(items, &analysis.impls, &mut inference, self.id)?;
+        let names = BodyScope::new(&analysis.defs, self.id, &mut inference.inner)?;
+        let mut scratch = typeck::Scratch::new();
+        let item = self.written.item();
+        let text = self.written.file().file().input();
+        let mut expansion = None;
+        let (function, errors) = match item.kind() {
+            Written::Function(f) => {
+                let written = f.body()?;
+                let body = syntax::parse_body_text(written, &mut syntax::Scratch::new()).ok()?;
+                if body.has_calls() {
+                    let offset = written.span().start() - item.span().start();
+                    let shift = |s: base::Span| base::Span::new(s.start() + offset, s.len());
+                    let mut calls = body.calls();
+                    for call in &mut calls { call.span = shift(call.span); }
+                    let mut blocks = body.block().all_with_items();
+                    for block in &mut blocks { *block = shift(*block); }
+                    let (header, _) = item.header_and_body()?;
+                    expansion = match analysis.defs.expand_body(self.id, item.written(), header, &calls, blocks, None, &mut None) {
+                        Ok((file, origins)) => Some(resolve::Expansion { id: self.id, file: Arc::new(file),
+                            parent: self.id, span: item.span(), origins }),
+                        // Macros asking for their source location require the driver's module map.
+                        Err(_) => session?.try_typed_bodies(self.id).ok()??.1,
+                    };
+                    let expanded = expansion.as_ref()?;
+                    let file = expanded.file.file();
+                    let Written::Function(f) = file.items().get(0)?.kind() else { return None };
+                    let body = syntax::parse_body_text(f.body()?, &mut syntax::Scratch::new()).ok()?;
+                    typeck::check(names, &solver, &mut inference, &mut scratch, file.input(), f, body.block())
+                } else {
+                    typeck::check(names, &solver, &mut inference, &mut scratch, text, f, body.block())
+                }
+            }
+            Written::Const { value: Some(expr), .. } | Written::Static { value: Some(expr), .. } => {
+                typeck::check_value(names, &solver, &mut inference, &mut scratch, text, expr)
+            }
+            _ => return None,
+        };
+        let place = |span| {
+            let site = expansion.as_ref().map_or(span, |e| e.place(span));
+            Span::from(0, self.origin.as_ref().map_or(site, |e| e.place(site)))
+        };
+        let tree = typeck::ClosedTree::new(scratch.tree(), items, &inference);
+        let mut sites = Vec::new();
+        let mut implicit = Vec::new();
+        let mut expressions = Vec::new();
+        let mut instances = Vec::new();
+        let mut patterns = Vec::new();
+        for &(_, pattern) in tree.subpatterns(function.parameters()) { patterns.push(pattern); }
+        for closure in scratch.tree().closures() {
+            for &(_, pattern) in tree.subpatterns(closure.parameters()) { patterns.push(pattern); }
+        }
+        // Classify a place from the operation on it, not the punctuation
+        // around its name. A write through a pointer isn't a write to it.
+        let mut access = std::collections::HashMap::new();
+        let mut indirect = 0;
+        let mut deferred = 0;
+        let mut unmapped = 0;
+        let mut storage = None;
+        for &(kind, _, _) in scratch.tree().nodes() {
+            let (mut target, role) = match kind {
+                ExprKind::Assign(op, target, _) => (target, if op.is_some() { "read_write" } else { "writes" }),
+                ExprKind::Borrow(_, target) | ExprKind::Reserve(target) => (target, "borrows"),
+                ExprKind::Address(target) => (target, "references"),
+                ExprKind::Call(Callee::Pointer(_) | Callee::Value(_), _) => { indirect += 1; continue; }
+                // Elaboration, not this tree, chooses the operator or poll
+                // method. Counting it is safer than guessing e.g. IndexMut.
+                ExprKind::OverloadedDeref(_) | ExprKind::OverloadedIndex(..) | ExprKind::Subslice(..)
+                    | ExprKind::Await(..) | ExprKind::Table(_) => { deferred += 1; continue; }
+                ExprKind::Elements(base) if inference.inner.head(tree.ty(base)) != Head::Array => {
+                    deferred += 1;
+                    continue;
+                }
+                _ => continue,
+            };
+            loop {
+                match tree.kind(target) {
+                    ExprKind::Index(parent, _) | ExprKind::Elements(parent)
+                        if inference.inner.head(tree.ty(parent)) == Head::Array => target = parent,
+                    ExprKind::Field(_, _) | ExprKind::Static(_) | ExprKind::ThreadLocal(_) => {
+                        access.insert(Span::from(0, tree.span(target)), role);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        for &(kind, ty, at) in scratch.tree().nodes() {
+            // Byte strings and promoted borrows have a body-local backing
+            // static, not a declaration. Their initializer nodes are still
+            // visited. Never discard a missing item just because it is static.
+            if let ExprKind::Static(id) = kind && items.find(id).is_none() {
+                let generated = storage.get_or_insert_with(|| {
+                    let mut ids = HashSet::new();
+                    for (id, _) in tree.strings() { ids.insert(*id); }
+                    for i in 0..tree.promoted().len() {
+                        ids.insert(self.id.child(typeck::Tree::promoted_name(i).as_str()));
+                    }
+                    ids
+                });
+                if generated.contains(&id) { continue; }
+            }
+            let span = place(at);
+            if span.end > doc.text().len() || span.start >= span.end {
+                if matches!(kind, ExprKind::Call(Callee::Item(..) | Callee::Dyn(..), _) | ExprKind::Field(..)
+                    | ExprKind::Function(..) | ExprKind::Const(..) | ExprKind::Static(_) | ExprKind::ThreadLocal(_))
+                    || (matches!(kind, ExprKind::Construct(..) | ExprKind::Update(..))
+                        && matches!(inference.inner.head(ty), Head::Named(_))) {
+                    unmapped += 1;
+                }
+                continue;
+            }
+            expressions.push((span, ty));
+            let mut name = span;
+            let mut role = "references";
+            let key = match kind {
+                ExprKind::Block(run, _) => {
+                    for statement in tree.statements(run) {
+                        if let typeck::Statement::Let { pattern, .. } = *statement { patterns.push(pattern); }
+                    }
+                    continue;
+                }
+                ExprKind::Match(_, _, run) => {
+                    for arm in tree.arms(run) { patterns.push(arm.pattern()); }
+                    continue;
+                }
+                ExprKind::Let(pattern, _) => { patterns.push(pattern); continue; }
+                ExprKind::Variable(var) => {
+                    let binding = place(tree.variable(var).name());
+                    if symbol_at(doc, binding).is_none() || doc.slice(binding) != doc.slice(span) { continue; }
+                    Key::Local(binding)
+                }
+                ExprKind::Call(Callee::Item(id, args) | Callee::Dyn(id, args), _) => {
+                    let args = tree.types(args);
+                    let target = if matches!(kind, ExprKind::Call(Callee::Dyn(..), _)) { Dispatch::Dynamic }
+                        else { dispatch(items, &tree, &inference, id, args) };
+                    role = "calls";
+                    match target {
+                        Dispatch::Direct => {}
+                        Dispatch::Override(member) => implicit.push((span, Key::Item(member), Some(ty), role)),
+                        Dispatch::Dynamic => { role = "dispatches"; indirect += 1; }
+                        Dispatch::Deferred => deferred += 1,
+                    }
+                    // Desugaring can put an opener or conversion at the
+                    // very same range as the written method call.
+                    let site = selection(doc, span).filter(|&name| {
+                        let Some(item) = items.find(id) else { return false };
+                        doc.slice(name) == item.name() || (item.lang().is_none()
+                            && matches!(item.kind(), ItemKind::Function(sig) if sig.owner() == types::Owner::Module))
+                    });
+                    let Some(site) = site else {
+                        implicit.push((span, Key::Item(id), Some(ty), role));
+                        continue;
+                    };
+                    if !args.is_empty() { instances.push((site, id, base::SmallVec::from_slice(args))); }
+                    name = site;
+                    Key::Item(id)
+                }
+                ExprKind::Field(base, position) => {
+                    let Head::Named(id) = inference.inner.head(tree.ty(base)) else { continue };
+                    let key = Key::Field(id, position);
+                    role = *access.get(&Span::from(0, at)).unwrap_or(&"reads");
+                    let site = selection(doc, span).filter(|&word| {
+                        let Some(ItemKind::Type(data)) = items.find(id).map(|i| i.kind()) else { return false };
+                        data.variants().first().and_then(|v| v.fields().get(position as usize))
+                            .is_some_and(|field| field.name() == doc.slice(word))
+                    });
+                    let Some(site) = site else {
+                        implicit.push((span, key, Some(ty), role));
+                        continue;
+                    };
+                    name = site;
+                    key
+                }
+                ExprKind::Function(id, _) | ExprKind::Const(id, _) | ExprKind::Static(id) | ExprKind::ThreadLocal(id) => {
+                    if !matches!(kind, ExprKind::Function(_, _)) {
+                        role = *access.get(&Span::from(0, at)).unwrap_or(&"reads");
+                    }
+                    let Some(site) = end_word(doc, span) else {
+                        implicit.push((span, Key::Item(id), Some(ty), role));
+                        continue;
+                    };
+                    name = site;
+                    Key::Item(id)
+                }
+                ExprKind::Construct(_, fields) | ExprKind::Update(fields, _) => {
+                    let Head::Named(id) = inference.inner.head(ty) else { continue };
+                    let Some(item) = items.find(id) else { unmapped += 1; continue };
+                    let ItemKind::Type(data) = item.kind() else { unmapped += 1; continue };
+                    let index = match kind { ExprKind::Construct(n, _) => n, _ => 0 };
+                    let Some(variant) = data.variants().get(index as usize) else { unmapped += 1; continue };
+                    if variant.form() == types::Form::Braces {
+                        let fields = tree.fields(fields);
+                        for &(position, value) in fields {
+                            let Some(field) = variant.fields().get(position as usize) else { unmapped += 1; continue };
+                            let key = Key::field(id, data.is_enum().then_some(index), position);
+                            if let Some(label) = field_label(doc, span, place(tree.span(value)).start, field) {
+                                sites.push((label, key, tree.ty(value), "writes"));
+                            } else { implicit.push((span, key, Some(tree.ty(value)), "writes")); }
+                        }
+                        if let ExprKind::Update(_, base) = kind && fields.len() < variant.fields().len() {
+                            let rest = place(tree.span(base));
+                            let mut inherited = vec![true; variant.fields().len()];
+                            for &(n, _) in fields {
+                                if let Some(slot) = inherited.get_mut(n as usize) { *slot = false; }
+                            }
+                            for (n, &copied) in inherited.iter().enumerate() {
+                                if copied { implicit.push((rest, Key::Field(id, n as u32), None, "read_write")); }
+                            }
+                        }
+                    }
+                    role = "constructs";
+                    let key = if data.is_enum() { Key::Variant(id, index) } else { Key::Item(id) };
+                    let expected = if data.is_enum() { variant.name() } else { item.name() };
+                    let Some(site) = constructor_site(doc, span, expected) else {
+                        implicit.push((span, key, Some(ty), role));
+                        continue;
+                    };
+                    name = site;
+                    key
+                }
+                _ => continue,
+            };
+            if name.end <= doc.text().len() { sites.push((name, key, ty, role)); }
+        }
+        while let Some(pattern) = patterns.pop() {
+            use typeck::PatternKind;
+            match tree.pattern_kind(pattern) {
+                PatternKind::Binding(var, _, inner) => {
+                    let decl = tree.variable(var);
+                    let name = place(decl.name());
+                    if symbol_at(doc, name).is_some() { sites.push((name, Key::Local(name), decl.ty(), "binding")); }
+                    if let Some(p) = inner { patterns.push(p); }
+                }
+                PatternKind::Deref(p) => patterns.push(p),
+                PatternKind::Construct(variant, run) => {
+                    let children = tree.subpatterns(run);
+                    for &(_, p) in children { patterns.push(p); }
+                    let ty = tree.pattern_ty(pattern);
+                    let Head::Named(id) = inference.inner.head(ty) else { continue };
+                    let Some(item) = items.find(id) else { unmapped += 1; continue };
+                    let ItemKind::Type(def) = item.kind() else { unmapped += 1; continue };
+                    let span = place(tree.pattern_span(pattern));
+                    let Some(data) = def.variants().get(variant as usize) else { unmapped += 1; continue };
+                    let key = if def.is_enum() { Key::Variant(id, variant) } else { Key::Item(id) };
+                    let expected = if def.is_enum() { data.name() } else { item.name() };
+                    if let Some(site) = constructor_site(doc, span, expected) {
+                        sites.push((site, key, ty, "references"));
+                    } else { implicit.push((span, key, Some(ty), "references")); }
+                    if data.form() == types::Form::Braces {
+                        for &(position, p) in children {
+                            let Some(field) = data.fields().get(position as usize) else { unmapped += 1; continue };
+                            let key = Key::field(id, def.is_enum().then_some(variant), position);
+                            if let Some(label) = field_label(doc, span, place(tree.pattern_span(p)).start, field) {
+                                sites.push((label, key, tree.pattern_ty(p), "reads"));
+                            } else { implicit.push((span, key, Some(tree.pattern_ty(p)), "reads")); }
+                        }
+                    }
+                }
+                PatternKind::Slice(run, _, _) | PatternKind::Or(run) => {
+                    for &(_, p) in tree.subpatterns(run) { patterns.push(p); }
+                }
+                _ => {}
+            }
+        }
+        Some(Facts { inference: Mutex::new(inference), expressions, sites, implicit, instances, indirect, deferred, unmapped,
+            expanded: expansion.is_some() || self.origin.is_some(), clean: errors.is_empty() })
+    }
+}
+
+// A synthesized match (for `?`, comparisons or discriminants) can cover
+// another expression. Never expose its final operand as a variant name.
+fn constructor_site(doc: &Document, span: Span, expected: &str) -> Option<Span> {
+    let site = selection(doc, span).or_else(|| end_word(doc, span))?;
+    let name = doc.slice(site);
+    if name == expected || name == "Self" || doc.index.imports.iter().any(|import| {
+        import.scope.start <= site.start && site.end <= import.scope.end
+            && import.alias.is_some_and(|alias| doc.slice(alias) == name)
+    }) { Some(site) } else { None }
+}
+
+fn end_word(doc: &Document, span: Span) -> Option<Span> {
+    let word = crate::features::word_at(doc, span.end)?;
+    (span.start <= word.start && word.end == span.end).then_some(word)
+}
+
+fn selection(doc: &Document, call: Span) -> Option<Span> {
+    let calls = doc.index.calls.as_slice();
+    let key = (call.start, usize::MAX - call.end);
+    let at = calls.binary_search_by_key(&key, |site| (site.0.start, usize::MAX - site.0.end)).ok()?;
+    Some(calls[at].1)
+}

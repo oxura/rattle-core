@@ -1,0 +1,352 @@
+#![dialect(Rust)]
+
+use crate::lookup::Context;
+use crate::model::{Document, Span, Symbol};
+use crate::project::Project;
+use crate::semantic::{Analysis, Key};
+use base::ItemId;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use syntax::Form;
+use types::{Head, ItemKind, Ty};
+
+// An ordinal is only meaningful in the snapshot that issued it. A compiler
+// item id alone cannot distinguish two targets built under the same crate name.
+pub struct Catalog {
+    pub entities: Vec<Entity>,
+    keys: HashMap<(usize, Key), usize>,
+    reverse: OnceCell<Vec<Vec<(usize, usize)>>>,
+    pub unavailable: usize,
+}
+
+pub struct Entity {
+    pub unit: usize,
+    pub slot: usize,
+    pub file: usize,
+    pub symbol: Symbol,
+    pub path: String,
+    pub kind: &'static str,
+    pub evidence: &'static str,
+    pub key: Option<Key>,
+    pub parent: Option<usize>,
+    pub members: Vec<usize>,
+    links: OnceCell<Links>,
+}
+
+pub struct Links {
+    pub edges: Vec<Edge>,
+    pub indirect: usize,
+    pub deferred: usize,
+    pub unmapped: usize,
+    pub without_path: usize,
+    pub body: &'static str,
+}
+
+pub struct Edge {
+    pub to: Option<usize>,
+    pub key: Key,
+    pub role: &'static str,
+    pub at: Option<Span>,
+    pub origin: &'static str,
+    pub ty: Option<Ty>,
+}
+
+pub fn kind(s: Symbol) -> &'static str {
+    match s.form {
+        Form::Static => "static",
+        Form::MacroRules => "macro",
+        Form::Module => "module",
+        Form::Struct | Form::TupleStruct => "struct",
+        Form::Enum => "enum",
+        Form::Trait => "trait",
+        Form::Variant => "variant",
+        Form::Field => "field",
+        Form::Ghost | Form::GhostField => "ghost",
+        Form::TypeAlias => "type",
+        Form::Function => if s.kind == 6 { "method" } else { "function" },
+        _ => "constant",
+    }
+}
+
+impl Entity {
+    pub fn name<'a>(&self, project: &'a Project) -> &'a str {
+        project.docs[self.file].slice(self.symbol.name)
+    }
+
+    pub fn context<'a>(&self, project: &'a Project) -> Option<Context<'a>> {
+        self.key?;
+        Context::new(project, self.unit, self.slot)
+    }
+
+    pub fn compiler_path<'a>(&self, project: &'a Project) -> Option<&'a str> {
+        let Key::Item(id) = self.key? else { return None };
+        Some(self.context(project)?.analysis.defs.items().find(id)?.path().as_str())
+    }
+}
+
+// A declaration can be outside the workspace and still have a precise
+// compiler identity, including both the variant and its field.
+fn path_parts(item: &types::Item, key: Key) -> Option<(&str, Option<&str>, Option<&str>)> {
+    let path = item.path().as_str();
+    if matches!(key, Key::Item(_)) { return Some((path, None, None)); }
+    let ItemKind::Type(def) = item.kind() else { return None };
+    match key {
+        Key::Variant(_, n) => Some((path, Some(def.variants().get(n as usize)?.name()), None)),
+        Key::Field(_, n) => Some((path, Some(def.variants().first()?.fields().get(n as usize)?.name()), None)),
+        Key::VariantField(_, v, n) => {
+            let variant = def.variants().get(v as usize)?;
+            Some((path, Some(variant.name()), Some(variant.fields().get(n as usize)?.name())))
+        }
+        _ => None,
+    }
+}
+
+fn key_path(item: &types::Item, key: Key) -> Option<String> {
+    let (path, name, field) = path_parts(item, key)?;
+    let mut result = String::from(path);
+    for part in [name, field] {
+        if let Some(part) = part { result.push_str("::"); result.push_str(part); }
+    }
+    Some(result)
+}
+
+impl Edge {
+    pub fn evidence(&self, source: &Entity) -> &'static str {
+        if self.origin == "signature" { source.evidence }
+        else { source.links.get().map_or("unavailable", |links| links.body) }
+    }
+
+    pub fn external_path(&self, analysis: &Analysis) -> Option<String> {
+        key_path(analysis.defs.items().find(self.key.item()?)?, self.key)
+    }
+}
+
+// Source-level names complement compiler paths (which can contain impl-1,
+// block-2 etc.). They never participate in resolving an edge.
+fn qualified(doc: &Document, s: Symbol, namespace: &str) -> String {
+    let mut path = String::from(namespace);
+    if let Some(owner) = s.owner && (matches!(s.kind, 6 | 8 | 22) || s.form == Form::Ghost) {
+        path.push_str("::");
+        path.push_str(doc.slice(owner));
+    }
+    if s.form == Form::Ghost { path.push_str("::ghost"); }
+    path.push_str("::");
+    path.push_str(doc.slice(s.name));
+    path
+}
+
+impl Catalog {
+    pub fn build(project: &Project) -> Self {
+        let mut entities = Vec::new();
+        let mut keys = HashMap::new();
+        let mut unavailable = 0;
+        for (unit, target) in project.units.iter().enumerate() {
+            let analysis = target.session.as_ref().and_then(|_| project.analysis(unit));
+            if analysis.is_none() { unavailable += 1; }
+            let mut modules = HashMap::new();
+            modules.insert(ItemId::root(target.name.as_str()), target.name.clone());
+            let mut parents = HashMap::new();
+            for (slot, &file) in target.files.iter().enumerate() {
+                let doc = &project.docs[file];
+                let source = analysis.and_then(|a| a.sources.get(slot));
+                let mut names = HashMap::new();
+                if let Some(src) = source {
+                    for &(key, span) in &src.declarations {
+                        if !names.contains_key(&span) { names.insert(span, key); }
+                    }
+                }
+                let namespace = source.and_then(|src| modules.get(&src.module)).unwrap_or(&target.name).clone();
+                let mut inline: Vec<(usize, String)> = Vec::new();
+                for &s in &doc.index.symbols {
+                    if matches!(s.kind, 13 | 26) { continue; }
+                    while inline.last().is_some_and(|it| it.0 <= s.name.start) { inline.pop(); }
+                    let scope = inline.last().map_or(namespace.as_str(), |it| it.1.as_str());
+                    let key = names.get(&s.name).copied();
+                    let item = key.and_then(|k| k.item()).and_then(|id| analysis?.defs.items().find(id));
+                    let path = if s.kind != 6 && let Some(item) = item && let Some(key) = key
+                        && let Some(path) = key_path(item, key) { path }
+                        else { qualified(doc, s, scope) };
+                    if s.kind == 2 { inline.push((s.extent.end, path.clone())); }
+                    if s.kind == 2 && let Some(src) = source {
+                        let mut id = src.module;
+                        for part in path.as_str().strip_prefix(namespace.as_str()).unwrap_or("").split("::") {
+                            if !part.is_empty() { id = id.child(part); }
+                        }
+                        modules.insert(id, path.clone());
+                    }
+                    let evidence = if item.is_none() { "syntax" }
+                        else if source.is_some_and(|src| src.repaired.is_some()) { "recovered" }
+                        else if !target.checked { "partial" } else { "compiler" };
+                    let index = entities.len();
+                    if let Some(key) = key { keys.insert((unit, key), index); }
+                    let parent = s.owner.and_then(|owner| parents.get(&(file, owner)).copied());
+                    parents.insert((file, s.name), index);
+                    entities.push(Entity { unit, slot, file, symbol: s, path, key, kind: kind(s), evidence,
+                        parent, members: Vec::new(), links: OnceCell::new() });
+                }
+            }
+        }
+        for i in 0..entities.len() {
+            let entity = &entities[i];
+            let mut parent = entity.parent;
+            if entity.kind == "method" && let Some(cx) = entity.context(project)
+                && let Some(Key::Item(id)) = entity.key && let Some(item) = cx.analysis.defs.items().find(id)
+                && let ItemKind::Function(sig) = item.kind() && let types::Owner::Impl(owner) = sig.owner()
+                && let Some(imp) = cx.analysis.defs.items().find(owner) && let ItemKind::Impl(data) = imp.kind()
+                && let Head::Named(ty) = imp.table().head_at(data.self_ty()) {
+                parent = keys.get(&(entity.unit, Key::Item(ty))).copied();
+            }
+            if let Some(parent) = parent {
+                entities[i].parent = Some(parent);
+                entities[parent].members.push(i);
+            }
+        }
+        Catalog { entities, keys, reverse: OnceCell::new(), unavailable }
+    }
+
+    // Restrict the join to the referring unit's dependency closure. Never
+    // bind a library item to an unrelated workspace target of the same name.
+    fn destination(&self, project: &Project, unit: usize, key: Key) -> Option<usize> {
+        if let Some(&i) = self.keys.get(&(unit, key)) { return Some(i); }
+        let deps = &project.units[unit].deps;
+        if deps.is_empty() { return None; }
+        let mut found = None;
+        let mut pending = deps.clone();
+        let mut visited = HashSet::new();
+        while let Some(dep) = pending.pop() {
+            if !visited.insert(dep) { continue; }
+            if let Some(&i) = self.keys.get(&(dep, key)) {
+                if found.is_some() { return None; }
+                found = Some(i);
+            }
+            pending.extend_from_slice(project.units[dep].deps.as_slice());
+        }
+        found
+    }
+
+    pub fn local(&self, unit: usize, key: Key) -> Option<&Entity> {
+        Some(&self.entities[*self.keys.get(&(unit, key))?])
+    }
+
+    pub fn outgoing<'a>(&'a self, project: &Project, index: usize) -> &'a Links {
+        let entity = &self.entities[index];
+        if let Some(links) = entity.links.get() { return links; }
+        let mut links = Links { edges: Vec::new(), indirect: 0, deferred: 0, unmapped: 0, without_path: 0, body: "unavailable" };
+        if let Some(cx) = entity.context(project) && let Some(key) = entity.key
+            && let Some(id) = key.item() && let Some(item) = cx.analysis.defs.items().find(id) {
+            let unit = &project.units[entity.unit];
+            let mut add = |key, role, at, origin, ty| {
+                let to = self.destination(project, entity.unit, key);
+                if to.is_none() && key.item().and_then(|id| cx.analysis.defs.items().find(id))
+                    .and_then(|item| path_parts(item, key)).is_none() { links.without_path += 1; }
+                links.edges.push(Edge { to, key, role, at, origin, ty });
+            };
+            // Walk the resolved signature DAG once, including generic arguments.
+            let mut stack = Vec::new();
+            let mut named = HashSet::new();
+            if matches!(key, Key::Item(_)) {
+                let generics = item.generics();
+                for parameter in generics.parameters() {
+                    if let types::Parameter::Witness(bound) = parameter { stack.push(*bound); }
+                }
+                for &(_, ty) in generics.defaults() { stack.push(ty); }
+                for &bound in generics.outlives() {
+                    if let types::Outlives::Type(ty, _) = bound { stack.push(ty); }
+                }
+            }
+            match (key, item.kind()) {
+                (Key::Field(_, n) | Key::VariantField(_, _, n), ItemKind::Type(def)) => {
+                    let variant = match key { Key::VariantField(_, v, _) => v, _ => 0 };
+                    if let Some(field) = def.variants().get(variant as usize).and_then(|v| v.fields().get(n as usize)) {
+                        stack.push(field.ty());
+                    }
+                }
+                (Key::Variant(_, n), ItemKind::Type(def)) => {
+                    if let Some(v) = def.variants().get(n as usize) {
+                        for field in v.fields() { stack.push(field.ty()); }
+                    }
+                }
+                (_, ItemKind::Trait(def)) => {
+                    for part in def.parts() {
+                        if let types::Part::Witness(bound) = part { stack.push(*bound); }
+                    }
+                }
+                (_, ItemKind::Function(sig)) => {
+                    stack.push(sig.ty());
+                    let items = cx.analysis.defs.items();
+                    if let types::Owner::Impl(owner) = sig.owner() && let Some(bound) = items.implemented_by(owner) {
+                        named.insert(bound);
+                        add(Key::Item(bound), "uses_type", None, "signature", None);
+                    }
+                    // A returned `impl Trait` names an opaque compiler type.
+                    // Its advertised bounds reside on that type's impls.
+                    if items.returns_hidden(item) {
+                        for owner in items.returned_impls(id) {
+                            if let Some(bound) = items.implemented_by(owner) && named.insert(bound) {
+                                add(Key::Item(bound), "uses_type", None, "signature", None);
+                            }
+                        }
+                    }
+                }
+                (_, ItemKind::Type(def)) => {
+                    stack.extend_from_slice(def.bounds());
+                    for v in def.variants() {
+                        for field in v.fields() { stack.push(field.ty()); }
+                    }
+                }
+                (_, ItemKind::Static(t) | ItemKind::ThreadLocal(t) | ItemKind::Alias(t) | ItemKind::Const(t)) => stack.push(*t),
+                (_, ItemKind::Impl(_)) => {}
+            }
+            let mut seen = HashSet::new();
+            while let Some(ty) = stack.pop() {
+                if !seen.insert(ty) { continue; }
+                let head = item.table().head_at(ty);
+                if let Head::Named(other) | Head::Bound { trait_id: other, .. } = head
+                    && !(other == id && matches!(head, Head::Bound { .. })) && named.insert(other) {
+                    add(Key::Item(other), "uses_type", None, "signature", None);
+                }
+                stack.extend_from_slice(item.table().children_at(ty));
+            }
+            links.body = "none";
+            if matches!(key, Key::Item(_)) && let Some(body) = cx.source.bodies.iter().find(|b| b.id == id) {
+                let session = if unit.checked { unit.session.as_ref() } else { None };
+                if let Some(facts) = body.facts(cx.analysis, cx.doc, session) {
+                    links.body = if !facts.clean && entity.evidence == "compiler" { "partial" } else { entity.evidence };
+                    links.indirect = facts.indirect;
+                    links.deferred = facts.deferred;
+                    links.unmapped = facts.unmapped;
+                    let body_origin = if facts.expanded { "expanded_body" } else { "body" };
+                    let sites = facts.sites.iter().map(|&(span, key, ty, role)| (span, key, Some(ty), role));
+                    for (n, (span, key, ty, role)) in sites.chain(facts.implicit.iter().copied()).enumerate() {
+                        let origin = if n < facts.sites.len() { body_origin } else { "implicit" };
+                        if matches!(key, Key::Local(_)) { continue; }
+                        if span.start >= span.end || project.docs[entity.file].text().get(span.start..span.end).is_none() {
+                            links.unmapped += 1;
+                            continue;
+                        }
+                        if role == "read_write" {
+                            add(key, "reads", Some(span), origin, ty);
+                            add(key, "writes", Some(span), origin, ty);
+                        } else { add(key, role, Some(span), origin, ty); }
+                    }
+                } else { links.body = "unavailable"; }
+            } else if matches!(item.kind(), ItemKind::Function(sig) if sig.has_body()) {
+                links.body = "unavailable";
+            }
+        }
+        entity.links.get_or_insert(links)
+    }
+
+    // A context for one implementation doesn't need every body in the repo.
+    // Only reverse queries pay for a complete traversal, once per revision.
+    pub fn incoming<'a>(&'a self, project: &Project, index: usize) -> &'a [(usize, usize)] {
+        if let Some(all) = self.reverse.get() { return all[index].as_slice(); }
+        let mut all = vec![Vec::new(); self.entities.len()];
+        for from in 0..self.entities.len() {
+            for (at, edge) in self.outgoing(project, from).edges.iter().enumerate() {
+                if let Some(to) = edge.to { all[to].push((from, at)); }
+            }
+        }
+        self.reverse.get_or_insert(all)[index].as_slice()
+    }
+}

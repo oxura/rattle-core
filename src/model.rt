@@ -1,0 +1,137 @@
+#![dialect(Rust)]
+
+use crate::index::analyze;
+use crate::json::Value;
+use crate::wire::Lines;
+use base::SourceFile;
+
+// Spans in an index always count UTF-8 bytes from the start of the document.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Span {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Span {
+    pub fn from(origin: usize, span: base::Span) -> Self {
+        let start = origin + span.start() as usize;
+        Span { start, end: start + span.len() as usize }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Symbol {
+    pub name: Span,
+    pub extent: Span,
+    pub detail: Span,
+    pub scope: Span,
+    pub owner: Option<Span>,
+    pub kind: u32,
+    pub form: syntax::Form,
+}
+
+pub struct Index {
+    pub symbols: Vec<Symbol>,
+    pub words: Vec<Span>,
+    pub calls: Vec<(Span, Span)>,
+    pub labels: Vec<(Span, Span, usize)>,
+    pub opaque: Vec<Span>,
+    pub protected: Vec<Span>,
+    pub contracts_unknown: bool,
+    pub imports: Vec<crate::semantic::Import>,
+    pub errors: Vec<(base::Span, String)>,
+}
+
+impl Index {
+    pub fn new() -> Self {
+        Index { symbols: Vec::new(), words: Vec::new(), calls: Vec::new(), labels: Vec::new(),
+            opaque: Vec::new(), protected: Vec::new(), contracts_unknown: false, imports: Vec::new(), errors: Vec::new() }
+    }
+}
+
+pub struct Document {
+    pub uri: String,
+    pub path: String,
+    pub source: SourceFile,
+    pub index: Index,
+    pub lines: Lines,
+    // Only client-owned buffers have a version and override the filesystem.
+    pub version: Option<i64>,
+    pub published: String,
+}
+
+fn offset(text: &str, lines: &Lines, position: &Value) -> Option<usize> {
+    let line = position.get("line")?.integer()?;
+    let column = position.get("character")?.integer()?;
+    if line < 0 || column < 0 {
+        return None;
+    }
+    lines.offset(text, line as usize, column as usize)
+}
+
+impl Document {
+    pub fn open(uri: String, path: String, version: Option<i64>, text: String) -> Option<Self> {
+        let source = SourceFile::new(text).ok()?;
+        Some(Document {
+            uri,
+            path,
+            version,
+            lines: Lines::new(source.as_str()),
+            index: analyze(source.as_str()),
+            source,
+            published: String::from("[]"),
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        self.source.as_str()
+    }
+
+    pub fn slice(&self, span: Span) -> &str {
+        &self.text()[span.start..span.end]
+    }
+
+    pub fn range(&self, span: Span) -> String {
+        self.lines.range(self.text(), span.start, span.end)
+    }
+
+    pub fn position(&self, pos: &Value) -> Option<usize> {
+        offset(self.text(), &self.lines, pos)
+    }
+
+    pub fn change(&mut self, version: i64, edits: Vec<Value>) -> Option<()> {
+        if version <= self.version? {
+            return None;
+        }
+        // Each range refers to the preceding edit, not the original buffer. Commit
+        // only after every range is valid; run analysis once for the final revision.
+        let mut pending: Option<(String, Lines)> = None;
+        for mut edit in edits {
+            let mut replacement = edit.take_string("text")?;
+            if let Some(range) = edit.get("range") {
+                let (text, lines) = match &pending {
+                    Some((text, lines)) => (text.as_str(), lines),
+                    None => (self.text(), &self.lines),
+                };
+                let start = offset(text, lines, range.get("start")?)?;
+                let end = offset(text, lines, range.get("end")?)?;
+                if start > end {
+                    return None;
+                }
+                let mut next = String::with_capacity(text.len() - (end - start) + replacement.len());
+                next.push_str(&text[..start]);
+                next.push_str(replacement.as_str());
+                next.push_str(&text[end..]);
+                replacement = next;
+            }
+            let lines = Lines::new(replacement.as_str());
+            pending = Some((replacement, lines));
+        }
+        let (text, lines) = pending?;
+        self.source = SourceFile::new(text).ok()?;
+        self.lines = lines;
+        self.index = analyze(self.source.as_str());
+        self.version = Some(version);
+        Some(())
+    }
+}

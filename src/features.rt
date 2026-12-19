@@ -1,0 +1,265 @@
+#![dialect(Rust)]
+
+use crate::json::quote;
+use crate::model::{Document, Span, Symbol};
+use crate::project::Project;
+use crate::lookup::Context;
+use crate::semantic::{self, Key};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use syntax::TokenKind;
+
+fn contains(span: Span, pos: usize) -> bool {
+    span.start <= pos && pos < span.end
+}
+
+pub fn word_at(doc: &Document, pos: usize) -> Option<Span> {
+    let words = doc.index.words.as_slice();
+    let after = words.partition_point(|word| word.start <= pos);
+    let word = words[after.checked_sub(1)?];
+    // Editors also ask at the insertion point immediately after a name.
+    (pos <= word.end).then_some(word)
+}
+
+// Check the punctuation between indexed words using the compiler's lexer so
+// comments, quoted dots and range operators don't look like member access.
+fn before(doc: &Document, pos: usize) -> (Option<Span>, TokenKind) {
+    let words = doc.index.words.as_slice();
+    let count = words.partition_point(|word| word.end <= pos);
+    let mut previous = if count == 0 { None } else { Some(words[count - 1]) };
+    let start = previous.map_or(0, |word| word.end);
+    let mut gap = &doc.text().as_bytes()[start..pos];
+    let mut last = TokenKind::End;
+    loop {
+        gap = &gap[syntax::trivia_len(gap)..];
+        if gap.is_empty() {
+            return (previous, last);
+        }
+        if last != TokenKind::End {
+            previous = None;
+        }
+        let (kind, len) = syntax::first_token(gap);
+        last = kind;
+        gap = &gap[len..];
+    }
+}
+
+fn enclosing(doc: &Document, pos: usize, kind: u32) -> Option<&Symbol> {
+    doc.index.symbols.as_slice().iter()
+        .filter(|s| s.kind == kind && contains(s.extent, pos))
+        .min_by_key(|s| s.extent.end - s.extent.start)
+}
+
+fn self_type(doc: &Document, pos: usize) -> Option<&str> {
+    Some(doc.slice(enclosing(doc, pos, 6)?.owner?))
+}
+
+#[derive(Clone, Copy)]
+enum Access<'a> {
+    Bare,
+    Root,
+    Path(&'a str),
+}
+
+fn access(doc: &Document, pos: usize) -> Option<Access<'_>> {
+    let (previous, separator) = before(doc, pos);
+    match separator {
+        // Member lookup requires a compiler receiver, never just a spelling.
+        TokenKind::Dot => None,
+        TokenKind::ColonColon => match doc.slice(previous?) {
+            "crate" => Some(Access::Root),
+            "Self" => Some(Access::Path(self_type(doc, pos)?)),
+            "self" => match enclosing(doc, pos, 2) {
+                Some(module) => Some(Access::Path(doc.slice(module.name))),
+                None => Some(Access::Root),
+            },
+            "super" => match enclosing(doc, pos, 2)?.owner {
+                Some(parent) => Some(Access::Path(doc.slice(parent))),
+                None => Some(Access::Root),
+            },
+            name => Some(Access::Path(name)),
+        },
+        _ => Some(Access::Bare),
+    }
+}
+
+fn visible(doc: &Document, symbol: &Symbol, pos: usize, via: Access<'_>) -> bool {
+    let scope = symbol.scope;
+    match via {
+        Access::Bare => !matches!(symbol.kind, 6 | 8 | 22)
+            && (contains(scope, pos) || (scope.start == 0 && scope.end == pos && pos == doc.text().len())),
+        Access::Root => symbol.owner.is_none() && scope.start == 0 && scope.end == doc.text().len(),
+        Access::Path(name) => symbol.kind != 8 && symbol.owner.map(|owner| doc.slice(owner)) == Some(name),
+    }
+}
+
+// A declaration resolves to itself even if its visibility starts after the
+// initializer. At uses the latest visible binding wins, including in blocks.
+fn resolve<'a>(doc: &'a Document, word: Span, candidates: impl Iterator<Item = &'a Symbol>) -> Option<&'a Symbol> {
+    let via = access(doc, word.start);
+    let mut best: Option<&Symbol> = None;
+    for symbol in candidates {
+        if symbol.name == word {
+            return Some(symbol);
+        }
+        let Some(path) = via else { continue };
+        if !visible(doc, symbol, word.start, path) {
+            continue;
+        }
+        if let Some(old) = best {
+            if !matches!(path, Access::Bare) {
+                // The name alone can't disambiguate e.g. two trait impls.
+                return None;
+            }
+            if (old.scope.start, old.name.start) >= (symbol.scope.start, symbol.name.start) {
+                continue;
+            }
+        }
+        best = Some(symbol);
+    }
+    if matches!(via, Some(Access::Bare))
+        && matches!(syntax::kind_after(doc.text().as_bytes(), word.end).1, Some((TokenKind::Colon, _)))
+    {
+        // A field label `Point { x: ... }` isn't a read of a local `x`.
+        return None;
+    }
+    best
+}
+
+fn named<'a>(doc: &'a Document, word: Span) -> impl Iterator<Item = &'a Symbol> {
+    let name = doc.slice(word);
+    doc.index.symbols.as_slice().iter().filter(move |s| doc.slice(s.name) == name)
+}
+
+pub fn document(project: &Project, file: usize) -> &Document {
+    let doc = &project.docs[file];
+    if doc.index.errors.is_empty() { return doc; }
+    Context::at(project, file).map_or(doc, |cx| cx.doc)
+}
+
+pub fn definition_site(project: &Project, file: usize, pos: usize) -> Option<(usize, Span)> {
+    let doc = document(project, file);
+    let word = word_at(doc, pos)?;
+    if let Some(cx) = Context::at(project, file) && let Some(key) = cx.key(word) {
+        return cx.declaration(key);
+    }
+    Some((file, resolve(doc, word, named(doc, word))?.name))
+}
+
+pub fn symbols(doc: &Document) -> String {
+    let mut out = String::from("[");
+    let mut sep = "";
+    for symbol in doc.index.symbols.as_slice() {
+        if matches!(symbol.kind, 13 | 26) {
+            continue;
+        }
+        write!(out, "{sep}{{\"name\":{},\"kind\":{},\"range\":{},\"selectionRange\":{}}}",
+            quote(doc.slice(symbol.name)), symbol.kind, doc.range(symbol.extent), doc.range(symbol.name)).unwrap();
+        sep = ",";
+    }
+    out.push(']');
+    out
+}
+
+fn information(project: &Project, file: usize, word: Span) -> Option<String> {
+    if let Some(cx) = Context::at(project, file) {
+        if let Some(Key::Local(_) | Key::Field(_, _) | Key::VariantField(_, _, _)) = cx.key(word)
+            && let Some(ty) = cx.type_at(word) {
+            return Some(format!("{}: {ty}", cx.doc.slice(word)));
+        }
+        if let Some(Key::Item(id)) = cx.key(word) && cx.declaration(Key::Item(id)).is_none() {
+            return Some(crate::lookup::signature_at(cx, word, id)?.0);
+        }
+    }
+    let (source, name) = definition_site(project, file, word.start)?;
+    let doc = document(project, source);
+    let symbol = semantic::symbol_at(doc, name)?;
+    if symbol.kind == 13 && let Some(cx) = Context::at(project, source) && let Some(ty) = cx.type_at(name) {
+        return Some(format!("{}: {ty}", doc.slice(name)));
+    }
+    Some(String::from(doc.slice(symbol.detail).trim()))
+}
+
+pub fn hover(project: &Project, file: usize, pos: usize) -> String {
+    let doc = document(project, file);
+    let Some(word) = word_at(doc, pos) else { return String::from("null") };
+    let Some(value) = information(project, file, word) else { return String::from("null") };
+    format!("{{\"contents\":{{\"kind\":\"plaintext\",\"value\":{}}},\"range\":{}}}", quote(value.as_str()), doc.range(word))
+}
+
+pub fn definition(project: &Project, file: usize, pos: usize) -> String {
+    let Some((source, name)) = definition_site(project, file, pos) else { return String::from("null") };
+    let doc = &project.docs[source];
+    format!("{{\"uri\":{},\"range\":{}}}", quote(doc.uri.as_str()), doc.range(name))
+}
+
+pub fn locations(project: &Project, file: usize, pos: usize, include: bool) -> Option<Vec<(usize, Span)>> {
+    let doc = document(project, file);
+    let site = word_at(doc, pos)?;
+    if let Some(cx) = Context::at(project, file) && let Some(key) = cx.key(site) {
+        return cx.locations(key, include);
+    }
+    let candidates: Vec<&Symbol> = named(doc, site).collect();
+    let symbol = resolve(doc, site, candidates.as_slice().iter().copied())?;
+    let mut out = Vec::new();
+    for &word in &doc.index.words {
+        if word == symbol.name {
+            if !include { continue; }
+        } else if (symbol.owner.is_none() && !contains(symbol.scope, word.start))
+            || doc.slice(word) != doc.slice(site)
+            || resolve(doc, word, candidates.iter().copied()).map(|s| s.name) != Some(symbol.name) {
+            continue;
+        }
+        out.push((file, word));
+    }
+    Some(out)
+}
+
+pub fn references(project: &Project, file: usize, pos: usize, include: bool) -> String {
+    let Some(found) = locations(project, file, pos, include) else { return String::from("[]") };
+    let mut out = String::from("[");
+    for (source, name) in found {
+        let doc = &project.docs[source];
+        if out.len() > 1 { out.push(','); }
+        write!(out, "{{\"uri\":{},\"range\":{}}}", quote(doc.uri.as_str()), doc.range(name)).unwrap();
+    }
+    out.push(']');
+    out
+}
+
+fn completion_kind(kind: u32) -> u32 {
+    match kind {
+        2 => 9, 5 => 7, 6 => 2, 8 => 5, 10 => 13, 11 => 8, 12 => 3,
+        14 => 21, 22 => 20, 23 => 22, 26 => 25, _ => 6,
+    }
+}
+
+const KEYWORDS: &str = concat!(
+    "as async await break const continue crate do dyn else ensures enum extern false final fn ",
+    "for ghost if impl in let loop match mod move mut pub ref requires return self Self static ",
+    "struct super trait true type unsafe use where while always canceled panics_only_if total_if"
+);
+
+pub fn local_entries(doc: &Document, pos: usize, prefix: &str, entries: &mut BTreeMap<String, (u32, String)>) {
+    for symbol in &doc.index.symbols {
+        let name = doc.slice(symbol.name);
+        if name.starts_with(prefix) && visible(doc, symbol, pos, Access::Bare) {
+            let detail = doc.slice(symbol.detail).trim().lines().next().unwrap_or("");
+            entries.insert(String::from(name), (completion_kind(symbol.kind), String::from(detail)));
+        }
+    }
+    for keyword in KEYWORDS.split_ascii_whitespace() {
+        if keyword.starts_with(prefix) {
+            entries.entry(String::from(keyword)).or_insert((14, String::new()));
+        }
+    }
+}
+
+pub fn formatting(doc: &Document) -> String {
+    let Ok(formatted) = format::format(&doc.source) else { return String::from("[]") };
+    if formatted.as_str() == doc.text() {
+        return String::from("[]");
+    }
+    let whole = Span { start: 0, end: doc.text().len() };
+    format!("[{{\"range\":{},\"newText\":{}}}]", doc.range(whole), quote(formatted.as_str()))
+}

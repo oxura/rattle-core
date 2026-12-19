@@ -1,0 +1,81 @@
+#![dialect(Rust)]
+
+use crate::agent::State;
+use crate::json::quote;
+use crate::project::Project;
+use crate::proof::worker::Worker;
+use crate::response::relative;
+use crate::workspace::Overlay;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::io::ErrorKind;
+
+// A client must revalidate the entire read set, including absent module
+// alternatives. The candidate differs only in its explicitly overlaid files.
+pub fn manifest(base: &Project, branch: &Project, state: &State, worker: &mut Worker) -> Result<String, String> {
+    let old = base.sources(None)?;
+    let new = branch.sources(None)?;
+    let mut paths = crate::specs::paths(&state.packages, true)?;
+    for &path in old.keys().chain(new.keys()) { paths.push(String::from(path)); }
+    for (path, _) in &state.manifests { paths.push(path.clone()); }
+    for unit in base.units.iter().chain(branch.units.iter()) {
+        for input in &unit.reads { paths.push(input.path.clone()); }
+    }
+    let mut edits = HashMap::new();
+    for doc in &branch.docs {
+        if doc.version.is_some() { edits.insert(doc.path.as_str(), doc.text()); }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    let disk = Overlay::new(&[]);
+    let mut files = String::new();
+    for path in &paths {
+        let key = path.as_str();
+        let name = relative(key);
+        if name == key || name.split('/').any(|s| matches!(s, "" | "." | "..")) {
+            return Err(format!("non-workspace input: {key}"));
+        }
+        let next = edits.get(key).copied();
+        if !files.is_empty() { files.push(','); }
+        write!(files, "{{\"file\":{},\"before_sha256\":", quote(name)).unwrap();
+        let bytes = match disk.contents(key) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound && !old.contains_key(key) && !new.contains_key(key) && next.is_none() => {
+                files.push_str("null}");
+                continue;
+            }
+            Err(e) => return Err(format!("cannot capture {name}: {e}")),
+        };
+        // Upstream zlib includes immutable sources via links into third_party.
+        // Such an input is safe only if neither side of the link is edited.
+        let resolved = std::fs::canonicalize(key).map_err(|e| format!("cannot resolve {name}: {e}"))?;
+        let real = resolved.as_path().to_str().ok_or_else(|| format!("invalid input path: {name}"))?;
+        if real != key && (next.is_some() || edits.contains_key(real) || !real.starts_with("/workspace/")) {
+            return Err(format!("aliased input is unsafe for a plan: {name}"));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| format!("non-UTF-8 input: {name}"))?;
+        if old.get(key).is_some_and(|before| *before != text)
+            || new.get(key).is_some_and(|after| *after != next.unwrap_or(text)) {
+            return Err(format!("workspace changed during analysis: {name}"));
+        }
+        write!(files, "\"{}\"", worker.hash(text)?).unwrap();
+        if real != key { write!(files, ",\"resolved\":{}", quote(relative(real))).unwrap(); }
+        if let Some(after) = next {
+            write!(files, ",\"after_sha256\":\"{}\"", worker.hash(after)?).unwrap();
+        }
+        files.push('}');
+    }
+    Ok(files)
+}
+
+// An integrity checksum, not a signature. Replay revalidates all inputs;
+// the caller must pin a trusted id and hold the project lock through apply.
+pub fn finish(mut record: String, expected: Option<&str>, worker: &mut Worker) -> Result<String, String> {
+    let id = worker.seal(record.as_str())?;
+    if expected.is_some_and(|wanted| wanted != id.as_str()) {
+        return Err(String::from("stale plan_id: proposal, inputs or check results changed"));
+    }
+    record.pop();
+    write!(record, ",\"plan_id\":\"{id}\"}}").unwrap();
+    Ok(record)
+}

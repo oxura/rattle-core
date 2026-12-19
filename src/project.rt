@@ -1,0 +1,625 @@
+#![dialect(Rust)]
+
+use crate::check::{self, Libraries};
+use crate::json::{self, Value, quote};
+use crate::model::{Document, Span};
+use crate::workspace::{Input, Overlay, Workspace};
+use driver::{Change, Diagnostic, Scratches, Session};
+use engine::Mode;
+use limits::{CompilationConfig, EffortConfig};
+use mir_library::Layouts;
+use pool::Pool;
+use resolve::Interface;
+use std::fmt::Write;
+use std::cell::OnceCell;
+use std::collections::HashMap;
+
+pub struct Project {
+    pub docs: Vec<Document>,
+    pub document_changes: bool,
+    pub units: Vec<Unit>,
+    pub agent: Option<crate::agent::State>,
+    workspace: Workspace,
+    libs: Libraries,
+    pool: Pool,
+    scratches: Scratches,
+    configured: usize,
+}
+
+// The build plan is in dependency order. Only an exported interface, never a
+// dependent's source, crosses a crate boundary.
+pub struct Unit {
+    pub name: String,
+    pub root: String,
+    pub deps: Vec<usize>,
+    inputs: Libraries,
+    needs_export: bool,
+    needs_layout: bool,
+    pub export: Option<Interface>,
+    layout: Option<Layouts>,
+    pub session: Option<Session>,
+    analysis: OnceCell<Option<crate::semantic::Analysis>>,
+    pub checked: bool,
+    // Same order as Session::modules() whenever the load succeeded.
+    pub files: Vec<usize>,
+    pub issues: Vec<Issue>,
+    pub reads: Vec<Input>,
+}
+
+pub struct Issue {
+    pub file: usize,
+    pub span: Span,
+    pub category: &'static str,
+    pub message: String,
+    pub diagnostic: Option<Diagnostic>,
+    pub missing: Option<String>,
+}
+
+fn snapshot(workspace: &Workspace, docs: &mut Vec<Document>, path: &str, text: &str) -> usize {
+    if let Some(file) = docs.iter().position(|doc| doc.path.as_str() == path) {
+        let doc = &mut docs[file];
+        if doc.version.is_none() && doc.text() != text {
+            let mut updated = Document::open(doc.uri.clone(), doc.path.clone(), None, String::from(text)).unwrap();
+            std::mem::swap(&mut doc.published, &mut updated.published);
+            *doc = updated;
+        }
+        return file;
+    }
+    let file = docs.len();
+    docs.push(Document::open(workspace.uri(path), String::from(path), None, String::from(text)).unwrap());
+    file
+}
+
+impl Unit {
+    fn new(name: String, root: String, inputs: Libraries, deps: Vec<usize>) -> Self {
+        Unit {
+            name, root, inputs, deps, needs_export: false, needs_layout: false,
+            export: None, layout: None, session: None, analysis: OnceCell::new(),
+            checked: false, files: Vec::new(), issues: Vec::new(), reads: Vec::new(),
+        }
+    }
+
+    fn configure(&self, existing: Option<Session>, inputs: Vec<Interface>, layouts: &[Layouts], scratches: &Scratches) -> Session {
+        let mut session = match existing {
+            Some(mut session) => {
+                session.set_interfaces(inputs);
+                session
+            }
+            None => {
+                let mut session = Session::new(Mode::Incremental, self.name.as_str(),
+                    CompilationConfig::default(), EffortConfig::default(), inputs, &[]);
+                session.set_may_be_library(false);
+                session.omit_library();
+                session.share_scratches(scratches.share());
+                session
+            }
+        };
+        session.set_layouts(layouts);
+        if let Some(shared) = &self.inputs.shared { session.start_from(shared); }
+        session
+    }
+
+    fn collect_sources<'a>(&'a self, all: &mut HashMap<&'a str, &'a str>) -> Result<(), String> {
+        let Some(session) = &self.session else { return Ok(()) };
+        for m in session.modules() {
+            if all.insert(m.path(), m.text_as_read()).is_some_and(|old| old != m.text_as_read()) {
+                return Err(format!("conflicting compiler inputs: {}", m.path()));
+            }
+            for (path, text) in m.included_paths().iter().zip(m.included_texts()) {
+                if all.insert(path.as_str(), text).is_some_and(|old| old != text) {
+                    return Err(format!("conflicting compiler inputs: {path}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Fast revision stamps identify probes. For every source the compiler
+    // can actually reuse, also compare bytes, including included data.
+    pub fn inputs_current(&self, files: &Overlay<'_>) -> bool {
+        let mut exact = HashMap::new();
+        if self.collect_sources(&mut exact).is_err() { return false; }
+        let mut previous = None;
+        for read in &self.reads {
+            let path = read.path.as_str();
+            // Matching reads were deduplicated at load. A remaining duplicate
+            // means the driver observed two versions during that same load.
+            if previous == Some(path) { return false; }
+            previous = Some(path);
+            if let Some(text) = exact.remove(path) {
+                if !files.matches(path, text) { return false; }
+            } else if !read.current(files) { return false; }
+        }
+        exact.iter().all(|(path, text)| files.matches(path, text))
+    }
+
+    pub fn has_error(&self, file: usize, start: usize, end: usize) -> bool {
+        self.issues.iter().any(|it| it.file == file && start <= it.span.start && it.span.start <= end)
+    }
+
+    fn affected(&self, file: usize, path: &str) -> bool {
+        let Some(session) = &self.session else { return true };
+        self.files.contains(&file) || session.modules().iter().any(|m| {
+            m.included_paths().iter().any(|p| p.as_str() == path)
+                || (!path.ends_with(".rt") && m.rival_paths().iter().any(|p| p.as_str() == path))
+        })
+    }
+
+    fn report(&mut self, session: &Session, errors: &[Diagnostic]) {
+        for error in errors {
+            let module = session.modules().iter().position(|m| m.id() == error.module());
+            let file = self.files[module.unwrap_or(0)];
+            let span = if module.is_some() { Span::from(0, error.span()) } else { Span { start: 0, end: 0 } };
+            let category = check::category(error.error());
+            let message = check::message(error);
+            if !self.issues.iter().any(|i| i.file == file && i.span == span && i.category == category && i.message == message) {
+                self.issues.push(Issue { file, span, category, message, diagnostic: Some(error.clone()), missing: None });
+            }
+        }
+    }
+
+    fn unavailable(&mut self, docs: &[Document], path: &str, message: String) {
+        // LoadError supplies the path but no declaration span. Anchor the error
+        // on a matching written `mod` when possible, otherwise at the crate root.
+        let mut anchor = (self.files[0], Span { start: 0, end: 0 });
+        let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+        let stem = name.strip_suffix(".rt").or_else(|| name.strip_suffix(".rs"));
+        for &file in &self.files {
+            let doc = &docs[file];
+            for (at, text) in &doc.index.errors {
+                self.issues.push(Issue { file, span: Span::from(0, *at), category: "syntax",
+                    message: text.clone(), diagnostic: None, missing: None });
+            }
+            if let Some(symbol) = doc.index.symbols.iter().find(|symbol| {
+                symbol.kind == 2 && Some(doc.slice(symbol.name)) == stem
+            }) {
+                anchor = (file, symbol.name);
+            }
+        }
+        let missing = (!path.is_empty()).then(|| String::from(path));
+        self.issues.push(Issue { file: anchor.0, span: anchor.1,
+            category: if missing.is_some() { "load" } else { "dependency" },
+            message, diagnostic: None, missing });
+    }
+
+    fn update(
+        &mut self, docs: &mut Vec<Document>, workspace: &Workspace, earlier: &[Unit],
+        pool: &Pool, scratches: &Scratches, edit: Option<usize>, track: bool,
+    ) {
+        self.checked = false;
+        self.analysis = OnceCell::new();
+        self.issues.clear();
+        let mut inputs = self.inputs.types.clone();
+        let mut layouts = self.inputs.layouts.clone();
+        let mut blocked = None;
+        for &dep in &self.deps {
+            if let Some(interface) = &earlier[dep].export {
+                inputs.push(interface.clone());
+                if let Some(layout) = &earlier[dep].layout { layouts.push(layout.clone()); }
+            } else {
+                blocked = Some(earlier[dep].name.as_str());
+                break;
+            }
+        }
+        let existing = self.session.take();
+        let mut session = self.configure(existing, inputs, &layouts, scratches);
+        let mut overlay = Overlay::new(docs.as_slice());
+        overlay.track = track;
+        let root = self.root.as_str();
+        // Two #[path] modules can share one physical input. read_again
+        // refreshes one slot only, so reload the graph in that case.
+        let position = edit.and_then(|file| {
+            let first = self.files.iter().position(|&id| id == file)?;
+            (!self.files[first + 1..].contains(&file)).then_some(first)
+        });
+        let reload = match position {
+            Some(i) if i < session.modules().len() => session.read_again(&overlay, root, i) == Change::Structure,
+            _ => true,
+        };
+        let loaded = if reload { session.load(&overlay, root, pool) } else { Ok(()) };
+        let loaded = loaded.and_then(|_| {
+            if blocked.is_some() { Ok(()) } else { session.load_asked(&overlay, root, pool) }
+        });
+        if track {
+            self.reads = std::mem::take(&mut *overlay.reads.lock().unwrap());
+            self.reads.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+            self.reads.dedup_by(|a, b| a.path == b.path && a.stamp == b.stamp);
+        }
+        self.files.clear();
+        self.export = None;
+        self.layout = None;
+        if let Err((path, reason)) = loaded {
+            // Never inspect or check the previous revision after a failed load.
+            let mut paths = vec![self.root.clone()];
+            let reads = overlay.reads.lock().unwrap();
+            for input in self.reads.iter().chain(reads.iter()) {
+                let source = &input.path;
+                if (source.as_str().ends_with(".rt") || source.as_str().ends_with(".rs")) && !paths.contains(source) {
+                    paths.push(source.clone());
+                }
+            }
+            drop(reads);
+            let mut partial = Vec::new();
+            for source in paths {
+                let text = overlay.contents(source.as_str()).ok().and_then(|b| String::from_utf8(b).ok());
+                if text.is_some() || source == self.root {
+                    partial.push((source, text.unwrap_or_default()));
+                }
+            }
+            drop(overlay);
+            for (source, text) in partial {
+                self.files.push(snapshot(workspace, docs, source.as_str(), text.as_str()));
+            }
+            let display = path.as_str().strip_prefix("/workspace/").unwrap_or(path.as_str());
+            self.unavailable(docs.as_slice(), path.as_str(), check::load_error(display, reason));
+            return;
+        }
+        drop(overlay);
+        for module in session.modules() {
+            self.files.push(snapshot(workspace, docs, module.path(), module.text_as_read()));
+        }
+        if let Some(dep) = blocked {
+            self.unavailable(docs.as_slice(), "", format!("cannot check `{}`: interface of `{dep}` unavailable", self.name));
+            return;
+        }
+        match session.check(pool) {
+            Ok(_) => self.checked = true,
+            Err(errors) => self.report(&session, errors.as_slice()),
+        }
+        // A bad body need not invalidate the public signature. Ask the driver,
+        // rather than either discarding it or reusing an old interface.
+        if self.needs_export {
+            match session.interface(pool) {
+                Ok(interface) => self.export = Some(interface),
+                Err(errors) => self.report(&session, errors.as_slice()),
+            }
+        }
+        if self.needs_layout && self.export.is_some() {
+            match session.codegen_interface(pool) {
+                Ok(unit) => self.layout = Some(Layouts::Made(unit)),
+                Err(errors) => {
+                    self.report(&session, errors.as_slice());
+                    self.export = None;
+                }
+            }
+        }
+        self.session = Some(session);
+    }
+}
+
+impl Project {
+    pub fn new(libs: Libraries, plan: Option<String>) -> Option<Self> {
+        let mut units: Vec<Unit> = Vec::new();
+        let mut base = None;
+        let mut agent = None;
+        if let Some(path) = plan {
+            let text = std::fs::read_to_string(path.as_str()).ok()?;
+            let mut plan = json::parse(text.as_str())?;
+            base = Some(plan.take_string("root")?);
+            if plan.get("fingerprint").is_some() {
+                agent = Some(crate::agent::State::new(&mut plan)?);
+            }
+            for item in plan.get("crates")?.array()? {
+                let name = item.get("name")?.string()?;
+                let root = item.get("root")?.string()?;
+                let constants = matches!(item.get("const_eval"), Some(Value::Bool(true)));
+                let mut deps = Vec::new();
+                for value in item.get("deps")?.array()? {
+                    let index = value.integer()? as usize;
+                    let dep = units.get_mut(index)?;
+                    dep.needs_export = true;
+                    dep.needs_layout |= constants;
+                    deps.push(index);
+                }
+                let mut inputs = libs.clone();
+                if !matches!(item.get("std")?, Value::Bool(true)) {
+                    inputs.types.truncate(1);
+                    inputs.layouts.truncate(1);
+                    inputs.shared = None;
+                }
+                for path in item.get("interfaces")?.array()? { inputs.add(path.string()?)?; }
+                let mut unit = Unit::new(String::from(name), format!("/workspace/{root}"), inputs, deps);
+                // Agent comparisons also need the exported surface of leaf crates.
+                unit.needs_export = agent.is_some();
+                units.push(unit);
+            }
+        }
+        Some(Project {
+            configured: units.len(), units, docs: Vec::new(), document_changes: false, libs, workspace: Workspace { base }, agent,
+            pool: Pool::new(1), scratches: Scratches::new(),
+        })
+    }
+
+    // A shared input must have exactly one meaning across all selected
+    // compiler sessions. Receipts and proofs use this same inventory.
+    pub fn sources(&self, selected: Option<&[bool]>) -> Result<HashMap<&str, &str>, String> {
+        let mut all = HashMap::new();
+        for (i, unit) in self.units.iter().enumerate() {
+            if selected.is_none_or(|mask| mask[i]) { unit.collect_sources(&mut all)?; }
+        }
+        Ok(all)
+    }
+
+    pub fn owner(&self, file: usize) -> Option<(usize, usize)> {
+        self.units.iter().enumerate().find_map(|(i, u)| {
+            u.files.iter().position(|&f| f == file).map(|slot| (i, slot))
+        })
+    }
+
+    pub fn analysis(&self, index: usize) -> Option<&crate::semantic::Analysis> {
+        let unit = &self.units[index];
+        if let Some(result) = unit.analysis.get() { return result.as_ref(); }
+        let value = crate::semantic::Analysis::build(self, index);
+        unit.analysis.get_or_insert(value).as_ref()
+    }
+
+    // Session::take_definitions consumes the driver's resolved scope. Never
+    // take it from the incremental session or run speculative edits in it.
+    pub fn preview(&self, index: usize, files: &Overlay<'_>,
+        exports: &[(usize, Interface, Option<Layouts>)]) -> Option<Session> {
+        let unit = &self.units[index];
+        let mut inputs = unit.inputs.types.clone();
+        let mut layouts = unit.inputs.layouts.clone();
+        for &dep in &unit.deps {
+            if let Some((_, interface, layout)) = exports.iter().find(|x| x.0 == dep) {
+                inputs.push(interface.clone());
+                if let Some(value) = layout { layouts.push(value.clone()); }
+            } else {
+                inputs.push(self.units[dep].export.as_ref()?.clone());
+                if let Some(value) = &self.units[dep].layout { layouts.push(value.clone()); }
+            }
+        }
+        let mut session = unit.configure(None, inputs, &layouts, &self.scratches);
+        session.load(files, unit.root.as_str(), &self.pool).ok()?;
+        session.load_asked(files, unit.root.as_str(), &self.pool).ok()?;
+        session.resolve(&self.pool).ok()?;
+        Some(session)
+    }
+
+    pub fn valid_edit(&self, edits: &[(usize, Span)], name: &str) -> bool {
+        self.recheck(edits, name).is_some()
+    }
+
+    fn recheck(&self, edits: &[(usize, Span)], name: &str) -> Option<()> {
+        let mut replacements = Vec::new();
+        let mut rest = edits;
+        while let Some(&(file, _)) = rest.first() {
+            let n = rest.partition_point(|it| it.0 == file);
+            let doc = &self.docs[file];
+            if doc.version.is_none() {
+                let disk = Overlay::new(&[]).contents(doc.path.as_str()).ok()?;
+                if disk.as_slice() != doc.text().as_bytes() { return None; }
+            }
+            let mut text = String::with_capacity(doc.text().len());
+            let mut offset = 0;
+            for (_, span) in &rest[..n] {
+                text.push_str(doc.text().get(offset..span.start)?);
+                text.push_str(name);
+                offset = span.end;
+            }
+            text.push_str(&doc.text()[offset..]);
+            replacements.push((file, text));
+            rest = &rest[n..];
+        }
+        let mut files = Overlay::new(&self.docs);
+        for (file, text) in &replacements {
+            files.replace(self.docs[*file].path.as_str(), text.as_str());
+        }
+        let mut exports = Vec::new();
+        for (i, unit) in self.units.iter().enumerate() {
+            if !replacements.iter().any(|it| unit.files.contains(&it.0))
+                && !exports.iter().any(|it: &(usize, Interface, Option<Layouts>)| unit.deps.contains(&it.0)) {
+                continue;
+            }
+            if !unit.checked { return None; }
+            let mut session = self.preview(i, &files, &exports)?;
+            session.check(&self.pool).ok()?;
+            if unit.needs_export {
+                let interface = session.interface(&self.pool).ok()?;
+                let layout = if unit.needs_layout {
+                    Some(Layouts::Made(session.codegen_interface(&self.pool).ok()?))
+                } else { None };
+                exports.push((i, interface, layout));
+            }
+        }
+        Some(())
+    }
+
+    pub fn find(&self, uri: &str) -> Option<usize> {
+        self.docs.iter().position(|doc| doc.uri.as_str() == uri)
+    }
+
+    pub fn notify(&mut self, method: &str, mut params: Value) -> Option<Vec<String>> {
+        if method == "initialized" || method == "workspace/didChangeWatchedFiles" {
+            self.refresh(None);
+            return Some(self.publish(None));
+        }
+        let mut item = params.take("textDocument")?;
+        let uri = item.take_string("uri")?;
+        let file = match method {
+            "textDocument/didOpen" => {
+                let path = self.workspace.path(uri.as_str());
+                let version = item.get("version")?.integer()?;
+                let text = item.take_string("text")?;
+                if let Some(i) = self.docs.iter().position(|doc| doc.path == path) {
+                    let doc = &mut self.docs[i];
+                    if doc.text() == text.as_str() && self.units.iter().any(|u| u.session.is_some() && u.files.contains(&i)) {
+                        doc.uri = uri;
+                        doc.version = Some(version);
+                        return Some(self.publish(Some(i)));
+                    }
+                    *doc = Document::open(uri, path, Some(version), text)?;
+                    i
+                } else {
+                    self.docs.push(Document::open(uri, path, Some(version), text)?);
+                    self.docs.len() - 1
+                }
+            }
+            "textDocument/didChange" => {
+                let i = self.find(uri.as_str())?;
+                let Value::Array(edits) = params.take("contentChanges")? else { return None };
+                self.docs[i].change(item.get("version")?.integer()?, edits)?;
+                i
+            }
+            "textDocument/didClose" => {
+                let i = self.find(uri.as_str())?;
+                self.docs[i].version = None;
+                i
+            }
+            _ => return None,
+        };
+        self.refresh(Some(file));
+        Some(self.publish(Some(file)))
+    }
+
+    // Reuse immutable compiler inputs, never the baseline sessions, overlays
+    // or analysis caches. One branch can check consecutive independent edits.
+    pub fn branch(&self) -> Project {
+        let mut units = Vec::new();
+        for original in &self.units {
+            let mut unit = Unit::new(original.name.clone(), original.root.clone(),
+                original.inputs.clone(), original.deps.clone());
+            unit.needs_export = true;
+            unit.needs_layout = original.needs_layout;
+            units.push(unit);
+        }
+        Project { configured: units.len(), units, docs: Vec::new(), document_changes: false, agent: None,
+            workspace: Workspace { base: self.workspace.base.clone() }, libs: self.libs.clone(),
+            pool: Pool::new(1), scratches: Scratches::new() }
+    }
+
+    // Agent overlays are a complete replacement, not a cumulative patch.
+    // Retain document slots and compiler sessions for unchanged units. Only
+    // buffers from this request may shadow a disk read, even after a failure.
+    pub fn refresh_tracked(&mut self, buffers: Vec<Document>) -> Result<(), String> {
+        for doc in &mut self.docs { doc.version = None; }
+        for doc in buffers {
+            if let Some(slot) = self.docs.iter_mut().find(|d| d.path == doc.path) {
+                *slot = doc;
+            } else { self.docs.push(doc); }
+        }
+        self.refresh_targets(None, true);
+        let mut keep = vec![false; self.docs.len()];
+        for unit in &self.units {
+            for &f in &unit.files { keep[f] = true; }
+        }
+        for (file, doc) in self.docs.iter().enumerate() {
+            if doc.version.is_some() && !keep[file] {
+                return Err(format!("edit detached from every target: {}", crate::response::relative(doc.path.as_str())));
+            }
+        }
+        self.prune(&keep);
+        Ok(())
+    }
+
+    fn refresh_targets(&mut self, edit: Option<usize>, track: bool) {
+        let mut changed = vec![false; self.configured];
+        // The read set includes missing alternative module paths and
+        // include_str! files. Never skip a unit from filenames alone.
+        let mut dirty = Vec::new();
+        if track {
+            let files = Overlay::new(&self.docs);
+            for u in &self.units {
+                dirty.push(u.session.is_none() || u.reads.is_empty() || !u.inputs_current(&files));
+            }
+        }
+        for i in 0..self.configured {
+            let (earlier, rest) = self.units.as_mut_slice().split_at_mut(i);
+            let unit = &mut rest[0];
+            if !unit.deps.iter().any(|&dep| changed[dep]) {
+                if track && !dirty[i] { continue; }
+                if let Some(file) = edit && !unit.affected(file, self.docs[file].path.as_str()) { continue; }
+            }
+            let old = unit.export.take();
+            let layout = unit.layout.take();
+            unit.update(&mut self.docs, &self.workspace, earlier, &self.pool, &self.scratches, edit, track);
+            changed[i] = match (old, &unit.export) {
+                (Some(before), Some(after)) => (!before.is_shared_with(after) && !before.is_same(after))
+                    || match (&layout, &unit.layout) {
+                        (None, None) => false,
+                        (Some(a), Some(b)) => !a.is_shared_with(b),
+                        _ => true,
+                    },
+                (None, None) => false,
+                _ => true,
+            };
+        }
+    }
+
+    pub fn refresh(&mut self, edit: Option<usize>) {
+        self.refresh_targets(edit, self.agent.is_some());
+        // Loose buffers are roots only while no build target or other root owns
+        // them. A file may be opened before its parent, or become detached.
+        let mut loose = self.units.split_off(self.configured);
+        let mut opened = Vec::new();
+        for (file, doc) in self.docs.iter().enumerate() {
+            if doc.version.is_some() { opened.push(file); }
+        }
+        opened.sort_unstable_by_key(|&i| {
+            let path = self.docs[i].path.as_str();
+            (!path.ends_with("/main.rt") && !path.ends_with("/lib.rt"), path.len())
+        });
+        for file in opened {
+            if self.units.iter().any(|unit| unit.files.contains(&file)) { continue; }
+            let path = &self.docs[file].path;
+            let mut unit = match loose.iter().position(|unit| unit.root == *path) {
+                Some(i) => loose.swap_remove(i),
+                None => Unit::new(String::from("document"), path.clone(), self.libs.clone(), Vec::new()),
+            };
+            if edit.is_none() || edit.is_some_and(|i| unit.affected(i, self.docs[i].path.as_str())) {
+                unit.update(&mut self.docs, &self.workspace, &[], &self.pool, &self.scratches, edit, false);
+            }
+            self.units.push(unit);
+        }
+    }
+
+    fn publish(&mut self, edited: Option<usize>) -> Vec<String> {
+        let mut events = Vec::new();
+        let mut keep = vec![false; self.docs.len()];
+        let mut issues = vec![Vec::new(); self.docs.len()];
+        for unit in &self.units {
+            for &file in &unit.files { keep[file] = true; }
+            for item in &unit.issues {
+                let issue = (item.span, item.message.as_str());
+                if !issues[item.file].contains(&issue) { issues[item.file].push(issue); }
+            }
+        }
+        for (file, doc) in self.docs.iter_mut().enumerate() {
+            if edited != Some(file) && issues[file].is_empty() && doc.published == "[]" { continue; }
+            let mut diagnostics = String::from("[");
+            for (span, message) in &issues[file] {
+                if diagnostics.len() > 1 { diagnostics.push(','); }
+                write!(diagnostics, "{{\"range\":{},\"severity\":1,\"source\":\"rattle\",\"message\":{}}}",
+                    doc.range(*span), quote(message)).unwrap();
+            }
+            diagnostics.push(']');
+            if edited != Some(file) && doc.published == diagnostics { continue; }
+            let version = doc.version.map_or_else(String::new, |v| format!("\"version\":{v},"));
+            let uri = quote(doc.uri.as_str());
+            let event = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":{uri},{version}\"diagnostics\":{diagnostics}}}}}");
+            doc.published = diagnostics;
+            events.push(event);
+        }
+        self.prune(&keep);
+        events
+    }
+
+    fn prune(&mut self, keep: &[bool]) {
+        // Remove unreachable snapshots only after clearing any diagnostics they
+        // had. Rewrite all file indices together, including those on diagnostics.
+        if keep.contains(&false) {
+            let mut remap = Vec::new();
+            let mut next = 0usize;
+            self.docs.retain(|_| {
+                let live = keep[remap.len()];
+                remap.push(next);
+                if live { next += 1; }
+                live
+            });
+            for unit in &mut self.units {
+                for file in &mut unit.files { *file = remap[*file]; }
+                for issue in &mut unit.issues { issue.file = remap[issue.file]; }
+            }
+        }
+    }
+}

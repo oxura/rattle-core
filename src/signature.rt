@@ -1,0 +1,200 @@
+#![dialect(Rust)]
+
+use crate::json::quote;
+use crate::model::{Span, Symbol};
+use crate::project::Project;
+use std::fmt::Write;
+use syntax::TokenKind;
+
+#[derive(Clone, Copy)]
+struct Frame {
+    opener: TokenKind,
+    name: Option<Span>,
+    argument: usize,
+}
+
+fn callable(tokens: &[(usize, usize, TokenKind)]) -> Option<Span> {
+    let (_, _, last) = *tokens.last()?;
+    if !matches!(last, TokenKind::Identifier | TokenKind::SelfValue | TokenKind::SelfType | TokenKind::Gt | TokenKind::Shr) {
+        return None;
+    }
+    let name_index = if matches!(last, TokenKind::Gt | TokenKind::Shr) {
+        // A turbofish's final `>`: walk back to its matching `<`, then use the name before `::`.
+        let mut depth = 0i32;
+        let mut found = None;
+        for i in (0..tokens.len()).rev() {
+            match tokens[i].2 {
+                TokenKind::Gt => depth += 1,
+                TokenKind::Shr => depth += 2,
+                TokenKind::Lt => {
+                    depth -= 1;
+                    if depth <= 0 { found = Some(i); break; }
+                }
+                _ => {}
+            }
+        }
+        let open = found?;
+        if open < 2 || tokens[open - 1].2 != TokenKind::ColonColon { return None; }
+        open - 2
+    } else {
+        tokens.len() - 1
+    };
+    let (start, name_end, kind) = tokens[name_index];
+    if !matches!(kind, TokenKind::Identifier | TokenKind::SelfValue | TokenKind::SelfType) { return None; }
+    if name_index > 0 && tokens[name_index - 1].2 == TokenKind::Fn { return None; }
+    Some(Span { start, end: name_end })
+}
+
+fn active_call(doc: &crate::model::Document, pos: usize) -> Option<(Span, usize)> {
+    let bytes = doc.text().as_bytes();
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut tokens: Vec<(usize, usize, TokenKind)> = Vec::new();
+    let mut offset = 0;
+    while offset < pos {
+        let skip = syntax::trivia_len(&bytes[offset..pos]);
+        offset += skip;
+        if offset >= pos { break; }
+        let (kind, len) = syntax::first_token(&bytes[offset..pos]);
+        if len == 0 { break; }
+        let token_end = offset + len;
+        if token_end > pos { break; }
+        match kind {
+            TokenKind::OpenParen => frames.push(Frame { opener: kind, name: callable(&tokens), argument: 0 }),
+            TokenKind::OpenBrace | TokenKind::OpenBracket => frames.push(Frame { opener: kind, name: None, argument: 0 }),
+            TokenKind::Lt if tokens.last().is_some_and(|token| token.2 == TokenKind::ColonColon)
+                || frames.last().is_some_and(|frame| frame.opener == TokenKind::Lt) => {
+                frames.push(Frame { opener: kind, name: None, argument: 0 });
+            }
+            TokenKind::Gt | TokenKind::Shr => {
+                for _ in 0..(if kind == TokenKind::Shr { 2 } else { 1 }) {
+                    if frames.last().is_some_and(|frame| frame.opener == TokenKind::Lt) { frames.pop(); }
+                }
+            }
+            TokenKind::Comma => {
+                if let Some(frame) = frames.last_mut() {
+                    if frame.opener == TokenKind::OpenParen { frame.argument += 1; }
+                }
+            }
+            TokenKind::CloseParen => {
+                if let Some(index) = frames.iter().rposition(|frame| frame.opener == TokenKind::OpenParen) { frames.truncate(index); }
+            }
+            TokenKind::CloseBrace => {
+                if let Some(index) = frames.iter().rposition(|frame| frame.opener == TokenKind::OpenBrace) { frames.truncate(index); }
+            }
+            TokenKind::CloseBracket => {
+                if let Some(index) = frames.iter().rposition(|frame| frame.opener == TokenKind::OpenBracket) { frames.truncate(index); }
+            }
+            _ => {}
+        }
+        tokens.push((offset, token_end, kind));
+        offset = token_end;
+    }
+    frames.iter().rev().find_map(|frame| frame.name.map(|name| (name, frame.argument)))
+}
+
+fn parameters(label: &str, name_end: usize) -> Option<(Vec<&str>, usize)> {
+    let bytes = label.as_bytes();
+    let mut at = name_end;
+    let mut skip = syntax::trivia_len(&bytes[at..]);
+    at += skip;
+    // Skip generic parameters, including nested bounds/defaults.
+    if bytes.get(at) == Some(&b'<') {
+        let mut depth = 0usize;
+        while at < bytes.len() {
+            let (kind, len) = syntax::first_token(&bytes[at..]);
+            if len == 0 { break; }
+            if kind == TokenKind::Lt { depth += 1; }
+            if kind == TokenKind::Gt || kind == TokenKind::Shr {
+                depth = depth.saturating_sub(if kind == TokenKind::Shr { 2 } else { 1 });
+                if depth == 0 { at += len; break; }
+            }
+            at += len;
+        }
+    }
+    skip = syntax::trivia_len(&bytes[at..]);
+    at += skip;
+    if bytes.get(at) != Some(&b'(') { return None; }
+    let open = at;
+    at += 1;
+    let mut start = at;
+    let mut stack: Vec<u8> = Vec::new();
+    let mut result = Vec::new();
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        let skip = syntax::trivia_len(rest);
+        at += skip;
+        if at >= bytes.len() { break; }
+        let (kind, len) = syntax::first_token(&bytes[at..]);
+        if len == 0 { break; }
+        match kind {
+            TokenKind::OpenParen => stack.push(b')'),
+            TokenKind::OpenBrace => stack.push(b'}'),
+            TokenKind::OpenBracket => stack.push(b']'),
+            TokenKind::Lt => stack.push(b'>'),
+            TokenKind::CloseParen if stack.is_empty() => {
+                let part = label[start..at].trim();
+                if !part.is_empty() { result.push(part); }
+                return Some((result, open));
+            }
+            TokenKind::Comma if stack.is_empty() => {
+                let part = label[start..at].trim();
+                if !part.is_empty() { result.push(part); }
+                start = at + len;
+            }
+            TokenKind::CloseParen | TokenKind::CloseBrace | TokenKind::CloseBracket | TokenKind::Gt => {
+                let closer = match kind { TokenKind::CloseParen => b')', TokenKind::CloseBrace => b'}', TokenKind::CloseBracket => b']', _ => b'>' };
+                if stack.last() == Some(&closer) { stack.pop(); }
+            }
+            TokenKind::Shr => {
+                for _ in 0..2 {
+                    if stack.last() == Some(&b'>') { stack.pop(); } else { break; }
+                }
+            }
+            _ => {}
+        }
+        at += len;
+    }
+    None
+}
+
+fn declaration(project: &Project, file: usize, site: Span) -> Option<(usize, &Symbol)> {
+    let (source, name) = crate::features::definition_site(project, file, site.start)?;
+    crate::semantic::symbol_at(crate::features::document(project, source), name).map(|symbol| (source, symbol))
+}
+
+pub fn help(project: &Project, file: usize, pos: usize) -> String {
+    let doc = &project.docs[file];
+    if !crate::recovery::in_code(doc.text(), pos) { return String::from("null"); }
+    let Some((site, active)) = active_call(doc, pos) else { return String::from("null") };
+    let (label, mut params): (String, Vec<String>) = if let Some((source_file, symbol)) = declaration(project, file, site) {
+        let source = crate::features::document(project, source_file);
+        let detail = source.slice(symbol.detail);
+        let leading = detail.len() - detail.trim_start().len();
+        let label = detail.trim();
+        let name_end = symbol.name.end.saturating_sub(symbol.detail.start + leading);
+        let Some((params, _)) = parameters(label, name_end) else { return String::from("null") };
+        (String::from(label), params.into_iter().map(String::from).collect())
+    } else {
+        let Some(cx) = crate::lookup::Context::at(project, file) else { return String::from("null") };
+        let Some(crate::semantic::Key::Item(id)) = cx.key(site) else { return String::from("null") };
+        let Some(signature) = crate::lookup::signature_at(cx, site, id) else { return String::from("null") };
+        signature
+    };
+    if doc.text()[..site.start].trim_end().ends_with('.') && !params.is_empty() {
+        params.remove(0);
+    }
+    let mut out = String::from("{\"signatures\":[{\"label\":");
+    out.push_str(quote(label.as_str()).as_str());
+    out.push_str(",\"parameters\":[");
+    let mut separator = "";
+    for parameter in &params {
+        write!(out, "{separator}{{\"label\":{}}}", quote(parameter.as_str())).unwrap();
+        separator = ",";
+    }
+    out.push_str("],\"activeParameter\":");
+    if active < params.len() { write!(out, "{active}").unwrap(); } else { out.push_str("null"); }
+    out.push_str("}],\"activeSignature\":0");
+    if active < params.len() { write!(out, ",\"activeParameter\":{active}").unwrap(); }
+    out.push('}');
+    out
+}

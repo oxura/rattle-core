@@ -1,0 +1,162 @@
+#![dialect(Rust)]
+
+use std::io::{self, BufRead, Read, Write};
+
+const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HEADER_BYTES: u64 = 16 * 1024;
+
+fn invalid_data(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+pub fn read() -> io::Result<Option<String>> {
+    // Limit the shared buffer's exposed bytes, not how far stdin may read ahead.
+    let mut headers = io::stdin().lock().take(MAX_HEADER_BYTES);
+    let mut line = String::new();
+    let mut content_length = None;
+    loop {
+        if headers.limit() == 0 {
+            return Err(invalid_data("LSP headers exceed size limit"));
+        }
+        line.clear();
+        if headers.read_line(&mut line)? == 0 {
+            if headers.limit() == MAX_HEADER_BYTES {
+                return Ok(None);
+            }
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "EOF in LSP headers"));
+        }
+
+        let header = line.as_str();
+        if header == "\r\n" || header == "\n" {
+            break;
+        }
+        if !header.is_ascii() {
+            return Err(invalid_data("non-ASCII LSP header"));
+        }
+        let (name, value) = header.split_once(':')
+            .ok_or_else(|| invalid_data("malformed LSP header"))?;
+        if name.eq_ignore_ascii_case("Content-Length") {
+            if content_length.is_some() {
+                return Err(invalid_data("duplicate Content-Length header"));
+            }
+            let value = value.trim();
+            let size = match value.parse::<usize>() {
+                Ok(size) if !value.starts_with('+') => size,
+                _ => return Err(invalid_data("invalid Content-Length header")),
+            };
+            if size > MAX_MESSAGE_BYTES {
+                return Err(invalid_data("LSP message exceeds size limit"));
+            }
+            content_length = Some(size);
+        } else if name.eq_ignore_ascii_case("Content-Type") {
+            for parameter in value.split(';').skip(1) {
+                if let Some((key, encoding)) = parameter.split_once('=') {
+                    let encoding = encoding.trim().trim_matches('"');
+                    if key.trim().eq_ignore_ascii_case("charset")
+                        && !encoding.eq_ignore_ascii_case("utf-8")
+                        && !encoding.eq_ignore_ascii_case("utf8")
+                    {
+                        return Err(invalid_data("LSP requires UTF-8"));
+                    }
+                }
+            }
+        }
+    }
+
+    let length = content_length.ok_or_else(|| invalid_data("missing Content-Length header"))?;
+    let mut body = vec![0u8; length];
+    headers.get_mut().read_exact(body.as_mut_slice())?;
+    let text = String::from_utf8(body)
+        .map_err(|_| invalid_data("LSP message is not valid UTF-8"))?;
+    Ok(Some(text))
+}
+
+pub fn send(text: &str) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut writer = stdout.lock();
+    write!(writer, "Content-Length: {}\r\n\r\n", text.len())?;
+    writer.write_all(text.as_bytes())?;
+    writer.flush()
+}
+
+pub struct Lines {
+    starts: Vec<usize>,
+    ascii: bool,
+}
+
+impl Lines {
+    pub fn new(text: &str) -> Self {
+        let bytes = text.as_bytes();
+        let mut starts = vec![0usize];
+        let mut ascii = true;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if byte == b'\n' || (byte == b'\r' && bytes.get(index + 1) != Some(&b'\n')) {
+                starts.push(index + 1);
+            } else if byte >= 128 {
+                ascii = false;
+            }
+        }
+        Self { starts, ascii }
+    }
+
+    // Positions on either byte of CRLF refer to the preceding line's end.
+    fn line_end(&self, text: &str, line: usize) -> usize {
+        let Some(&next) = self.starts.as_slice().get(line + 1) else {
+            return text.len();
+        };
+        let end = next - 1;
+        let bytes = text.as_bytes();
+        if end > 0 && bytes[end] == b'\n' && bytes[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        }
+    }
+
+    pub fn offset(&self, text: &str, line: usize, character: usize) -> Option<usize> {
+        let start = *self.starts.as_slice().get(line)?;
+        let end = self.line_end(text, line);
+        if character >= end - start {
+            return Some(end);
+        }
+        if self.ascii {
+            return Some(start + character);
+        }
+        let content = &text[start..end];
+        let mut units = 0usize;
+        for (relative, ch) in content.char_indices() {
+            if character == units {
+                return Some(start + relative);
+            }
+            let width = ch.len_utf16();
+            if character < units + width {
+                return None;
+            }
+            units += width;
+        }
+        Some(end)
+    }
+
+    pub fn position(&self, text: &str, offset: usize) -> (usize, usize) {
+        let line = self.starts.as_slice().partition_point(|start| *start <= offset) - 1;
+        let start = self.starts[line];
+        let stop = offset.min(self.line_end(text, line));
+        if self.ascii {
+            return (line, stop - start);
+        }
+        let prefix = &text[start..stop];
+        (line, prefix.encode_utf16().count())
+    }
+
+    pub fn range(&self, text: &str, start: usize, end: usize) -> String {
+        let (start_line, start_character) = self.position(text, start);
+        let (end_line, end_character) = self.position(text, end);
+        format!(
+            "{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
+            start_line,
+            start_character,
+            end_line,
+            end_character
+        )
+    }
+}

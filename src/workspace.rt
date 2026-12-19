@@ -1,0 +1,138 @@
+#![dialect(Rust)]
+
+use crate::model::Document;
+use files::Files;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::io::{self, ErrorKind};
+use std::sync::Mutex;
+
+const MOUNT: &str = "/workspace/";
+
+// The mount is granted by the launcher, never by rootUri or a textDocument URI.
+pub struct Workspace {
+    pub base: Option<String>,
+}
+
+fn decode(relative: &str) -> Option<String> {
+    let mut bytes = relative.as_bytes().iter().copied();
+    let mut out = Vec::with_capacity(relative.len());
+    while let Some(byte) = bytes.next() {
+        let value = if byte == b'%' {
+            let a = (bytes.next()? as char).to_digit(16)?;
+            let b = (bytes.next()? as char).to_digit(16)?;
+            let decoded = (a * 16 + b) as u8;
+            if decoded == b'/' { return None; }
+            decoded
+        } else { byte };
+        if value == 0 { return None; }
+        out.push(value);
+    }
+    let path = String::from_utf8(out).ok()?;
+    if path.as_str().split('/').any(|part| matches!(part, "" | "." | "..")) {
+        return None;
+    }
+    Some(path)
+}
+
+impl Workspace {
+    pub fn path(&self, uri: &str) -> String {
+        if let Some(base) = &self.base && let Some(path) = uri.strip_prefix(base.as_str()).and_then(decode) {
+            return format!("{MOUNT}{path}");
+        }
+        // Virtual buffers may form a crate together, but cannot open files on disk.
+        format!("/buffers/{uri}")
+    }
+
+    pub fn uri(&self, path: &str) -> String {
+        if let Some(uri) = path.strip_prefix("/buffers/") { return String::from(uri); }
+        let mut uri = self.base.clone().unwrap_or_default();
+        for &byte in path.strip_prefix(MOUNT).unwrap_or(path).as_bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+                uri.push(byte as char);
+            } else {
+                write!(uri, "%{byte:02X}").unwrap();
+            }
+        }
+        uri
+    }
+}
+
+// Record *attempted* reads, including missing alternatives for `mod` and
+// include_str! inputs. The stamp is a revision token, not a security boundary.
+pub struct Input {
+    pub path: String,
+    pub stamp: u64,
+}
+
+fn stamp(read: &io::Result<Vec<u8>>) -> u64 {
+    match read {
+        Ok(bytes) => base::hash_with(bytes.len() as u64, bytes.as_slice()),
+        Err(e) if e.kind() == ErrorKind::NotFound => u64::MAX,
+        Err(e) => base::hash_with(u64::MAX, format!("{:?}", e.kind()).as_bytes()),
+    }
+}
+
+impl Input {
+    pub fn current(&self, disk: &Overlay<'_>) -> bool {
+        self.stamp == stamp(&disk.contents(self.path.as_str()))
+    }
+}
+
+// Only client-owned text shadows disk. Cached, closed documents are outputs of a
+// successful load, not an input to the next one. Keep the paths read on failure:
+// Session::load deliberately leaves the old module list intact in that case.
+pub struct Overlay<'a> {
+    open: HashMap<&'a str, &'a str>,
+    pub track: bool,
+    pub reads: Mutex<Vec<Input>>,
+}
+
+impl<'a> Overlay<'a> {
+    pub fn new(docs: &'a [Document]) -> Self {
+        let mut open = HashMap::new();
+        for doc in docs {
+            if doc.version.is_some() {
+                open.insert(doc.path.as_str(), doc.text());
+            }
+        }
+        Overlay { open, track: false, reads: Mutex::new(Vec::new()) }
+    }
+
+    pub fn replace(&mut self, path: &'a str, text: &'a str) {
+        self.open.insert(path, text);
+    }
+
+    pub fn matches(&self, path: &str, expected: &str) -> bool {
+        if let Some(text) = self.open.get(path) { return *text == expected; }
+        self.contents(path).is_ok_and(|bytes| bytes.as_slice() == expected.as_bytes())
+    }
+
+    pub fn contents(&self, path: &str) -> io::Result<Vec<u8>> {
+        if let Some(text) = self.open.get(&path) {
+            return Ok(text.as_bytes().to_vec());
+        }
+        if !path.starts_with(MOUNT) {
+            return Err(ErrorKind::NotFound.into());
+        }
+        let resolved = std::fs::canonicalize(path).map_err(|error| match error.kind() {
+            ErrorKind::NotADirectory => io::Error::from(ErrorKind::NotFound),
+            _ => error,
+        })?;
+        let Some(real) = resolved.as_path().to_str() else { return Err(ErrorKind::InvalidData.into()) };
+        if !real.starts_with(MOUNT) { return Err(ErrorKind::PermissionDenied.into()); }
+        if !std::fs::metadata(real)?.is_file() { return Err(ErrorKind::NotFound.into()); }
+        std::fs::read(real)
+    }
+}
+
+impl<'a> Files for Overlay<'a> {
+    fn read(&self, path: &str) -> io::Result<Vec<u8>> {
+        let result = self.contents(path);
+        if self.track || result.is_ok() {
+            let stamp = if self.track { stamp(&result) } else { 0 };
+            self.reads.lock().unwrap().push(Input { path: String::from(path), stamp });
+        }
+        result
+    }
+}

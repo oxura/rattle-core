@@ -1,0 +1,12 @@
+# Changelog
+
+## 0.1.0
+
+First public release, targeting [Rattle 3237c14](https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56) on x86-64 Linux with AVX2.
+
+- LSP over stdio with project diagnostics, completion, hover, signature help, navigation, references and rename.
+- A shared semantic index for CLI/JSON and local MCP. Nine operations cover discovery, context, diagnostics, impact, preview, proof inspection, verification and structural edit plans.
+- Snapshot and source checks for proposed edits. Applying the plan remains the client's responsibility.
+- Optional upstream Rattle and AnTT verification, including a [warehouse example](docs/warehouse.md) that distinguishes type checking from meeting a contract.
+
+Project discovery supports plain roots and a static subset of Bazel declarations. Verification has a narrower scope than source analysis. See [compatibility](docs/installation.md) and [trust boundaries](SECURITY.md).

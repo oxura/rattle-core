@@ -1,0 +1,185 @@
+#![dialect(Rust)]
+
+use driver::{Diagnostic, Error, LoadError};
+use file_header::Header;
+use link_versions::Versions;
+use mir_library::{Layouts, StoredUnit};
+use resolve::Interface;
+use std::sync::Arc;
+
+pub fn read_interface(path: &str) -> Option<Interface> {
+    let bytes = std::fs::read(path).ok()?;
+    let (header, rest) = Header::split(bytes.as_slice())?;
+    if header.kind != "interface".as_bytes() {
+        return None;
+    }
+    let (_, contents) = file_header::split_versions(rest)?;
+    let offset = bytes.len() - contents.len();
+    Interface::from_bytes_at(bytes, offset).ok()
+}
+
+fn read_layouts(path: &str) -> Option<Layouts> {
+    let bytes = std::fs::read(path).ok()?;
+    let (header, rest) = Header::split(bytes.as_slice())?;
+    if header.kind != b"codegen-interface" { return None; }
+    let (versions, contents) = file_header::split_versions(rest)?;
+    let checksums = Versions::from_bytes(versions)?.checksums();
+    let offset = bytes.len() - contents.len();
+    Some(Layouts::Stored(Arc::new(StoredUnit::from_vec(bytes, offset, &checksums)?)))
+}
+
+#[derive(Clone)]
+pub struct Libraries {
+    pub types: Vec<Interface>,
+    pub layouts: Vec<Layouts>,
+    pub shared: Option<driver::Loaded>,
+}
+
+impl Libraries {
+    pub fn add(&mut self, path: &str) -> Option<()> {
+        let base = path.strip_suffix(".rti")?;
+        self.types.push(read_interface(path)?);
+        let layout = format!("{base}.rtc");
+        if std::fs::exists(layout.as_str()).ok()? {
+            self.layouts.push(read_layouts(layout.as_str())?);
+        }
+        Some(())
+    }
+}
+
+pub fn interfaces(dir: &str) -> Option<Libraries> {
+    let mut libs = Libraries { types: Vec::new(), layouts: Vec::new(), shared: None };
+    for name in ["core", "std"] {
+        libs.add(format!("{dir}/{name}.rti").as_str())?;
+        if libs.types.last()?.krate() != name { return None; }
+    }
+    libs.shared = driver::Loaded::new(&libs.types, &libs.layouts);
+    Some(libs)
+}
+
+pub fn load_error(path: &str, error: LoadError) -> String {
+    let reason = match error {
+        LoadError::Io(error) => return format!("cannot load `{path}`: {error}"),
+        LoadError::NotUtf8 => "not valid UTF-8",
+        LoadError::TooLarge => "source exceeds the compiler's size limit",
+        LoadError::RepeatedId => "module declared twice or conflicting module IDs",
+        LoadError::TwoFiles => "more than one source file for this module",
+        LoadError::PathOutside => "module path is invalid or outside the crate root",
+        LoadError::PathToContracts => "a path attribute or macro cannot load a .rt file",
+        LoadError::CyclicPath => "cyclic module path",
+        LoadError::TooManyFiles => "too many module files",
+    };
+    format!("cannot load `{path}`: {reason}")
+}
+
+pub fn category(error: &Error) -> &'static str {
+    match error {
+        Error::Syntax(_) | Error::Resolve(resolve::Error::Syntax(_)) => "syntax",
+        Error::Resolve(_) => "resolve",
+        Error::Types(_) | Error::InfiniteType | Error::TypeTooLarge => "type",
+        Error::Traits(_, _) | Error::FieldLacksTrait(_) | Error::Unimplemented { .. }
+        | Error::Holds { .. } | Error::HoldsAtSomeLifetimes { .. } | Error::UndecidedMarker => "trait",
+        Error::Borrows(_) => "borrow",
+        Error::MissingVariants { .. } => "exhaustiveness",
+        Error::Elaborate(_, _) => "elaboration",
+        Error::Computing(_, _) | Error::ConstantTooDeep => "constant",
+        Error::Reached(_) => "limit",
+        Error::Lower(_) => "lowering",
+        Error::Internal(_) => "internal",
+        _ => "compiler",
+    }
+}
+
+pub fn message(diagnostic: &Diagnostic) -> String {
+    let mut text = match diagnostic.error() {
+        Error::Types(text) => text.clone(),
+        Error::Syntax(error) | Error::Resolve(resolve::Error::Syntax(error)) => syntax_message(*error),
+        Error::Resolve(error) => error.message_about(diagnostic.name()),
+        Error::Borrows(error) => String::from(error.message()),
+        Error::Reached(limit) => String::from(limit.message()),
+        Error::MissingVariants { names, is_nested } => {
+            let where_missing = if *is_nested { " in a nested pattern" } else { "" };
+            format!("non-exhaustive match: missing {names}{where_missing}")
+        }
+        Error::Unimplemented { reason, captured: None } => reason.clone(),
+        Error::Unimplemented { reason, captured: Some(name) } => {
+            format!("this closure captures `{}`: {reason}", name.as_str())
+        }
+        Error::Holds { function, reason } => {
+            format!("this holds a value from `{}`: {reason}", function.as_str())
+        }
+        Error::HoldsAtSomeLifetimes { function, ty, marker } => format!(
+            "`{ty}` from `{}` may not implement `{}` at every lifetime",
+            function.as_str(), marker.as_str()
+        ),
+        Error::FieldLacksTrait(field) => format!(
+            "field `{}` of `{}` does not implement `{}`",
+            field.name.as_str(), field.owner.as_str(), field.trait_name.as_str()
+        ),
+        Error::InfiniteType => String::from("this type contains itself or this async function awaits itself"),
+        Error::TypeTooLarge => String::from("this type is too large or deeply nested"),
+        Error::ConstantTooDeep => String::from("constant evaluation exceeded the type size or depth limit"),
+        Error::UnsupportedTarget(target) => format!("unsupported build target `{}`", target.name()),
+        error => format!("{error:?}"),
+    };
+    let mut prefix = "\nConsider importing `";
+    for path in diagnostic.imports() {
+        text.push_str(prefix);
+        text.push_str(path.as_str());
+        text.push('`');
+        prefix = " or `";
+    }
+    text
+}
+
+pub fn syntax_message(error: syntax::Error) -> String {
+    use syntax::{Error, TokenKind};
+    String::from(match error {
+        Error::Expected(token) => {
+            let expected = match token {
+                TokenKind::Identifier => "an identifier",
+                TokenKind::Quoted => "a string literal",
+                TokenKind::End => "the end of the body",
+                TokenKind::Const => "`const`",
+                TokenKind::Ensures => "`ensures`",
+                TokenKind::Fn => "`fn`",
+                TokenKind::Ghost => "`ghost`",
+                TokenKind::In => "`in`",
+                TokenKind::Requires => "`requires`",
+                TokenKind::OpenParen => "`(`",
+                TokenKind::CloseParen => "`)`",
+                TokenKind::OpenBracket => "`[`",
+                TokenKind::CloseBracket => "`]`",
+                TokenKind::OpenBrace => "`{`",
+                TokenKind::CloseBrace => "`}`",
+                TokenKind::Lt => "`<`",
+                TokenKind::Gt => "`>`",
+                TokenKind::Or => "`|`",
+                TokenKind::Eq => "`=`",
+                TokenKind::FatArrow => "`=>`",
+                TokenKind::Comma => "`,`",
+                TokenKind::Colon => "`:`",
+                TokenKind::Semicolon => "`;`",
+                _ => return format!("expected {token:?}"),
+            };
+            return format!("expected {expected}");
+        }
+        Error::ExpectedExpression => "expected an expression",
+        Error::ExpectedFinally => "expected `finally`",
+        Error::ExpectedGroup => "expected matching brackets",
+        Error::ExpectedItem => "expected an item",
+        Error::ExpectedLineBreak => "multiline AnTT must start on the line after `{`",
+        Error::ExpectedPattern => "expected a pattern",
+        Error::ExpectedType => "expected a type",
+        Error::ContractWord(_) => "a contract keyword cannot be used as a name in a `.rt` file",
+        Error::ChainedComparison => "comparisons cannot be chained",
+        Error::UnclosedBrace => "unclosed brace",
+        Error::AnttInMacro => "a macro cannot generate AnTT here",
+        Error::UnendedItem => "expected `;` or a braced body after this item",
+        Error::UnclosedComment => "unterminated block comment",
+        Error::UnknownCharacter => "unrecognized character",
+        Error::ForbiddenCharacter => "this character is not allowed in source text",
+        Error::TooLong => "source exceeds the compiler's size limit",
+        Error::Unsupported(feature) => return format!("unsupported syntax: {feature:?}"),
+    })
+}

@@ -1,0 +1,240 @@
+#![dialect(Rust)]
+
+use crate::catalog::Catalog;
+use crate::delta;
+use crate::json::{Value, quote};
+use crate::model::{Document, Span};
+use crate::project::Project;
+use crate::response::{View, relative};
+use crate::workspace::Overlay;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+#[derive(Clone, Copy)]
+pub struct Edit<'a> {
+    pub file: usize,
+    pub span: Span,
+    pub text: &'a str,
+}
+
+// Half-open byte ranges in the original snapshot. Preserve positions on
+// either side even when a client replaces the entire file for a small edit.
+pub struct Changes {
+    ranges: Vec<Vec<(Span, usize)>>,
+}
+
+impl Changes {
+    fn record(&mut self, file: usize, span: Span, old: &str, new: &str) {
+        if old == new { return; }
+        let prefix = old.as_bytes().iter().zip(new.as_bytes()).take_while(|(a, b)| a == b).count();
+        let tail = old.as_bytes()[prefix..].iter().rev().zip(new.as_bytes()[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b).count();
+        self.ranges[file].push((Span { start: span.start + prefix, end: span.end - tail }, new.len() - prefix - tail));
+    }
+
+    pub fn edited(&self, file: usize) -> bool { !self.ranges[file].is_empty() }
+
+    pub fn map(&self, file: usize, span: Span) -> Option<Span> {
+        let mut result = span;
+        for &(part, len) in &self.ranges[file] {
+            if part.end <= span.start {
+                let old = part.end - part.start;
+                result.start = result.start - old + len;
+                result.end = result.end - old + len;
+            } else if part.start < span.end { return None; }
+            else { break; }
+        }
+        Some(result)
+    }
+}
+
+pub fn fields(value: &Value, allowed: &[&str]) -> Result<(), String> {
+    let Value::Object(entries) = value else { return Err(String::from("expected a JSON object")) };
+    for (i, (key, _)) in entries.iter().enumerate() {
+        if !allowed.contains(&key.as_str()) || entries[..i].iter().any(|e| e.0 == *key) {
+            return Err(format!("unknown or duplicate field {key}"));
+        }
+    }
+    Ok(())
+}
+
+fn edit<'a>(base: &Project, value: &'a Value) -> Result<Edit<'a>, String> {
+    fields(value, &["file", "text", "start", "end", "expected"])?;
+    let Some(path) = value.get("file").and_then(Value::string) else { return Err(String::from("missing file")) };
+    if !path.ends_with(".rt") && !path.ends_with(".rs") {
+        return Err(String::from("specifications and build inputs are protected; edit loaded Rattle sources only"));
+    }
+    let Some(file) = base.docs.iter().position(|doc| relative(doc.path.as_str()) == path) else {
+        return Err(format!("not a loaded source: {path}"));
+    };
+    let source = base.docs[file].text();
+    let Some(text) = value.get("text").and_then(Value::string) else { return Err(String::from("missing replacement text")) };
+    let span = match (value.get("start"), value.get("end")) {
+        (None, None) => Span { start: 0, end: source.len() },
+        (Some(a), Some(b)) => {
+            let (Some(start), Some(end)) = (a.integer(), b.integer()) else { return Err(String::from("expected byte offsets")) };
+            if start < 0 || end < start { return Err(String::from("invalid byte range")); }
+            Span { start: start as usize, end: end as usize }
+        }
+        _ => return Err(String::from("supply both start and end or neither")),
+    };
+    let Some(before) = source.get(span.start..span.end) else { return Err(format!("invalid UTF-8 byte range in {path}")) };
+    if value.get("expected").is_some_and(|v| v.string() != Some(before)) {
+        return Err(format!("expected text mismatch in {path}"));
+    }
+    Ok(Edit { file, span, text })
+}
+
+fn parse<'a>(base: &Project, edits: &'a Value) -> Result<Vec<Edit<'a>>, String> {
+    let Some(list) = edits.array() else { return Err(String::from("expected an edits array")) };
+    if list.is_empty() || list.len() > 128 { return Err(String::from("expected 1..128 edits")); }
+    let mut sorted = Vec::new();
+    for item in list { sorted.push(edit(base, item)?); }
+    sorted.sort_unstable_by_key(|e| (e.file, e.span.start));
+    Ok(sorted)
+}
+
+fn buffers(base: &Project, mut rest: &[Edit<'_>]) -> Result<(Vec<Document>, Changes), String> {
+    let mut changes = Changes { ranges: vec![Vec::new(); base.docs.len()] };
+    let mut docs = Vec::new();
+    while let Some(first) = rest.first() {
+        let file = first.file;
+        let doc = &base.docs[file];
+        let n = rest.partition_point(|e| e.file == file);
+        let mut text = String::with_capacity(doc.text().len());
+        let mut cursor = 0;
+        let mut previous = None;
+        for e in &rest[..n] {
+            if e.span.start < cursor || previous == Some(e.span.start) {
+                return Err(format!("overlapping or ambiguous edits in {}", relative(doc.path.as_str())));
+            }
+            changes.record(file, e.span, doc.slice(e.span), e.text);
+            text.push_str(&doc.text()[cursor..e.span.start]);
+            text.push_str(e.text);
+            previous = Some(e.span.start);
+            cursor = e.span.end;
+        }
+        text.push_str(&doc.text()[cursor..]);
+        let buffer = Document::open(doc.uri.clone(), doc.path.clone(), Some(0), text)
+            .ok_or_else(|| String::from("replacement exceeds compiler source limit"))?;
+        docs.push(buffer);
+        rest = &rest[n..];
+    }
+    Ok((docs, changes))
+}
+
+// A candidate may read additional inputs (new modules or include_str!).
+// Validate them across alternatives and once more after any slow proof work.
+pub struct Inputs<'a> {
+    known: HashMap<&'a str, u64>,
+    extra: HashMap<String, u64>,
+}
+
+impl<'a> Inputs<'a> {
+    pub fn new(project: &'a Project) -> Inputs<'a> {
+        let mut known = HashMap::new();
+        for unit in &project.units {
+            for r in &unit.reads { known.insert(r.path.as_str(), r.stamp); }
+        }
+        Inputs { known, extra: HashMap::new() }
+    }
+
+    pub fn evaluate(&mut self, view: &View<'_>, catalog: &Catalog, branch: &mut Project,
+        edits: &[Edit<'_>], expected: Option<&str>) -> Result<(String, Catalog, delta::Comparison), String> {
+        let (docs, changes) = buffers(view.project, edits)?;
+        branch.refresh_tracked(docs)?;
+        let mut revision = base::hash_with(0, view.snapshot.as_bytes());
+        for unit in &branch.units {
+            for read in &unit.reads {
+                let path = read.path.as_str();
+                revision = base::hash_with(revision, path.as_bytes());
+                revision = base::hash_with(revision, &read.stamp.to_le_bytes());
+                if edits.iter().any(|e| view.project.docs[e.file].path == read.path) { continue; }
+                if let Some(&stamp) = self.known.get(path).or_else(|| self.extra.get(path)) {
+                    if stamp != read.stamp { return Err(String::from("input changed during preview; retry with a fresh snapshot")); }
+                } else {
+                    self.extra.insert(read.path.clone(), read.stamp);
+                }
+            }
+        }
+        let id = format!("{revision:016x}");
+        if expected.is_some_and(|wanted| wanted != id.as_str()) {
+            return Err(String::from("stale candidate; repeat preview with these edits"));
+        }
+        let next = Catalog::build(branch);
+        let comparison = delta::compare(view, catalog, branch, &next, &changes);
+        Ok((id, next, comparison))
+    }
+
+    pub fn validate(self) -> Result<(), String> {
+        let disk = Overlay::new(&[]);
+        for (path, stamp) in self.extra {
+            let read = crate::workspace::Input { path, stamp };
+            if !read.current(&disk) { return Err(String::from("input changed during preview; retry with a fresh snapshot")); }
+        }
+        Ok(())
+    }
+}
+
+pub fn run(view: &View<'_>, catalog: &Catalog, params: &Value, state: &crate::agent::State,
+    branch: Option<&mut Project>) -> Result<String, String> {
+    let proving = view.request.op != "preview";
+    let proof = if proving { Some(crate::proof::Request::new(view, catalog, params, state, view.request.op == "proof")?) } else { None };
+    let mut choices = Vec::new();
+    let candidate = params.get("candidate").and_then(Value::string);
+    match (params.get("edits"), params.get("alternatives")) {
+        (None, None) if proving && candidate.is_none() => {}
+        (Some(edits), None) => choices.push(("preview", edits, candidate)),
+        (None, Some(Value::Array(options))) if !options.is_empty() && options.len() <= 8 => {
+            if candidate.is_some() { return Err(String::from("put candidate on each alternative")); }
+            let mut names = HashSet::new();
+            for option in options {
+                let expected = if proving {
+                    fields(option, &["name", "edits", "candidate"])?;
+                    match option.get("candidate") {
+                        Some(Value::Str(s)) => Some(s.as_str()),
+                        None => None,
+                        _ => return Err(String::from("expected candidate string")),
+                    }
+                } else {
+                    fields(option, &["name", "edits"])?;
+                    None
+                };
+                let Some(name) = option.get("name").and_then(Value::string) else { return Err(String::from("missing alternative name")) };
+                if name.is_empty() || !names.insert(name) { return Err(String::from("expected distinct nonempty alternative names")); }
+                let Some(edits) = option.get("edits") else { return Err(String::from("missing alternative edits")) };
+                choices.push((name, edits, expected));
+            }
+        }
+        _ => return Err(String::from("supply edits or 1..8 named alternatives, not both")),
+    }
+    let specs = state.specs.files;
+    let mut out = format!("{{\"snapshot\":\"{}\",\"basis\":\"disk\",\"applied\":false,\"position_encoding\":\"utf-16\",\"spec_files\":{specs},", view.snapshot);
+    if let Some(request) = &proof {
+        write!(out, "\"operation\":\"{}\",\"axiom_policy\":\"deny\",\"allowed_axioms\":[],\"scope\":\"selected_units_and_dependencies\",\"trust\":[\"pinned_compiler\",\"pinned_sdk_theorems\",\"checked_linux_logic\",\"frontend\",\"AnTT\"],\"limitations\":[\"no_executable_claim\",\"no_test_configuration\",\"written_contracts_only\",\"reported_goals_may_be_incomplete\"],\"alternatives\":[", view.request.op).unwrap();
+        if choices.is_empty() {
+            let result = request.check(view, catalog, true)?.fields;
+            write!(out, "{{\"name\":\"current\",\"candidate\":\"{}\",{result}}}]}}", view.snapshot).unwrap();
+            return Ok(out);
+        }
+    } else {
+        out.push_str("\"proofs\":\"not_checked\",\"unverified\":[\"behavior\",\"contract_meaning\",\"expanded_contracts\",\"external_proof_dependencies\",\"dynamic_dispatch\",\"unmatched_sites\"],\"alternatives\":[");
+    }
+    let branch = branch.unwrap();
+    let mut inputs = Inputs::new(view.project);
+    for (n, (name, edits, expected)) in choices.into_iter().enumerate() {
+        let sorted = parse(view.project, edits)?;
+        let (revision, next, comparison) = inputs.evaluate(view, catalog, branch, &sorted, expected)?;
+        let result = comparison.fields;
+        if n > 0 { out.push(','); }
+        write!(out, "{{\"name\":{},\"candidate\":\"{revision}\",", quote(name)).unwrap();
+        if let Some(request) = &proof {
+            let candidate_view = View { project: branch, snapshot: view.snapshot, request: view.request };
+            write!(out, "\"preview\":{{{result}}},{}", request.check(&candidate_view, &next, comparison.preserved)?.fields).unwrap();
+        } else { out.push_str(result.as_str()); }
+        out.push('}');
+    }
+    inputs.validate()?;
+    out.push_str("]}");
+    Ok(out)
+}
