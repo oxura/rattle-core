@@ -51,15 +51,15 @@ The original leaves two postconditions open. The replacement gets a `mir_verdict
 ## How it fits together
 
 ```mermaid
-flowchart TD
+flowchart LR
   E[Editor · LSP] --> P[Rattle compiler sessions]
-  A[Agent · JSON or MCP] --> P
+  A[CLI and MCP] --> P
   P --> I[Semantic index]
-  I --> L[Editor responses]
+  I --> L[Navigation and diagnostics]
   I --> C[Context and impact]
   I --> B[Isolated preview]
-  V[Optional AnTT checks] -.-> B
   B --> D[Client edit plan]
+  V[Optional AnTT checks] -.-> D
 ```
 
 [Architecture](docs/architecture.md) · [Installation and compatibility](docs/installation.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
