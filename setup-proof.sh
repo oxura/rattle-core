@@ -35,7 +35,12 @@ work=$(mktemp -d "$(dirname "$ready")/.rattle-proof.XXXXXXXX")
 upstream=
 trap 'rm -rf -- "$work" "$upstream"' EXIT
 upstream=$(mktemp -d "${TMPDIR:-/tmp}/rattle-upstream.XXXXXXXX")
-tar --no-same-owner -xzf "$1" -C "$upstream"
+# Include relative symlink targets, but not Mathlib, Rust crates or fixtures.
+# Some unrelated upstream filenames cannot be created on Windows-backed mounts.
+tar --no-same-owner -xzf "$1" -C "$upstream" \
+    "rattle-$rev"/rattle/{bootstrap/steps.sh,bazel,antt,logic,third_party} \
+    "rattle-$rev"/antt/{lib,port,third_party} \
+    "rattle-$rev"/x86-model/{x86,x86-user,third_party}
 mkdir -p "$work/env/logic" "$work/env/sdk/lib"
 tar --no-same-owner -xzf "$repo/.toolchain/sdk.tar.gz" --strip-components=2 -C "$work/env/sdk/lib" \
     rattle/lib/{core,os,access,heap,global,alloc,std}.{rti,rtc}
