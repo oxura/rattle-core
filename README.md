@@ -45,15 +45,14 @@ The original leaves two postconditions open. The replacement gets a `mir_verdict
 
 ```mermaid
 flowchart TD
-  E[Editor · LSP] --> P[Project and source overlays]
+  E[Editor · LSP] --> P[Rattle sessions]
   A[Agent · JSON or MCP] --> P
-  P --> S[Rattle compiler sessions]
-  S --> I[Semantic index and diagnostics]
+  P --> I[Semantic index]
   I --> L[Editor responses]
-  I --> C[Search, context and impact]
-  C --> B[Isolated preview]
-  B --> D[Edit plan for client review]
-  B --> V[Optional Rattle and AnTT checks]
+  I --> C[Context and impact]
+  I --> B[Isolated preview]
+  B --> D[Client edit plan]
+  B -. optional .-> V[Rattle and AnTT]
   V --> D
 ```
 

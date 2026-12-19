@@ -47,9 +47,11 @@ tar --no-same-owner -xzf "$repo/.toolchain/sdk.tar.gz" --strip-components=2 -C "
 
 # Materialize the symlinked sources and generated Linux call table as regular
 # files, so the prover doesn't need the source checkout or a host toolchain.
+# Debian's /usr/bin/awk points outside /usr via /etc/alternatives.
 bwrap --unshare-all --die-with-parent --new-session --clearenv --dev /dev --tmpfs /tmp \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
-    --setenv PATH /usr/bin --ro-bind "$upstream/rattle-$rev" /up --chdir /up/rattle \
+    --ro-bind "$(realpath "$(command -v awk)")" /tools/awk --setenv PATH /tools:/usr/bin \
+    --ro-bind "$upstream/rattle-$rev" /up --chdir /up/rattle \
     --bind "$work/env/logic" /logic /bin/bash -eo pipefail <<'GENERATE'
 source bootstrap/steps.sh
 mkdir -p /tmp/call/src
