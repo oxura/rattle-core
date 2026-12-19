@@ -10,16 +10,20 @@ Use [LSP](docs/lsp.md) for completion, navigation and diagnostics as you type. U
 
 ## Quick start
 
-On **Linux x86-64 with AVX2**, install Python 3.11+, Git, curl and bubblewrap. The [build](docs/installation.md) downloads a pinned, unofficial toolchain. No Bazel or compiler bootstrap is required.
+**Linux x86-64 with AVX2**, Python 3.11+, curl, Bash and bubblewrap with working user namespaces. The [installer](docs/installation.md) checks the archive and runs a compiler probe. No compiler download or proof cache is needed for everyday analysis.
 
 ```sh
-git clone https://github.com/oxura/rattle-lsp.git
-cd rattle-lsp
-./setup.sh && ./dev.py build
-./dev.py search --workspace examples/warehouse --params '{"query":"dispatch"}'
+curl -fsSL https://github.com/oxura/rattle-lsp/releases/download/v0.1.0/install.sh | bash
 ```
 
-For an editor, run `./dev.py --stdio --workspace .` from this checkout. For a local agent, run `./dev.py mcp --workspace examples/warehouse`. Both speak over standard input and output.
+From a Rattle project with `src/main.rt` or `src/lib.rt`:
+
+```sh
+~/.local/bin/rattle-lsp diagnostics --workspace .
+~/.local/bin/rattle-lsp search --workspace . --params '{"kind":"function"}'
+```
+
+Launch `rattle-lsp --stdio --workspace .` for an editor or `rattle-lsp mcp --workspace .` for an agent. See [manual installation and source builds](docs/installation.md) or [remote use and other platforms](docs/platforms.md).
 
 ## A shipment that never leaves the ledger
 
@@ -34,9 +38,12 @@ The [warehouse](examples/warehouse/src/main.rt) has eight items on hold and ten 
 ```
 
 ```sh
-python3 examples/warehouse/demo.py           # trace the call and preview the edit
-./setup-proof.sh                            # optional, large verification inputs
-python3 examples/warehouse/demo.py --verify  # check both versions with Rattle and AnTT
+git clone --depth 1 --branch v0.1.0 https://github.com/oxura/rattle-lsp.git
+cd rattle-lsp
+export PATH="$HOME/.local/bin:$PATH"
+python3 examples/warehouse/demo.py --server rattle-lsp
+rattle-lsp setup-proof  # optional, several GiB of local storage
+python3 examples/warehouse/demo.py --server rattle-lsp --verify
 ```
 
 The original leaves two postconditions open. The replacement gets a `mir_verdict` under the same contracts, without writing a source file. [Replay the investigation](docs/warehouse.md) or [read what the verdict covers](docs/verification.md).
@@ -45,15 +52,14 @@ The original leaves two postconditions open. The replacement gets a `mir_verdict
 
 ```mermaid
 flowchart TD
-  E[Editor · LSP] --> P[Rattle sessions]
+  E[Editor · LSP] --> P[Rattle compiler sessions]
   A[Agent · JSON or MCP] --> P
   P --> I[Semantic index]
   I --> L[Editor responses]
   I --> C[Context and impact]
   I --> B[Isolated preview]
+  V[Optional AnTT checks] -.-> B
   B --> D[Client edit plan]
-  B -. optional .-> V[Rattle and AnTT]
-  V --> D
 ```
 
 [Architecture](docs/architecture.md) · [Installation and compatibility](docs/installation.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)

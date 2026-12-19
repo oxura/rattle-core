@@ -1,5 +1,30 @@
 # Installation and compatibility
 
+## Install a release
+
+On [supported Linux hosts](platforms.md), the base release requires Python 3.11+, bubblewrap with working user namespaces, Bash, curl, gzip, GNU tar and standard GNU utilities (`sha256sum`, `env`, `diff` and `mv`). No package manager, Python dependencies or compiler binaries are installed by the script. See the Ubuntu namespace note below before installing on a restricted host.
+
+```sh
+curl -fsSL https://github.com/oxura/rattle-lsp/releases/download/v0.1.0/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
+rattle-lsp --version
+```
+
+By default, the installer creates `~/.local/lib/rattle-lsp/0.1.0/` and a relative symlink at `~/.local/bin/rattle-lsp`. Set `RATTLE_LSP_PREFIX` to an absolute directory in your environment to change the prefix. No privileged installation, shell profile edits or background service. Move the whole prefix or run the archive's `rattle-lsp` launcher in its extracted directory. To uninstall, remove the link if it still points to this version, then remove that version's directory. The optional proof cache is separate.
+
+### Inspect and install offline
+
+Running an installer fetched over HTTPS trusts that release and its publisher. For a manual installation, download the three files from [v0.1.0](https://github.com/oxura/rattle-lsp/releases/tag/v0.1.0) into a new directory. Inspect `install.sh` before running it:
+
+```sh
+sha256sum -c SHA256SUMS
+bash install.sh rattle-lsp-0.1.0-linux-x86_64.tar.gz
+```
+
+The release installer contains the SHA-256 of the archive. It checks the digest, extracts to a temporary directory and checks a small project before linking the command. It refuses a conflicting command or a different installation at the same path. Checksums downloaded from the same release are **not** independent signatures.
+
+The base archive includes the server, launcher, proof host, upstream notices and fourteen `.rti`/`.rtc` interface and layout files. It omits `rattle`, `antt`, code generation objects, compiler sources and checked proof libraries. The source checkout's special self-analysis target needs compiler interfaces from a local build; use the checkout launcher for that target.
+
 ## Build from source
 
 Use a trusted checkout on **Linux x86-64 with AVX2**, a recent kernel with user namespaces, `memfd_create` and `pidfd_open`, Python 3.11 or later (standard library only), bubblewrap, Bash, curl, Git, GNU tar, gzip and GNU coreutils. These commands target Ubuntu 24.04:
@@ -32,6 +57,10 @@ Build inputs live in `.toolchain/`, outputs in `build/`. Use a clean checkout fo
 
 Only install these for [formal checks](verification.md). Budget several GiB of additional disk space, including temporary extraction. The proof installation also uses GNU findutils, sed, awk and the system's standard `/usr` layout.
 
+For the **installed release**, run `rattle-lsp setup-proof`. This downloads the SDK, upstream source archive and checked libraries to temporary storage, verifies them and stores the compiler alongside the checked inputs. It does not change your installation. The standalone `antt` executable is not required for this path.
+
+For a **source build**, reuse its SDK:
+
 ```sh
 ./setup-proof.sh
 python3 examples/warehouse/demo.py --verify
@@ -53,6 +82,10 @@ All components target [anthropics/rattle at 3237c1496bb7566637d2bacf51c67d8c984d
 | `checked.tar.gz` | Optional checked Linux logic and standard library proofs | [Same release](https://github.com/suryarajendhran/rattle-builds/releases/tag/rattle-3237c1496) |
 
 [Input pins](../tools/inputs.sh) and [setup](../setup.sh) check SHA-256 **before extraction**. A digest identifies bytes; it does not authenticate a builder or establish soundness. A regenerated archive, even for the same Git revision, can fail this check. Investigate the source rather than replacing the hash. For an independent bootstrap, see [upstream instructions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source).
+
+## Rebuild the release
+
+Start from the matching tag in a fresh directory. Run `./setup.sh`, `./dev.py build` and `bash tools/package.sh`. The three outputs go to `dist/`. Packaging reads the interfaces and notices directly from the checksum-pinned SDK and normalizes archive order, timestamps, ownership, permissions and the gzip header. Compare `SHA256SUMS` across independent builds. This procedure does not reproduce the third-party compiler bootstrap.
 
 ## Redistribution
 

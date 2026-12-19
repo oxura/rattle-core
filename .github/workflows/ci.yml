@@ -47,6 +47,18 @@ jobs:
             python3 "tests/$suite.py" ./dev.py
           done
           python3 examples/warehouse/demo.py
+      - name: Package and install the base server without proof inputs
+        run: |
+          bash tools/package.sh
+          (cd dist && sha256sum --check SHA256SUMS)
+          export RATTLE_LSP_PREFIX="$RUNNER_TEMP/clean install"
+          bash dist/install.sh dist/rattle-lsp-*-linux-x86_64.tar.gz
+          bash dist/install.sh dist/rattle-lsp-*-linux-x86_64.tar.gz
+          mv "$RATTLE_LSP_PREFIX" "$RUNNER_TEMP/relocated"
+          server="$RUNNER_TEMP/relocated/bin/rattle-lsp"
+          "$server" --version
+          python3 tests/stdio.py "$server"
+          python3 examples/warehouse/demo.py --server "$server"
       - name: Check real proof stages, negative cases and the warehouse repair
         if: github.event_name != 'pull_request'
         run: |

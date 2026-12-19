@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S python3 -E -s -S -B
 """Rattle language server and semantic toolkit for x86-64 Linux."""
 
 import argparse
@@ -308,7 +308,7 @@ def _plain(workspace):
 def _project(workspace, targets, box):
     if not workspace.is_dir() or workspace == workspace.parent:
         raise ValueError('choose a workspace directory other than /')
-    if workspace == ROOT:
+    if workspace == ROOT and (ROOT / 'src/main.rt').is_file():
         if any(target != Target('', 'rattle_lsp') for target in targets):
             raise ValueError('the server target is //:rattle_lsp')
         interfaces = []
@@ -416,7 +416,11 @@ def _launch(workspace, targets, mode=None, params=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     operations = ('search', 'inspect', 'context', 'diagnostics', 'impact', 'preview', 'verify', 'proof', 'edit')
-    parser.add_argument('action', nargs='?', choices=['build', 'mcp', *operations])
+    actions = ['setup-proof', 'mcp', *operations]
+    if (ROOT / 'src/main.rt').is_file():
+        actions.insert(0, 'build')
+    parser.add_argument('--version', action='version', version='rattle-lsp 0.1.0 (Rattle 3237c14, x86_64-linux)')
+    parser.add_argument('action', nargs='?', choices=actions)
     parser.add_argument('--stdio', action='store_true', help='serve LSP on standard input/output (default)')
     parser.add_argument('--workspace', type=Path, help='read-only project directory or Bazel package')
     parser.add_argument('--target', action='append', default=[], metavar='//PACKAGE:NAME',
@@ -424,9 +428,11 @@ if __name__ == '__main__':
     parser.add_argument('--params', help='JSON object passed to an agent operation, or - to read JSON from stdin')
     args = parser.parse_args()
     try:
-        if args.action == 'build':
-            if args.stdio or args.workspace or args.target or args.params:
-                parser.error('build does not take server options')
+        if args.action in ('build', 'setup-proof'):
+            if args.stdio or args.workspace or args.target or args.params is not None:
+                parser.error(f'{args.action} does not take server options')
+            if args.action == 'setup-proof':
+                os.execl(ROOT / 'setup-proof.sh', 'setup-proof.sh')
             build()
         elif args.action == 'mcp' or args.action in operations:
             if args.stdio or not args.workspace:
@@ -446,4 +452,4 @@ if __name__ == '__main__':
         if args.action in operations:
             print(json.dumps({'error': str(error)}))
             sys.exit(1)
-        sys.exit(f'dev.py: {error}')
+        sys.exit(f'{parser.prog}: {error}')

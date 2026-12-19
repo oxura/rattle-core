@@ -13,18 +13,9 @@ if [[ $# == 2 ]]; then
     verify "$source_sha" "$1"
     verify "$checked_sha" "$2"
 fi
-if [[ -f $ready/logic/hashes ]]; then
+compiler=$repo/.toolchain/rattle/bin/rattle
+if [[ -f $ready/logic/hashes && ( -f $compiler || -f $ready/rattle ) ]]; then
     exec python3 -I "$repo/proof_host.py" "$ready"
-fi
-verify "$compiler_sha" "$repo/.toolchain/rattle/bin/rattle"
-verify "$sdk_sha" "$repo/.toolchain/sdk.tar.gz"
-if [[ $# == 0 ]]; then
-    (
-        cd "$repo/.toolchain"
-        fetch_source
-        archive checked.tar.gz "$checked_sha" "$builds/checked.tar.gz"
-    )
-    set -- "$repo/.toolchain/source.tar.gz" "$repo/.toolchain/checked.tar.gz"
 fi
 
 umask 077
@@ -34,6 +25,33 @@ mkdir -p "$(dirname "$ready")"
 work=$(mktemp -d "$(dirname "$ready")/.rattle-proof.XXXXXXXX")
 upstream=
 trap 'rm -rf -- "$work" "$upstream"' EXIT
+# Keep the base installation read-only. A checkout already has a verified SDK;
+# an installed launcher downloads it into temporary storage only on request.
+mkdir -p "$work/env"
+if [[ -f $compiler ]]; then
+    verify "$compiler_sha" "$compiler"
+    archives=$repo/.toolchain
+    verify "$sdk_sha" "$archives/sdk.tar.gz"
+else
+    archives=$work
+    (cd "$archives"; fetch_sdk)
+    tar --no-same-owner -xzf "$archives/sdk.tar.gz" --strip-components=2 -C "$work/env" rattle/bin/rattle
+    verify "$compiler_sha" "$work/env/rattle"
+    if [[ -f $ready/logic/hashes ]]; then
+        # Reuse a cache prepared from a source checkout.
+        mv -Tn "$work/env/rattle" "$ready/rattle"
+        python3 -I "$repo/proof_host.py" "$ready"
+        exit 0
+    fi
+fi
+if [[ $# == 0 ]]; then
+    (
+        cd "$archives"
+        fetch_source
+        archive checked.tar.gz "$checked_sha" "$builds/checked.tar.gz"
+    )
+    set -- "$archives/source.tar.gz" "$archives/checked.tar.gz"
+fi
 upstream=$(mktemp -d "${TMPDIR:-/tmp}/rattle-upstream.XXXXXXXX")
 # Include relative symlink targets, but not Mathlib, Rust crates or fixtures.
 # Some unrelated upstream filenames cannot be created on Windows-backed mounts.
@@ -42,7 +60,7 @@ tar --no-same-owner -xzf "$1" -C "$upstream" \
     "rattle-$rev"/antt/{lib,port,third_party} \
     "rattle-$rev"/x86-model/{x86,x86-user,third_party}
 mkdir -p "$work/env/logic" "$work/env/sdk/lib"
-tar --no-same-owner -xzf "$repo/.toolchain/sdk.tar.gz" --strip-components=2 -C "$work/env/sdk/lib" \
+tar --no-same-owner -xzf "$archives/sdk.tar.gz" --strip-components=2 -C "$work/env/sdk/lib" \
     rattle/lib/{core,os,access,heap,global,alloc,std}.{rti,rtc}
 
 # Materialize the symlinked sources and generated Linux call table as regular

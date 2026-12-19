@@ -10,7 +10,7 @@ readonly checked_sha=5e7eba556b6e8ea40790132df99c77328b25a58ea0beb02f2bbf1f9613d
 
 check_host() {
     if [[ $(uname -sm) != 'Linux x86_64' ]] || ! grep -qw avx2 /proc/cpuinfo; then
-        echo 'rattle-lsp needs x86-64 Linux with AVX2.' >&2
+        echo 'rattle-lsp needs x86-64 Linux with AVX2. See docs/platforms.md for remote use.' >&2
         exit 1
     fi
     python3 -I -c 'import os, sys; sys.exit(0 if sys.version_info >= (3, 11) and hasattr(os, "pidfd_open") else "Python 3.11+ with pidfd_open is required")'
@@ -31,7 +31,7 @@ archive() {
         verify "$2" "$1"
     else
         echo "Downloading $1" >&2
-        curl --proto '=https' -fsSL "$3" -o "$1.part"
+        curl --proto '=https' --connect-timeout 20 --speed-limit 1024 --speed-time 60 -fsSL "$3" -o "$1.part"
         verify "$2" "$1.part"
         mv "$1.part" "$1"
     fi

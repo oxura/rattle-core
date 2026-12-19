@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Release-specific installer. Optional argument: a local copy of this archive.
+set -euo pipefail
+version='@VERSION@'
+sha256='@SHA256@'
+
+fail() { echo "rattle-lsp: $*" >&2; exit 1; }
+
+install_release() {
+    [[ $# -le 1 ]] || fail 'usage: bash install.sh [archive.tar.gz]'
+    if [[ $(uname -sm) != 'Linux x86_64' ]] || ! grep -qw avx2 /proc/cpuinfo; then
+        fail 'requires x86-64 Linux with AVX2; see the platform guide for SSH use'
+    fi
+    prefix=${RATTLE_LSP_PREFIX:-$HOME/.local}
+    [[ $prefix == /* ]] || fail 'RATTLE_LSP_PREFIX must be an absolute path'
+    bin=$prefix/bin/rattle-lsp
+    lib=$prefix/lib/rattle-lsp
+    name=rattle-lsp-$version-linux-x86_64
+    target=../lib/rattle-lsp/$version/rattle-lsp
+    if [[ -e $bin || -L $bin ]]; then
+        [[ -L $bin && $(readlink "$bin") == "$target" ]] || fail "refusing to replace $bin"
+    fi
+    mkdir -p "$lib" "$prefix/bin"
+    stage=$(mktemp -d "$lib/.install.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    if [[ $# == 0 ]]; then
+        archive=$stage/$name.tar.gz
+        curl --proto '=https' --connect-timeout 20 --speed-time 60 --speed-limit 1024 -fsSL \
+            "https://github.com/oxura/rattle-lsp/releases/download/v$version/$name.tar.gz" -o "$archive"
+    else
+        archive=$1
+    fi
+    sum=$(sha256sum < "$archive")
+    [[ ${sum%% *} == "$sha256" ]] || fail 'archive SHA-256 mismatch'
+    tar --no-same-owner -xzf "$archive" -C "$stage"
+    # shellcheck source=tools/inputs.sh
+    source "$stage/$name/tools/inputs.sh"
+    check_host
+    mkdir "$stage/probe"
+    printf 'fn main() {}\n' > "$stage/probe/main.rt"
+    "$stage/$name/rattle-lsp" diagnostics --workspace "$stage/probe" |
+        python3 -I -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("status")=="checked" and d["total"]==0 else "rattle-lsp: runtime probe failed")'
+    # Some coreutils versions fail rather than skip when mv -n meets a
+    # pre-existing destination. Compare repeat installs before the move.
+    if [[ ! -e $lib/$version && ! -L $lib/$version ]]; then
+        mv -Tn "$stage/$name" "$lib/$version"
+    fi
+    if [[ -d $stage/$name ]]; then
+        if [[ -L $lib/$version || ! -d $lib/$version ]] ||
+           ! diff -qr --no-dereference "$stage/$name" "$lib/$version"; then
+            fail "refusing to replace a different installation in $lib/$version"
+        fi
+    fi
+    if [[ ! -L $bin ]]; then
+        ln -sT "$target" "$bin"
+    fi
+    [[ $(readlink "$bin") == "$target" ]] || fail "link changed during installation: $bin"
+    "$bin" --version
+    printf 'Installed %s\n' "$bin"
+}
+
+install_release "$@"

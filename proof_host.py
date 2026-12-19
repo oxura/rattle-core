@@ -20,8 +20,8 @@ from pathlib import Path
 # format, sorted by relative path after the compiler. Never read a checksum
 # or cache supplied by a project. The 3 GiB library is shared read-only.
 PIN = '63dbaaf986a6b1973815e9cba301dceb69155990add4cc15eee3891555cb801c'
-TOOLCHAIN = Path(__file__).resolve().parent / '.toolchain'
-COMPILER = TOOLCHAIN / 'rattle/bin/rattle'
+BUILD_COMPILER = Path(__file__).resolve().parent / '.toolchain/rattle/bin/rattle'
+USE_BUILD_COMPILER = BUILD_COMPILER.is_file()
 TREES = ('checked', 'library', 'logic', 'sdk')
 MAX_LOG = 128 * 1024
 MAX_LINE = 32 * 1024 * 1024
@@ -55,6 +55,12 @@ def _tree(folder):
             yield entry
 
 
+def _compiler(root):
+    # Source builds already have the compiler. The small package keeps it
+    # with the optional proof inputs. Both must match the same environment pin.
+    return BUILD_COMPILER if USE_BUILD_COMPILER else root / 'rattle'
+
+
 def _check_environment(root):
     if not root.is_absolute():
         raise ValueError('RATTLE_PROOF_DIR must be absolute')
@@ -65,8 +71,9 @@ def _check_environment(root):
         digest = _digest(path, (s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns, s.st_mtime_ns))
         result.update(f'{digest}  {name}\n'.encode())
 
-    add(COMPILER, 'rattle')
-    if not os.access(COMPILER, os.X_OK):
+    compiler = _compiler(root)
+    add(compiler, 'rattle')
+    if not os.access(compiler, os.X_OK):
         raise ValueError('pinned proof compiler is not executable')
     for tree in TREES:
         for path in sorted(_tree(root / tree), key=str):
@@ -239,7 +246,7 @@ def _session(connection, directory, root, sandbox, libs, parent, cache):
     out.mkdir()
     # file!() must expand as it did during the semantic preview. Only
     # uploaded inputs are mounted here, never the live workspace.
-    box = sandbox + ['--ro-bind', COMPILER, '/tools/rattle', '--ro-bind', inputs, '/workspace',
+    box = sandbox + ['--ro-bind', _compiler(root), '/tools/rattle', '--ro-bind', inputs, '/workspace',
                      '--bind', out, '/out', '--chdir', '/out']
     for tree in TREES:
         box.extend(['--ro-bind', root / tree, '/' + tree])

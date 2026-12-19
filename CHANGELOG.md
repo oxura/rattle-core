@@ -4,6 +4,7 @@
 
 First public release, targeting [Rattle 3237c14](https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56) on x86-64 Linux with AVX2.
 
+- A relocatable Linux package and SHA-256-checking installer. The compiler executable and proof cache are optional downloads.
 - LSP over stdio with project diagnostics, completion, hover, signature help, navigation, references and rename.
 - A shared semantic index for CLI/JSON and local MCP. Nine operations cover discovery, context, diagnostics, impact, preview, proof inspection, verification and structural edit plans.
 - Snapshot and source checks for proposed edits. Applying the plan remains the client's responsibility.
