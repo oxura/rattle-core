@@ -1,64 +1,131 @@
 // SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
 use inventory::{Stock, try_post};
-use ui::Screen;
+use ui::{Application, Component, Event, Reader, Reply, Screen, Writer};
 
-const SHIP: u32 = 1;
-const RESET: u32 = 2;
-const OPENING: u64 = 4 | (8 << 8) | (10 << 16);
-const INVALID: u64 = 1 << 56;
-const EXCESS: u64 = 2 << 56;
-const OVERFLOW: u64 = 3 << 56;
+const QUANTITY: u32 = 1;
 
-// Saved state: free, held, sent, a four-byte log, and one status byte.
-// A batch starts with eight held units: at most eight successful orders,
-// each representable in a nibble. No platform-specific serialization.
-pub fn update(saved: u64, action: u32, quantity: u32) -> u64 {
-    if saved == 0 || action == RESET { return OPENING; }
-    if action != SHIP { return saved; }
-    let state = saved & 0x00ff_ffff_ffff_ffff;
-    if quantity == 0 || quantity > 255 { return state | INVALID; }
-    let before = Stock { free: state as u8, held: (state >> 8) as u8, sent: (state >> 16) as u8 };
-    let after = try_post(before, quantity as u8);
-    if after.held == before.held {
-        return state | if quantity > before.held as u32 { EXCESS } else { OVERFLOW };
-    }
-    let log = ((state >> 24) << 4) as u32 | quantity;
-    (after.free as u64) | ((after.held as u64) << 8) | ((after.sent as u64) << 16) | ((log as u64) << 24)
+#[derive(Clone, Copy)]
+pub enum Message { Ship, Reset }
+
+#[derive(Clone, Copy)]
+enum Problem { Invalid, Excess, Overflow }
+
+#[derive(Clone, Copy)]
+pub struct App {
+    stock: Stock,
+    log: [u8; 8],
+    count: usize,
+    problem: Option<Problem>,
 }
 
-pub fn view(ui: &mut Screen, state: u64) {
-    let held = (state >> 8) as u8 as u32;
-    let sent = (state >> 16) as u8 as u32;
-    ui.title("Warehouse");
-    ui.metric("On hold", held);
-    ui.metric("Shipped", sent);
-    ui.metric("Free", state as u8 as u32);
-    ui.progress(sent * 100 / (sent + held).max(1), 220);
-    ui.number_input(SHIP, "Quantity to ship");
-    match state >> 56 {
-        1 => ui.error("Enter a quantity from 1 to 255."),
-        2 => {
-            ui.error("Only ");
-            ui.digits(held);
-            ui.append(" on hold. Nothing shipped.");
-        }
-        3 => ui.error("Shipment total would exceed 255. Nothing shipped."),
-        _ => { ui.error(""); ui.clear_input(); }
+impl Component<Message> for Stock {
+    fn view(&self, ui: &mut Screen<Message>) {
+        let sent = self.sent as u32;
+        let held = self.held as u32;
+        ui.metric("On hold", held);
+        ui.metric("Shipped", sent);
+        ui.metric("Free", self.free as u32);
+        ui.progress(sent * 100 / (sent + held).max(1), 220);
     }
-    ui.button(SHIP, "Ship");
-    ui.secondary(RESET, "Reset batch");
-    ui.heading("Shipments");
-    let mut log = (state >> 24) as u32;
-    ui.text(if log == 0 { "No shipments in this batch." } else { "" });
-    let mut remaining = held;
-    while log != 0 {
-        let qty = log & 15;
-        ui.digits(qty);
-        ui.append(" shipped · ");
-        ui.digits(remaining);
-        ui.append(" on hold");
-        remaining += qty;
-        log >>= 4;
-        if log != 0 { ui.append("\n"); }
+}
+
+impl App {
+    fn ship(&mut self, text: &str) -> Reply {
+        let Ok(qty) = text.parse::<u8>() else {
+            self.problem = Some(Problem::Invalid);
+            return Reply::Keep;
+        };
+        let after = try_post(self.stock, qty);
+        if after.held == self.stock.held {
+            self.problem = Some(if qty == 0 { Problem::Invalid }
+                else if qty > self.stock.held { Problem::Excess } else { Problem::Overflow });
+            return Reply::Keep;
+        }
+        self.stock = after;
+        self.problem = None;
+        self.count = (self.count + 1).min(self.log.len());
+        let mut i = self.count - 1;
+        while i > 0 { self.log[i] = self.log[i - 1]; i -= 1; }
+        self.log[0] = qty;
+        Reply::Clear(QUANTITY)
+    }
+}
+
+impl Application for App {
+    type Message = Message;
+    const VERSION: u32 = 1;
+
+    fn init() -> Self {
+        Self { stock: Stock { free: 4, held: 8, sent: 10 }, log: [0; 8], count: 0, problem: None }
+    }
+
+    fn update(&mut self, event: Event<Message>) -> Reply {
+        match event {
+            Event::Submit(Message::Ship, text) => self.ship(text),
+            Event::Press(Message::Reset) => { *self = Self::init(); Reply::Clear(QUANTITY) }
+            _ => Reply::Keep,
+        }
+    }
+
+    fn view(&self, ui: &mut Screen<Message>) {
+        ui.title("Warehouse");
+        ui.component(&self.stock);
+        ui.number_input(QUANTITY, Message::Ship, "Quantity to ship");
+        match self.problem {
+            Some(Problem::Invalid) => ui.error("Enter a quantity from 1 to 255."),
+            Some(Problem::Excess) => {
+                ui.error("Only ");
+                ui.digits(self.stock.held as u32);
+                ui.append(" on hold. Nothing shipped.");
+            }
+            Some(Problem::Overflow) => ui.error("Shipment total would exceed 255. Nothing shipped."),
+            None => {}
+        }
+        ui.submit(QUANTITY, "Ship");
+        ui.secondary(2, Message::Reset, "Reset batch");
+        ui.heading("Shipments");
+        if self.count == 0 { ui.text("No shipments in this batch."); }
+        let mut remaining = self.stock.held as u32;
+        for i in 0..self.count {
+            let qty = self.log[i] as u32;
+            ui.text("");
+            ui.digits(qty);
+            ui.append(" shipped · ");
+            ui.digits(remaining);
+            ui.append(" on hold");
+            remaining += qty;
+        }
+    }
+
+    fn save(&self, out: &mut Writer) {
+        out.byte(self.stock.free);
+        out.byte(self.stock.held);
+        out.byte(self.stock.sent);
+        out.byte(match self.problem {
+            None => 0, Some(Problem::Invalid) => 1, Some(Problem::Excess) => 2, Some(Problem::Overflow) => 3,
+        });
+        out.byte(self.count as u8);
+        for i in 0..self.count { out.byte(self.log[i]); }
+    }
+
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let stock = Stock { free: input.byte()?, held: input.byte()?, sent: input.byte()? };
+        let problem = match input.byte()? {
+            0 => None, 1 => Some(Problem::Invalid), 2 => Some(Problem::Excess),
+            3 => Some(Problem::Overflow), _ => return None,
+        };
+        let count = input.byte()? as usize;
+        let mut log = [0u8; 8];
+        if count > log.len() { return None; }
+        let mut total = 0u32;
+        for i in 0..count {
+            let qty = input.byte()?;
+            if qty == 0 { return None; }
+            log[i] = qty;
+            total += qty as u32;
+        }
+        if total > stock.sent as u32 || total + stock.held as u32 > 255 { return None; }
+        Some(Self { stock, log, count, problem })
     }
 }

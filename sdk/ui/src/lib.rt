@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Event-driven applications. The host owns only the native controls and an opaque session.
+#![dialect(Rust)]
+
+mod state;
+mod screen;
+pub mod host;
+
+pub use state::{Reader, Text, Writer};
+pub use screen::Screen;
+
+/// The model lives in place between events. Only save/restore crosses a process boundary.
+pub trait Application: Copy {
+    type Message: Copy;
+    const VERSION: u32;
+
+    fn init() -> Self;
+    fn update(&mut self, event: Event<Self::Message>) -> Reply;
+    fn view(&self, ui: &mut Screen<Self::Message>);
+    fn save(&self, out: &mut Writer);
+    fn restore(input: &mut Reader) -> Option<Self>;
+}
+
+pub enum Event<'a, M: Copy> {
+    Press(M),
+    Toggle(M, bool),
+    Submit(M, &'a str),
+}
+
+/// Leave drafts alone or clear the named input after a successful operation.
+pub enum Reply { Keep, Clear(u32) }
+
+pub trait Component<M: Copy> {
+    fn view(&self, ui: &mut Screen<M>);
+}

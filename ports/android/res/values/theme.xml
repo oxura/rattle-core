@@ -1,5 +1,6 @@
 <resources>
     <item name="progress_animation" type="id" />
+    <string name="too_long">Shorten the input to 16 KiB or less.</string>
     <style name="Rattle" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:colorAccent">@color/accent</item>
         <item name="android:colorPrimaryDark">#132E38</item>

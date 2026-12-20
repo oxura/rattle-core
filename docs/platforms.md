@@ -79,25 +79,40 @@ The [frontend adapter](../ports/arm64/src/frontend.rt) uses upstream's argument 
 
 ## Android apps (experimental)
 
-Application code lives in Rattle, including the screen, messages, state transitions and animation durations. See [the counter](../examples/counter.rt) and [the warehouse](../examples/warehouse-android/src/lib.rt). Both use the same Android host. The APK is **not** free of platform code: a shared Java activity owns the Android lifecycle, native widgets, accessibility, IME and animation scheduling. A small JNI adapter calls Rattle once per action, not per widget or animation frame.
+Application code lives in Rattle, including the screen, messages, state transitions and animation durations. The [counter](../examples/counter.rt), [checklist](../examples/tasks.rt) and [warehouse](../examples/warehouse-android/src/lib.rt) share the same [UI library](../sdk/ui/src/lib.rt) and Android host. A Java activity owns the Android lifecycle, native widgets, accessibility, IME and animation scheduling. A small JNI adapter calls Rattle once per action, not per widget or animation frame.
 
 On the [ARM64 build host](#experimental-arm64-builds), install JDK 17 or newer with `javac` and `keytool`. Set `ANDROID_HOME` (default `$HOME/Android/Sdk`) with SDK platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Run `./ports/arm64/setup.sh` after updating the emitter. No Gradle project or Android Studio is required.
 
 ```sh
 ./ports/android/apk.py examples/counter.rt
+./ports/android/apk.py examples/tasks.rt
 ./ports/android/apk.py examples/warehouse-android
-adb install -r build/android/warehouse.apk
+adb install -r build/android/tasks.apk
 ```
 
 These are local `arm64-v8a` test packages for API 26 or later. The package ID is `org.oxura.rattle.<name>` using the directory basename without `-android`. Use distinct names. The builder signs with a local, disposable `build/android/debug.p12` key and checks the APK signature and 16 KiB alignment. Do not distribute this key or use it to sign releases. A different key requires uninstalling the previous test package first, which removes its data.
 
 To write another app, copy `examples/counter.rt` to `demo.rt` and run `./ports/android/apk.py demo.rt`. Single files get `core` and `ui` automatically. For more dependencies use an `app` library in the checkout as in the [warehouse project](../examples/warehouse-android/BUILD.bazel). Only the shared Android runtime DEX is cached; changing the Rattle file always rebuilds the native library.
 
-`update(saved, action, value)` returns a `u64` model. Action zero opens or restores the screen; choose nonzero action IDs for controls. The numeric input supplies a nonnegative signed 32-bit value or `u32::MAX` for empty or invalid input. `view` describes a fixed sequence of [widgets](../ports/android/src/lib.rt). Keep widget kinds and action IDs stable. Text, values, errors and progress can change. The host retains the view tree and saves the model on activity recreation. This is not durable storage.
+### Rattle UI application model
 
-The current subset is one screen, one optional numeric field, a 4096-byte command buffer and a 64 KiB native stack budget. Use trusted apps only. The [emitter](../ports/arm64/src/scalar.rt) accepts a fixed scalar ABI, direct calls and immutable bytes. It excludes the Linux runtime, allocation, writable globals, TLS and general FFI. An abort can terminate the process. No proof covers the ARM64 emitter, JNI, UI or APK.
+- Export `pub struct App` and implement `ui::Application`. `init` creates a fresh model. The model and its `Message` type must be `Copy`. Use structs, enums, arrays and `Text<N>` for bounded owned UTF-8 strings. `N` counts bytes; `Text::new` rejects oversized input instead of truncating a character.
+- `view(&self, ui)` describes the current [screen](../sdk/ui/src/screen.rt). Extract a reusable piece as a `Component<Message>` and call `ui.component(&item)`. Controls can appear, disappear or change position. Give each interactive control a stable, unique key from 1 to 16777215. Use the item's identity, not its current list index. A `submit` button refers to a preceding text or numeric field by key; Enter submits the same field. Never reuse a key for a different draft.
+- `update` receives `Event::Press(message)`, `Event::Toggle(message, checked)` or `Event::Submit(message, text)`. The text is borrowed for this event. A numeric keyboard does not validate a paste: parse and validate in the application. Return `Reply::Keep` or `Reply::Clear(field_key)`. The host retains unsubmitted drafts and only sends text on submit.
+- `save` and `restore` encode and validate fields using `Writer` and `Reader`. Increment `VERSION` when changing the format. Return `None` on invalid data. A missing, incompatible or rejected snapshot starts fresh. Native memory, padding, pointers and event bindings are **not** saved. This is Android instance state, not durable storage.
 
-For a device-independent warehouse check, add `--probe ports/android/tests/warehouse.c` to the build. This runs the APK's native objects against valid, rejected and overflowing shipments under QEMU, not Android. On Android ship 3 from the initial 8 held and 10 shipped. Expect 5 held and 13 shipped. Try 6 next: the totals and log must not change. Rotate and reset the batch.
+Every event runs `view` again. The host reconciles keyed controls and skips decoding unchanged labels. This is not a virtualized list or a signal dependency graph. The current subset has one scrollable screen, a 16 KiB native session (including 128 message slots), a separate 16 KiB scratch area reused for input, frame or snapshot, and a 64 KiB native stack budget. Invalid keys, duplicate controls and capacity violations are programming errors, not silent truncation. Use trusted apps only. The [emitter](../ports/arm64/src/scalar.rt) accepts a fixed scalar ABI, direct calls and immutable bytes. It excludes the Linux runtime, allocation, writable globals, TLS and general FFI. An abort can terminate the process. No proof covers the ARM64 emitter, JNI, UI or APK.
+
+Run the native objects under QEMU with `qemu-aarch64-static` installed:
+
+```sh
+./ports/android/apk.py examples/tasks.rt --probe ports/android/tests/tasks.c
+./ports/android/apk.py examples/warehouse-android --probe ports/android/tests/warehouse.c
+```
+
+These checks exercise the application and SDK, not Android views. To test process death, install `tasks.apk` on an unlocked, disposable emulator with a hardware keyboard and run `python3 ports/android/tests/restore.py emulator-5554` using its `adb` serial. This restarts the checklist, kills the background process and checks the restored task, input label and unsubmitted draft.
+
+On Android, add two tasks, mark one complete, hide completed tasks, type a draft and rotate. The filter, pending task and draft should survive. Show and clear completed tasks; the pending task must remain. In the warehouse, ship 3 from the initial 8 held and 10 shipped. Expect 5 held and 13 shipped. Try 6 next: the totals and log must not change. Rotate and reset the batch.
 
 ## WebAssembly
 

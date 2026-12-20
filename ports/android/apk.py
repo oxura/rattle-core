@@ -31,7 +31,7 @@ def run(*command):
 
 def native(work, project, probe):
     dev = arm64.dev
-    ui = dev._label('//ports/android:ui')
+    ui = dev._label('//sdk/ui:ui')
     standalone = project if project.is_file() else None
     if standalone:
         app = dev.Target('', 'app')

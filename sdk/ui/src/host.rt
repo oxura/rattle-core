@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The wire format is private to the SDK and its host. Session bytes are never a snapshot.
+use crate::{Application, Event, Reader, Reply, Screen, Writer};
+use crate::screen::{Bindings, PRESS, SUBMIT, TOGGLE};
+
+const OPEN: u64 = 0;
+const SAVE: u64 = 4;
+const CAPACITY: usize = 16384;
+const RESET_DRAFTS: u32 = 0xffff_ffff;
+
+struct Session<A: Application> {
+    app: A,
+    bindings: Bindings<A::Message>,
+}
+
+fn load<A: Application>(bytes: &[u8]) -> Option<A> {
+    let mut input = Reader { rest: bytes };
+    if input.word()? != A::VERSION { return None; }
+    let app = A::restore(&mut input)?;
+    if input.rest.is_empty() { Some(app) } else { None }
+}
+
+/// `buffer` is a private, zero-initialized 32 KiB allocation owned by one host instance.
+/// Call OPEN first, never relocate or modify the second half, and serialize calls on the UI thread.
+/// The low result word is the frame or snapshot length (0 = failure); the high word clears a draft.
+pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, value: u32) -> u64 {
+    if core::mem::size_of::<Session<A>>() > CAPACITY { return 0; }
+    let ptr = unsafe { buffer.add(CAPACITY) } as *mut Session<A>;
+    if !ptr.is_aligned() { return 0; }
+    let bytes = unsafe { core::slice::from_raw_parts_mut(buffer, CAPACITY) };
+    let n = value as usize;
+    let mut clear = 0u32;
+    if op == OPEN {
+        let app = if n == 0 {
+            A::init()
+        } else if n > CAPACITY {
+            return 0;
+        } else if let Some(saved) = load::<A>(&bytes[..n]) {
+            saved
+        } else {
+            clear = RESET_DRAFTS;
+            A::init()
+        };
+        unsafe { ptr.write(Session { app, bindings: Bindings::new() }); }
+    }
+    // Only OPEN constructs a Session, from typed values, never from caller-provided bytes.
+    let session = unsafe { &mut *ptr };
+    if op == SAVE {
+        let mut out = Writer::new(bytes);
+        out.word(A::VERSION);
+        session.app.save(&mut out);
+        return if out.failed { 0 } else { out.used as u64 };
+    }
+    if op != OPEN {
+        let Some(binding) = session.bindings.lookup(token) else { return 0; };
+        if op != binding.kind { return 0; }
+        let message = binding.message;
+        let event = match op {
+            PRESS => Event::Press(message),
+            TOGGLE if value <= 1 => Event::Toggle(message, value != 0),
+            SUBMIT if n <= CAPACITY => {
+                let Ok(text) = core::str::from_utf8(&bytes[..n]) else { return 0; };
+                Event::Submit(message, text)
+            }
+            _ => return 0,
+        };
+        if let Reply::Clear(key) = session.app.update(event) { clear = key; }
+    }
+    let mut ui = Screen::new(bytes, &mut session.bindings);
+    session.app.view(&mut ui);
+    let len = ui.finish();
+    if len == 0 { return 0; }
+    len | ((clear as u64) << 32)
+}

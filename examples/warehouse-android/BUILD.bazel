@@ -1,1 +1,1 @@
-rattle_library(name = "app", deps = ["//ports/android:ui", "//examples/warehouse:inventory"])
+rattle_library(name = "app", deps = ["//sdk/ui:ui", "//examples/warehouse:inventory"])

@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A bounded UTF-8 value and a field-wise snapshot format. Never serialize a native struct.
+
+#[derive(Clone, Copy)]
+pub struct Text<const N: usize> {
+    bytes: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> Text<N> {
+    pub fn empty() -> Self { Self { bytes: [0; N], len: 0 } }
+
+    pub fn new(value: &str) -> Option<Self> {
+        let len = value.len();
+        if len > N { return None; }
+        let mut text = Self::empty();
+        text.bytes[..len].copy_from_slice(value.as_bytes());
+        text.len = len;
+        Some(text)
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Only new() and empty() write bytes, and neither splits UTF-8 sequences.
+        unsafe { core::str::from_utf8_unchecked(&self.bytes[..self.len]) }
+    }
+}
+
+pub struct Writer<'a> {
+    bytes: &'a mut [u8],
+    pub(crate) used: usize,
+    pub(crate) failed: bool,
+}
+
+impl<'a> Writer<'a> {
+    pub(crate) fn new(bytes: &'a mut [u8]) -> Self { Self { bytes, used: 0, failed: false } }
+
+    pub fn byte(&mut self, value: u8) {
+        if self.used == self.bytes.len() { self.failed = true; return; }
+        self.bytes[self.used] = value;
+        self.used += 1;
+    }
+
+    pub fn word(&mut self, value: u32) {
+        self.byte(value as u8);
+        self.byte((value >> 8) as u8);
+        self.byte((value >> 16) as u8);
+        self.byte((value >> 24) as u8);
+    }
+
+    pub(crate) fn append(&mut self, data: &[u8]) {
+        if data.len() > self.bytes.len() - self.used { self.failed = true; return; }
+        let end = self.used + data.len();
+        self.bytes[self.used..end].copy_from_slice(data);
+        self.used = end;
+    }
+
+    pub fn text(&mut self, value: &str) {
+        self.word(value.len() as u32);
+        self.append(value.as_bytes());
+    }
+
+    pub(crate) fn close_label(&mut self, start: usize) {
+        if self.failed { return; }
+        let len = self.used - start - 2;
+        self.bytes[start] = len as u8;
+        self.bytes[start + 1] = (len >> 8) as u8;
+    }
+}
+
+pub struct Reader<'a> {
+    pub(crate) rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    pub fn byte(&mut self) -> Option<u8> {
+        let (&value, rest) = self.rest.split_first()?;
+        self.rest = rest;
+        Some(value)
+    }
+
+    pub fn word(&mut self) -> Option<u32> {
+        let a = self.byte()? as u32;
+        let b = self.byte()? as u32;
+        let c = self.byte()? as u32;
+        let d = self.byte()? as u32;
+        Some(a | (b << 8) | (c << 16) | (d << 24))
+    }
+
+    pub fn text(&mut self) -> Option<&'a str> {
+        let n = self.word()? as usize;
+        if n > self.rest.len() { return None; }
+        let (bytes, rest) = self.rest.split_at(n);
+        self.rest = rest;
+        core::str::from_utf8(bytes).ok()
+    }
+}

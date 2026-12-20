@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+use crate::{Component, Writer};
+
+pub(crate) const PRESS: u64 = 1;
+pub(crate) const TOGGLE: u64 = 2;
+pub(crate) const SUBMIT: u64 = 3;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Binding<M: Copy> {
+    pub kind: u64,
+    pub message: M,
+}
+
+pub(crate) struct Bindings<M: Copy> {
+    slots: [Option<Binding<M>>; 128],
+    base: u32,
+    count: usize,
+}
+
+impl<M: Copy> Bindings<M> {
+    pub fn new() -> Self { Self { slots: [None; 128], base: 1, count: 0 } }
+
+    pub fn lookup(&self, token: u32) -> Option<Binding<M>> {
+        let index = token.wrapping_sub(self.base) as usize;
+        if index < self.count { self.slots[index] } else { None }
+    }
+}
+
+/// Emits one frame. Keys identify retained controls, not actions. Messages never leave Rattle.
+pub struct Screen<'a, M: Copy> {
+    out: Writer<'a>,
+    label: usize,
+    bindings: &'a mut Bindings<M>,
+}
+
+impl<'a, M: Copy> Screen<'a, M> {
+    pub(crate) fn new(bytes: &'a mut [u8], bindings: &'a mut Bindings<M>) -> Self {
+        bindings.base = bindings.base.wrapping_add(bindings.count as u32);
+        bindings.count = 0;
+        Self { out: Writer::new(bytes), label: 0, bindings }
+    }
+
+    fn close(&mut self) {
+        if self.label != 0 { self.out.close_label(self.label); }
+    }
+
+    // [kind:u8, key:u32, argument:u32, UTF-8 length:u16, label...], little endian.
+    fn widget(&mut self, kind: u8, key: u32, arg: u32, label: &str) {
+        self.close();
+        let [k0, k1, k2, k3] = key.to_le_bytes();
+        let [a0, a1, a2, a3] = arg.to_le_bytes();
+        self.label = self.out.used + 9;
+        self.out.append(&[kind, k0, k1, k2, k3, a0, a1, a2, a3, 0, 0]);
+        self.out.append(label.as_bytes());
+    }
+
+    fn control(&mut self, kind: u8, key: u32, label: &str, event: u64, message: M) {
+        let i = self.bindings.count;
+        if i >= self.bindings.slots.len() || key == 0 || key > 0x00ff_ffff {
+            self.out.failed = true;
+            return;
+        }
+        self.bindings.slots[i] = Some(Binding { kind: event, message });
+        self.bindings.count += 1;
+        let token = self.bindings.base.wrapping_add(i as u32);
+        self.widget(kind, key, token, label);
+    }
+
+    pub fn component<C: Component<M>>(&mut self, component: &C) { component.view(self); }
+
+    pub fn append(&mut self, text: &str) {
+        if self.label == 0 { self.out.failed = true; return; }
+        self.out.append(text.as_bytes());
+    }
+
+    pub fn digits(&mut self, value: u32) {
+        if self.label == 0 { self.out.failed = true; return; }
+        if value >= 10 { self.digits(value / 10); }
+        self.out.byte(48 + (value % 10) as u8);
+    }
+
+    pub fn title(&mut self, label: &str) { self.widget(1, 0, 0, label); }
+    pub fn heading(&mut self, label: &str) { self.widget(2, 0, 0, label); }
+    pub fn text(&mut self, label: &str) { self.widget(3, 0, 0, label); }
+    pub fn error(&mut self, label: &str) { self.widget(4, 0, 0, label); }
+    pub fn metric(&mut self, label: &str, value: u32) { self.widget(5, 0, value, label); }
+    pub fn progress(&mut self, percent: u32, millis: u16) {
+        self.widget(6, 0, percent.min(100) | ((millis as u32) << 16), "");
+    }
+    pub fn number_input(&mut self, key: u32, message: M, label: &str) {
+        self.control(7, key, label, SUBMIT, message);
+    }
+    pub fn button(&mut self, key: u32, message: M, label: &str) {
+        self.control(8, key, label, PRESS, message);
+    }
+    pub fn secondary(&mut self, key: u32, message: M, label: &str) {
+        self.control(9, key, label, PRESS, message);
+    }
+    /// The button and IME action send the same event for the named field.
+    pub fn submit(&mut self, field: u32, label: &str) {
+        self.widget(10, field, 0, label);
+    }
+    pub fn text_input(&mut self, key: u32, message: M, label: &str) {
+        self.control(11, key, label, SUBMIT, message);
+    }
+    pub fn checkbox(&mut self, key: u32, message: M, label: &str, checked: bool) {
+        self.control(if checked { 140 } else { 12 }, key, label, TOGGLE, message);
+    }
+
+    pub(crate) fn finish(mut self) -> u64 {
+        self.close();
+        self.out.byte(0);
+        if self.out.failed { 0 } else { self.out.used as u64 }
+    }
+}

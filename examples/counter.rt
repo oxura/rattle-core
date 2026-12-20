@@ -1,19 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
-use ui::Screen;
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
 
-pub fn update(count: u64, action: u32, _value: u32) -> u64 {
-    match action {
-        1 => (count + 1).min(10),
-        2 => 0,
-        _ => count,
+#[derive(Clone, Copy)]
+pub struct App { count: u8 }
+
+#[derive(Clone, Copy)]
+pub enum Message { Add, Reset }
+
+impl Application for App {
+    type Message = Message;
+    const VERSION: u32 = 1;
+
+    fn init() -> Self { Self { count: 0 } }
+
+    fn update(&mut self, event: Event<Message>) -> Reply {
+        match event {
+            Event::Press(Message::Add) => self.count = (self.count + 1).min(10),
+            Event::Press(Message::Reset) => self.count = 0,
+            _ => {}
+        }
+        Reply::Keep
     }
-}
 
-pub fn view(ui: &mut Screen, count: u64) {
-    ui.title("Practice");
-    ui.metric("Repetitions", count as u32);
-    ui.progress(count as u32 * 10, 160);
-    ui.text(if count == 10 { "Set complete." } else { "Complete ten repetitions." });
-    ui.button(1, "Add one");
-    ui.secondary(2, "Start over");
+    fn view(&self, ui: &mut Screen<Message>) {
+        ui.title("Practice");
+        ui.metric("Repetitions", self.count as u32);
+        ui.progress(self.count as u32 * 10, 160);
+        if self.count == 10 {
+            ui.text("Set complete.");
+        } else {
+            ui.text("Complete ten repetitions.");
+            ui.button(1, Message::Add, "Add one");
+        }
+        ui.secondary(2, Message::Reset, "Start over");
+    }
+
+    fn save(&self, out: &mut Writer) { out.byte(self.count); }
+
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let count = input.byte()?;
+        if count > 10 { return None; }
+        Some(Self { count })
+    }
 }
