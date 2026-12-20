@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Single-pointer recognizer. Coordinates, slop and velocity use physical pixels.
+//! The host owns pointer IDs, hit testing, accessibility and frame scheduling.
+#[derive(Clone, Copy)]
+enum Phase { Idle, Press, Scroll, Swipe }
+
+pub(crate) struct Gesture {
+    phase: Phase,
+    x: i32,
+    y: i32,
+    last_y: i32,
+    time: u32,
+    speed: i32,
+}
+
+fn command(kind: u64, value: i32) -> u64 { (kind << 32) | value as u32 as u64 }
+
+impl Gesture {
+    pub fn new() -> Self { Self { phase: Phase::Idle, x: 0, y: 0, last_y: 0, time: 0, speed: 0 } }
+
+    pub fn step(&mut self, op: u64, x: i32, y: i32, time: u32, slop: u32) -> u64 {
+        if op == 10 {
+            *self = Self { phase: Phase::Press, x, y, last_y: y, time, speed: 0 };
+            return 0;
+        }
+        if op == 13 || matches!(self.phase, Phase::Idle) {
+            self.phase = Phase::Idle;
+            return 0;
+        }
+        let dx = x as i64 - self.x as i64;
+        let dy = self.y as i64 - y as i64;
+        let threshold = slop.max(1) as i64;
+        let elapsed = time.wrapping_sub(self.time);
+        if matches!(self.phase, Phase::Press) && dx.abs().max(dy.abs()) > threshold {
+            self.phase = if dy.abs() >= dx.abs() { Phase::Scroll } else { Phase::Swipe };
+        }
+        if op == 12 {
+            let phase = self.phase;
+            self.phase = Phase::Idle;
+            return match phase {
+                Phase::Press => command(3, 0),
+                Phase::Scroll if elapsed <= 80 => command(2, self.speed),
+                Phase::Swipe if dx >= threshold * 8 && dx > dy.abs() * 2 => command(4, 0),
+                _ => 0,
+            };
+        }
+        match self.phase {
+            Phase::Scroll => {
+                let delta = self.last_y.saturating_sub(y);
+                if elapsed > 0 {
+                    let rate = delta as i64 * 1000 / elapsed as i64;
+                    self.speed = if elapsed > 80 { 0 } else {
+                        ((self.speed as i64 + rate.clamp(-50000, 50000)) / 2) as i32
+                    };
+                }
+                self.last_y = y;
+                self.time = time;
+                command(1, delta)
+            }
+            Phase::Swipe => command(5, 0),
+            _ => 0,
+        }
+    }
+}

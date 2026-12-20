@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Add a Rattle layout tree and Android Canvas list with recycled views, accessible toggles and spring feedback. `examples/rounds.rt` shows a 96-stop inspection route.
+- Add a Rattle layout tree and a single-surface OpenGL ES 3.0 renderer with gradient materials, text caching, accessible actions and animated transitions. `examples/rounds.rt` shows a 96-stop inspection route and a filtered review screen.
 - Batch disk snapshots with UI events and move disk-backed startup off the UI thread. The ARM64 port can keep more locals in registers and uses 16-byte SIMD copies.
 
 - Android applications can own `Vec` and `String`, navigate between screens, refresh just the body, and save private data asynchronously. Today adds projects, live search, task editing and due dates.

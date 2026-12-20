@@ -2,8 +2,9 @@
     <style name="Rattle" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:colorAccent">@color/accent</item>
         <item name="android:colorPrimaryDark">#101C20</item>
-        <item name="android:windowBackground">#101C20</item>
+        <item name="android:windowBackground">@color/background</item>
     </style>
+    <color name="background">#101C20</color>
     <color name="accent">#65D7B1</color>
     <color name="onAccent">#092E25</color>
     <color name="ink">#EFF9F6</color>

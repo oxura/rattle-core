@@ -4,6 +4,7 @@
 
 mod state;
 mod screen;
+mod gesture;
 pub mod scene;
 pub mod host;
 

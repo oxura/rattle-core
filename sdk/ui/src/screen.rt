@@ -72,6 +72,13 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.out.append(label.as_bytes());
     }
 
+    pub(crate) fn material(&mut self, xy: u32, size: u32, from: u32, to: u32, effect: u32) {
+        self.widget(32, xy, size, "");
+        self.out.word(from);
+        self.out.word(to);
+        self.out.word(effect);
+    }
+
     pub(crate) fn control(&mut self, kind: u8, key: u32, label: &str, event: u64, message: M) {
         let i = if let Some(old) = self.patch {
             if kind & 127 != 24 || old.key != key || self.bindings.lookup(old.token).is_none() {

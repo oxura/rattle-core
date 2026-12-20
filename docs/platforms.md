@@ -79,7 +79,7 @@ The [frontend adapter](../ports/arm64/src/frontend.rt) uses upstream's argument 
 
 ## Android apps (experimental)
 
-Application code lives in Rattle, including the screen, messages and state transitions. The [counter](../examples/counter.rt), [task manager](../examples/tasks.rt), [gate inspections](../examples/rounds.rt) and [warehouse](../examples/warehouse-android/src/lib.rt) share the same [UI library](../sdk/ui/src/lib.rt) and Android host. Java handles the Android lifecycle, native widgets, Canvas drawing, accessibility, keyboard, file I/O and animation scheduling. An event and its optional disk snapshot share one JNI call when they fit in the same buffer. Larger snapshots use a separate request.
+Application code lives in Rattle, including the screen, messages and state transitions. The [counter](../examples/counter.rt), [task manager](../examples/tasks.rt), [gate inspections](../examples/rounds.rt) and [warehouse](../examples/warehouse-android/src/lib.rt) share the same [UI library](../sdk/ui/src/lib.rt) and Android host. Java handles the Android lifecycle, native widgets, GPU submission, accessibility, keyboard, file I/O and animation scheduling. An event and its optional disk snapshot share one JNI call when they fit in the same buffer. Larger snapshots use a separate request.
 
 On the [ARM64 build host](#experimental-arm64-builds), install JDK 17 or newer with `javac` and `keytool`. Set `ANDROID_HOME` (default `$HOME/Android/Sdk`) with SDK platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Run `./ports/arm64/setup.sh` after updating the emitter. No Gradle project or Android Studio is required.
 
@@ -114,7 +114,11 @@ In Today, use **Projects** to create a project and **Search** to find tasks acro
 
 Use `Reply::RENDER` for structural changes. After a toggle, `Reply::TILE` calls `view` with the original message in `ui.changed_tile()`. Emit the same keyed tile once and any affected passive panels. Other rows retain their bindings. Don't mix a scene list with ordinary widgets, page commands or body-only updates. The full display list must fit in 64 KiB with up to 128 actions.
 
-Android recycles visible views, scrolls natively and draws on the system Canvas. Press feedback follows the system animation setting. This is not a standalone GPU backend. Persistent applications restore the model and build their initial disk-backed frame on a worker; subsequent event handlers still run on the UI thread.
+Scene lists require **OpenGL ES 3.0**. A single `GLSurfaceView` supplies an EGL context and input, not a view per item. [The renderer](../ports/android/src/SceneGpu.java) batches the visible rectangles and text masks. Android shapes lines into a single-channel atlas on cache misses. It does not draw the scene. Text is tinted, including emoji. This is not a Vulkan renderer. The ordinary widget path, including input fields, does not create a GL context.
+
+Use `Surface(Material { from, to, radius, shadow }, &child)` for an ARGB gradient with rounded corners and a soft shadow. `Inset` reserves horizontal and vertical space. Use `scene_page(id)` first on full frames and `scene_action` for buttons. Changing page IDs slides the incoming screen over a blurred image of the outgoing one. Set `back` on at most one action to support system Back and a right swipe. Each item is a single accessibility node. Scroll by dragging, with a mouse wheel or using the keyboard; use Enter or Space to activate the focused row. The [Rattle recognizer](../sdk/ui/src/gesture.rt) distinguishes taps, vertical drags and swipes, and cancels multi-pointer sequences. Android supplies inertial scrolling and the animation clock. Disable system animations to skip animated transitions and flings.
+
+In Gate checks, check a gate, choose **Review remaining**, and confirm that the gate is absent. Return to all gates, rotate, and check that the original selection is intact. Persistent applications restore the model and build their initial disk-backed frame on a worker; subsequent event handlers still run on the UI thread.
 
 Run the native objects under QEMU with `qemu-aarch64-static` installed:
 

@@ -55,18 +55,11 @@ public final class RattleActivity extends Activity {
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        scroll = new ScrollView(this);
-        scroll.setFitsSystemWindows(true);
-        column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
         android.content.res.Configuration config = getResources().getConfiguration();
         int margin = Math.max(24, (config.screenWidthDp - 580) / 2);
         gutter = dp(margin);
         viewport = Math.max(1, config.screenWidthDp - 2 * margin) | (Math.round(config.fontScale * 100) << 16);
         stackMetrics = config.fontScale > 1.3f || config.screenWidthDp < 320;
-        column.setPadding(gutter, dp(12), gutter, dp(32));
-        scroll.addView(column);
-        setContentView(scroll);
         if (render(buffer, CONFIG, 0, 0) == 1) store = new LocalStore(getFilesDir());
         byte[] model = saved == null ? null : saved.getByteArray("model");
         resetDrafts = saved != null && (model == null || model.length < 4 || model.length > CAPACITY);
@@ -153,6 +146,16 @@ public final class RattleActivity extends Activity {
         });
     }
 
+    @Override protected void onPause() {
+        if (scene != null) scene.onPause();
+        super.onPause();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (scene != null) scene.onResume();
+    }
+
     @Override protected void onDestroy() {
         if (opened) render(buffer, CLOSE, 0, 0);
         opened = false;
@@ -211,27 +214,43 @@ public final class RattleActivity extends Activity {
         if (size <= 0 || size > CAPACITY) throw new IllegalStateException("Invalid Rattle event, key or capacity");
         buffer.position(0).limit(size);
         boolean partial = (flags & BODY_ONLY) != 0;
-        if (SceneList.starts(buffer)) {
+        if (SceneFrame.starts(buffer)) {
             if (partial) throw new IllegalStateException("Scene lists require a full frame");
             if (scene == null) {
-                scene = new SceneList(this, gutter, (token, checked) -> dispatch(TOGGLE, token, checked ? 1 : 0));
+                scene = new SceneList(this, gutter, new SceneList.Host() {
+                    public long pointer(int op, int x, int y, int time, int slop) {
+                        buffer.limit(CAPACITY).putInt(0, x).putInt(4, y);
+                        return render(buffer, op, time, slop);
+                    }
+                    public void activate(SceneFrame.Item item) {
+                        if (item.kind == SceneFrame.TILE) dispatch(TOGGLE, item.token, item.checked ? 0 : 1);
+                        else dispatch(PRESS, item.token, 0);
+                    }
+                });
                 FrameLayout root = new FrameLayout(this);
                 root.setFitsSystemWindows(true);
                 root.addView(scene);
                 setContentView(root);
                 nodes.clear();
                 header.clear();
-                column.removeAllViews();
+                column = null;
+                scroll = null;
                 back = null;
-                if (Build.VERSION.SDK_INT >= 33) syncBack();
             }
             scene.bind(buffer, (flags & TILE_ONLY) != 0);
+            if (Build.VERSION.SDK_INT >= 33) syncBack();
             binding = false;
             return;
         }
-        if (scene != null) {
+        if (scroll == null) {
             scene = null;
             page = 0;
+            scroll = new ScrollView(this);
+            scroll.setFitsSystemWindows(true);
+            column = new LinearLayout(this);
+            column.setOrientation(LinearLayout.VERTICAL);
+            column.setPadding(gutter, dp(12), gutter, dp(32));
+            scroll.addView(column);
             setContentView(scroll);
         }
         int index = partial ? bodyStart : 0;
@@ -349,13 +368,20 @@ public final class RattleActivity extends Activity {
         }
     }
 
+    private boolean hasBack() { return scene != null ? scene.hasBack() : back != null; }
+
+    private void goBack() {
+        if (scene != null) scene.back();
+        else if (back != null) dispatch(PRESS, back.arg, 0);
+    }
+
     private void syncBack() {
-        if (back != null && backCallback == null) {
-            android.window.OnBackInvokedCallback callback = () -> { if (back != null) dispatch(PRESS, back.arg, 0); };
+        if (hasBack() && backCallback == null) {
+            android.window.OnBackInvokedCallback callback = this::goBack;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
             backCallback = callback;
-        } else if (back == null && backCallback != null) {
+        } else if (!hasBack() && backCallback != null) {
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
                 (android.window.OnBackInvokedCallback)backCallback);
             backCallback = null;
@@ -363,7 +389,7 @@ public final class RattleActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (back != null) dispatch(PRESS, back.arg, 0);
+        if (hasBack()) goBack();
         else super.onBackPressed();
     }
 

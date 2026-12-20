@@ -2,7 +2,7 @@
 //! Gate inspections: one virtual, keyed list, including its progress header.
 #![dialect(Rust)]
 use ui::{Application, Event, Reader, Reply, Screen, Writer};
-use ui::scene::{Cell, Element::*, Style};
+use ui::scene::{Cell, Element::*, Material, Style};
 
 const COUNT: usize = 96;
 
@@ -10,6 +10,7 @@ pub struct App {
     names: Vec<String>,
     checked: [bool; COUNT],
     completed: u32,
+    remaining: bool,
 }
 
 impl Application for App {
@@ -24,29 +25,44 @@ impl Application for App {
             title.push((b'0' + (n % 10) as u8) as char);
             names.push(title);
         }
-        Self { names, checked: [false; COUNT], completed: 0 }
+        Self { names, checked: [false; COUNT], completed: 0, remaining: false }
     }
 
     fn update(&mut self, event: Event<usize>) -> Reply {
+        if let Event::Press(_) = event {
+            self.remaining = !self.remaining;
+            return Reply::RENDER;
+        }
         if let Event::Toggle(i, checked) = event && self.checked[i] != checked {
             self.checked[i] = checked;
             if checked { self.completed += 1; } else { self.completed -= 1; }
-            return Reply::TILE;
+            return if self.remaining { Reply::RENDER } else { Reply::TILE };
         }
         Reply::QUIET
     }
 
     fn view(&self, ui: &mut Screen<usize>) {
+        if ui.changed_tile().is_none() { ui.scene_page(if self.remaining { 2 } else { 1 }); }
         let summary = format!("{} of {COUNT} checked", self.completed);
-        let title = if ui.width() < ui.scaled(175) { Style::Body } else { Style::Title };
-        let heading = [Cell(0, Space), Cell(ui.scaled(42), Label(title, "Gate checks")),
-                       Cell(ui.scaled(26), Label(Style::Note, &summary)), Cell(10, Space),
+        let title = if ui.width() < ui.scaled(185) + 40 { Style::InverseBody } else { Style::InverseTitle };
+        let name = if self.remaining { "Remaining" } else { "Gate checks" };
+        let heading = [Cell(0, Space), Cell(ui.scaled(40), Label(title, name)),
+                       Cell(ui.scaled(24), Label(Style::InverseNote, &summary)), Cell(14, Space),
                        Cell(6, Progress(self.completed * 100 / COUNT as u32)), Cell(0, Space)];
-        ui.panel(1000, ui.scaled(124), &Column(0, &heading));
+        let banner = Material { from: 0xff103849, to: 0xff086053, radius: 22, shadow: 5 };
+        ui.panel(1000, ui.scaled(132), &Surface(banner, &Inset(20, 0, &Column(0, &heading))));
+        if ui.changed_tile().is_none() {
+            let link = if self.remaining { "Back to all gates" } else { "Review remaining" };
+            ui.scene_action(1001, COUNT, self.remaining, ui.scaled(56), &Label(Style::Action, link));
+        }
+        if self.remaining && self.completed == COUNT as u32 {
+            ui.panel(1002, ui.scaled(72), &Label(Style::Body, "All gates checked"));
+        }
         let compact = ui.width() < ui.scaled(230);
         let range = if let Some(i) = ui.changed_tile() { i..i + 1 } else { 0..COUNT };
         for i in range {
             let checked = self.checked[i];
+            if self.remaining && checked { continue; }
             let zone = if i < 48 { "North terminal" } else { "South terminal" };
             let details = [Cell(0, Space), Cell(ui.scaled(26), Label(Style::Body, &self.names[i])),
                            Cell(ui.scaled(22), Label(Style::Note, zone)), Cell(0, Space)];
@@ -59,6 +75,7 @@ impl Application for App {
 
     fn save(&self, out: &mut Writer) {
         for &checked in &self.checked { out.byte(checked as u8); }
+        out.byte(self.remaining as u8);
     }
 
     fn restore(input: &mut Reader) -> Option<Self> {
@@ -70,6 +87,8 @@ impl Application for App {
                 _ => return None,
             }
         }
+        // Version 1 snapshots from the original single-page application end here.
+        app.remaining = match input.byte() { None | Some(0) => false, Some(1) => true, _ => return None };
         Some(app)
     }
 }

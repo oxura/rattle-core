@@ -1,0 +1,28 @@
+#version 300 es
+// SPDX-License-Identifier: Apache-2.0
+precision highp float;
+layout(location = 0) in vec4 rect;
+layout(location = 1) in vec4 uv;
+layout(location = 2) in vec4 startColor;
+layout(location = 3) in vec4 endColor;
+layout(location = 4) in vec4 params;
+uniform vec2 viewport;
+uniform float shift;
+out vec2 local;
+out vec2 texel;
+flat out vec2 extent;
+flat out vec4 firstColor;
+flat out vec4 lastColor;
+flat out vec4 effect;
+void main() {
+    vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    float pad = params.y * 3.0;
+    local = corner * (rect.zw + 2.0 * pad) - pad;
+    vec2 point = rect.xy + local + vec2(shift, 0.0);
+    gl_Position = vec4(point / viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
+    extent = rect.zw;
+    texel = uv.xy + uv.zw * corner;
+    firstColor = startColor;
+    lastColor = endColor;
+    effect = params;
+}

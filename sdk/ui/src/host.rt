@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Wire format private to the SDK and its host. Session bytes are never a snapshot.
 use crate::{Application, Event, Reader, Reply, Screen, Writer};
+use crate::gesture::Gesture;
 use crate::screen::{Bindings, CHANGE, DATE, PRESS, SUBMIT, TOGGLE};
 
 const OPEN: u64 = 0;
@@ -19,6 +20,7 @@ struct Session<A: Application> {
     app: A,
     bindings: Bindings<A::Message>,
     viewport: u32,
+    gesture: Gesture,
 }
 
 fn load<A: Application>(bytes: &[u8]) -> Option<A> {
@@ -59,11 +61,16 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
             flags = RESET_DRAFTS;
             A::init()
         };
-        unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport: token }); }
+        unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport: token, gesture: Gesture::new() }); }
         *live = 1;
     }
     if *live == 0 { return 0; }
     let session = unsafe { &mut *ptr };
+    if (10..=13).contains(&op) {
+        let x = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let y = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        return session.gesture.step(op, x, y, token, value);
+    }
     if op == SAVE || op == STORE {
         let mut out = Writer::new(bytes);
         out.word(A::VERSION);
