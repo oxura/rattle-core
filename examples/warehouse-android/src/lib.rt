@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+use inventory::{Stock, try_post};
+use ui::Screen;
+
+const SHIP: u32 = 1;
+const RESET: u32 = 2;
+const OPENING: u64 = 4 | (8 << 8) | (10 << 16);
+const INVALID: u64 = 1 << 56;
+const EXCESS: u64 = 2 << 56;
+const OVERFLOW: u64 = 3 << 56;
+
+// Saved state: free, held, sent, a four-byte log, and one status byte.
+// A batch starts with eight held units: at most eight successful orders,
+// each representable in a nibble. No platform-specific serialization.
+pub fn update(saved: u64, action: u32, quantity: u32) -> u64 {
+    if saved == 0 || action == RESET { return OPENING; }
+    if action != SHIP { return saved; }
+    let state = saved & 0x00ff_ffff_ffff_ffff;
+    if quantity == 0 || quantity > 255 { return state | INVALID; }
+    let before = Stock { free: state as u8, held: (state >> 8) as u8, sent: (state >> 16) as u8 };
+    let after = try_post(before, quantity as u8);
+    if after.held == before.held {
+        return state | if quantity > before.held as u32 { EXCESS } else { OVERFLOW };
+    }
+    let log = ((state >> 24) << 4) as u32 | quantity;
+    (after.free as u64) | ((after.held as u64) << 8) | ((after.sent as u64) << 16) | ((log as u64) << 24)
+}
+
+pub fn view(ui: &mut Screen, state: u64) {
+    let held = (state >> 8) as u8 as u32;
+    let sent = (state >> 16) as u8 as u32;
+    ui.title("Warehouse");
+    ui.metric("On hold", held);
+    ui.metric("Shipped", sent);
+    ui.metric("Free", state as u8 as u32);
+    ui.progress(sent * 100 / (sent + held).max(1), 220);
+    ui.number_input(SHIP, "Quantity to ship");
+    match state >> 56 {
+        1 => ui.error("Enter a quantity from 1 to 255."),
+        2 => {
+            ui.error("Only ");
+            ui.digits(held);
+            ui.append(" on hold. Nothing shipped.");
+        }
+        3 => ui.error("Shipment total would exceed 255. Nothing shipped."),
+        _ => { ui.error(""); ui.clear_input(); }
+    }
+    ui.button(SHIP, "Ship");
+    ui.secondary(RESET, "Reset batch");
+    ui.heading("Shipments");
+    let mut log = (state >> 24) as u32;
+    ui.text(if log == 0 { "No shipments in this batch." } else { "" });
+    let mut remaining = held;
+    while log != 0 {
+        let qty = log & 15;
+        ui.digits(qty);
+        ui.append(" shipped · ");
+        ui.digits(remaining);
+        ui.append(" on hold");
+        remaining += qty;
+        log >>= 4;
+        if log != 0 { ui.append("\n"); }
+    }
+}

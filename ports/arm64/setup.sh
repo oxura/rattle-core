@@ -31,6 +31,10 @@ fi
 mkdir "$work/src" "$work/gen"
 tar --no-same-owner -xf "$tarball" -C "$work/src"
 patch --batch --fuzz=0 --quiet -d "$work/src" -p1 < ports/arm64/vtable.patch
+# Keep the emitter's internal buffers private. Add our output mode only in this build.
+backend=$work/src/rattle/compiler/backend/arm64/src
+cp ports/arm64/src/scalar.rt "$backend/"
+printf '\n// Modified by rattle-lsp contributors: freestanding C entry.\npub mod scalar;\n' >> "$backend/lib.rt"
 # Overlay an empty build directory. Never consume or mutate a live bootstrap.
 bwrap --unshare-all --die-with-parent --new-session --clearenv --proc /proc --dev /dev --tmpfs /tmp \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \

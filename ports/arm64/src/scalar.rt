@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A freestanding AAPCS64 entry point. Linked into the pinned emitter by setup.sh.
+//! Only direct calls and immutable data. No process entry, TLS or OS.
+
+use crate::buf::{CodeBuf, FixupKind, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
+use crate::data::{Interner, encode_static};
+use crate::emit;
+use base::ItemId;
+use codegen::Unit;
+use layout::{ItemMap, Types};
+use limits::CompilationConfig;
+use mir::{Declaration, Entry, IntTy, PackedFunction, Ty};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+// AAPCS64 and the emitter agree on x0..x3 and the scalar result. Set a
+// 64 KiB stack budget in x28. x27 is added to materialized addresses: use
+// zero since ADRP + ADD gives absolute addresses. Android reserves x18.
+const ENTRY: &str = "\
+.text
+.p2align 2
+.global rattle_entry
+.hidden rattle_entry
+.type rattle_entry, %function
+rattle_entry:
+    hint #34
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    stp x27, x28, [sp, #16]
+    mov x27, xzr
+    sub x28, sp, #16, lsl #12
+    bl .Lfn0
+    ldp x27, x28, [sp, #16]
+    ldp x29, x30, [sp], #32
+    ret
+.size rattle_entry, .-rattle_entry
+.Ltrap:
+    brk #1
+";
+
+#[partial]
+fn append(out: &mut String, code: &CodeBuf) -> Result<(), String> {
+    let mut next = 0usize;
+    let mut skip = false;
+    for (index, &word) in code.words.iter().enumerate() {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if let Some(fix) = code.fixups.get(next) && fix.word_idx == index {
+            next = next.wrapping_add(1);
+            let link = match fix.kind {
+                FixupKind::Branch { link } => link,
+                FixupKind::U32Offset { rd, addend } => {
+                    if fix.target.kind != KIND_STATIC {
+                        return Err(String::from("scalar: expected immutable data"));
+                    }
+                    // Preserve the two instruction slots and all local branch distances.
+                    let id = fix.target.id;
+                    write!(out, "    adrp x{rd}, .Ld{id}+{addend}\n    add x{rd}, x{rd}, :lo12:.Ld{id}+{addend}\n")
+                        .map_err(|_| String::from("scalar: cannot write data address"))?;
+                    skip = true;
+                    continue;
+                }
+            };
+            match fix.target.kind {
+                KIND_FUNCTION => {
+                    let op = if link { "bl" } else { "b" };
+                    write!(out, "    {op} .Lfn{}\n", fix.target.id)
+                }
+                KIND_SYSCALL if link => write!(out, "    bl .Lsys{}\n", fix.target.id),
+                KIND_RUNTIME if !link && matches!(fix.target.id, RT_OVERFLOW | RT_PANIC) => {
+                    write!(out, "    b .Ltrap\n")
+                }
+                _ => return Err(String::from("scalar: runtime or system call is unsupported")),
+            }.map_err(|_| String::from("scalar: cannot write branch"))?;
+        } else {
+            // Indirect calls have no symbolic fixup and would escape the closed call graph.
+            if (word & 0xffff_fc1f) == 0xd63f_0000 {
+                return Err(String::from("scalar: indirect call is unsupported"));
+            }
+            write!(out, "    .inst {word}\n").map_err(|_| String::from("scalar: cannot write code"))?;
+        }
+    }
+    if skip || next != code.fixups.len() {
+        return Err(String::from("scalar: unresolved branch"));
+    }
+    Ok(())
+}
+
+#[partial]
+pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Result<String, String> {
+    let mut items = ItemMap::new(limits);
+    let mut functions: HashMap<u64, &PackedFunction> = HashMap::new();
+    let mut statics = HashMap::new();
+    for unit in crates {
+        for f in unit.functions() {
+            functions.insert(f.id().to_bits(), f.item());
+        }
+        for d in unit.declarations() {
+            let decl = d.item().get();
+            items.insert(d.id(), &decl);
+            if matches!(decl, Declaration::Static(_)) {
+                statics.insert(d.id().to_bits(), d.item());
+            }
+        }
+    }
+    let id = ItemId::root(name).child("rattle_entry");
+    let Some(&entry) = functions.get(&id.to_bits()) else {
+        return Err(format!("scalar: missing {name}::rattle_entry"));
+    };
+    let f = entry.get();
+    let mut params = f.parameters.clone();
+    if f.generics.parameter_count != 0 || !matches!(f.entry, Entry::Start)
+        || f.result != Ty::Int(IntTy::U64) || f.parameters.len() != 4
+        || params.next() != Some(Ty::RawPointer) || params.next() != Some(Ty::Int(IntTy::U64))
+        || params.next() != Some(Ty::Int(IntTy::U32)) || params.next() != Some(Ty::Int(IntTy::U32))
+    {
+        return Err(String::from("scalar: expected fn rattle_entry(*mut u8, u64, u32, u32) -> u64"));
+    }
+    let mut types = Types::new(&items);
+    let mut interner = Interner::new();
+    interner.intern_callee(id, Vec::new());
+    let mut out = String::from(ENTRY);
+    let foreign = HashMap::new();
+    let mut index = 0usize;
+    while let Some(key) = interner.worklist.get(index).copied() {
+        index = index.wrapping_add(1);
+        if key.kind == KIND_SYSCALL {
+            let Some(call) = interner.syscalls.get(key.id as usize) else {
+                return Err(String::from("scalar: missing system call"));
+            };
+            // Core's checked operators report a panic before aborting. Use
+            // the platform libc instead of the standalone Linux syscall ABI.
+            if call.as_str() != "report" {
+                return Err(format!("scalar: unsupported system call `{call}`"));
+            }
+            write!(out, ".Lsys{}:\n    mov x2, x1\n    mov x1, x0\n    mov w0, #2\n    b write\n", key.id)
+                .map_err(|_| String::from("scalar: cannot write report adapter"))?;
+            continue;
+        }
+        if key.kind == KIND_STATIC {
+            let Some(&packed) = statics.get(&key.id) else {
+                return Err(String::from("scalar: missing static"));
+            };
+            let Declaration::Static(st) = packed.get() else {
+                return Err(String::from("scalar: not a static"));
+            };
+            let data = encode_static(&mut types, &st, &mut interner)?;
+            if data.writable || !data.relocs.is_empty() {
+                return Err(String::from("scalar: mutable or relocated static is unsupported"));
+            }
+            write!(out, ".pushsection .rodata\n.balign {}\n.Ld{}:\n", data.align, key.id)
+                .map_err(|_| String::from("scalar: cannot write data label"))?;
+            for byte in data.bytes {
+                write!(out, ".byte {byte}\n").map_err(|_| String::from("scalar: cannot write data"))?;
+            }
+            out.push_str(".popsection\n");
+            continue;
+        }
+        if key.kind != KIND_FUNCTION {
+            return Err(String::from("scalar: expected only functions in the call graph"));
+        }
+        let Some(callee) = interner.callees.get(key.id as usize).cloned() else {
+            return Err(String::from("scalar: missing callee"));
+        };
+        let Some(&packed) = functions.get(&callee.id.to_bits()) else {
+            return Err(String::from("scalar: missing function body"));
+        };
+        let code = emit::compile_function(&mut types, &packed.get(), &callee.args,
+                                          &mut interner, &foreign, true, true)?;
+        write!(out, ".Lfn{}:\n", key.id).map_err(|_| String::from("scalar: cannot write label"))?;
+        append(&mut out, &code)?;
+    }
+    Ok(out)
+}

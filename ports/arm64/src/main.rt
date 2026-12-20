@@ -28,11 +28,12 @@ fn unit(bodies: Bodies) -> Result<Unit, String> {
 
 fn link(args: &[String]) -> Result<(), String> {
     if args.len() < 5 {
-        return Err("usage: arm64-link aarch64-linux|arm64-macos CRATE OUTPUT BODIES...".to_string());
+        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar CRATE OUTPUT BODIES...".to_string());
     }
     let os = match args[1].as_str() {
-        "aarch64-linux" => Arm64Os::Linux,
-        "arm64-macos" => Arm64Os::Macos,
+        "aarch64-linux" => Some(Arm64Os::Linux),
+        "arm64-macos" => Some(Arm64Os::Macos),
+        "aarch64-scalar" => None,
         other => return Err(format!("unsupported target `{other}`")),
     };
     let limits = CompilationConfig::default();
@@ -45,6 +46,10 @@ fn link(args: &[String]) -> Result<(), String> {
     }
     steps::check_versions(&versions)?;
     steps::check_ids(&units, &args[2])?;
+    let Some(os) = os else {
+        let assembly = arm64_macos::scalar::assembly(&units, &args[2], limits)?;
+        return disk::write(&args[3], assembly.as_bytes());
+    };
     let bytes = compile_program_for(os, &units, &args[2], None, limits)?;
     disk::write_executable(&args[3], &Rope::from_vec(bytes))
 }

@@ -38,6 +38,8 @@ The [warehouse desktop experiment](warehouse.md#run-the-interactive-example) exe
 
 The [ARM64 experiment](platforms.md#experimental-arm64-builds) cross-builds the warehouse logic, headless renderer and server. It also tests an ARM64-hosted compiler subset against the cross-build. QEMU covers Linux user mode; Apple Silicon execution, real hardware and a full toolchain bootstrap are separate gates.
 
+The [Android experiment](platforms.md#android-apps-experimental) separates Rattle application code from the reusable Android platform host. Measure release-mode interaction latency and frame deadlines on the same physical device before comparing native and ART execution. A cross-build or an emulator run is not hardware evidence.
+
 ## 3. Unify project builds
 
 Give the compiler, LSP, CLI and MCP the same project roots, dependency graph, target settings and SDK identity. Make creating, running, testing, verifying and packaging an application possible without hand-editing compiler build rules. Measure incremental builds against clean builds and compare their outputs before reusing more work.

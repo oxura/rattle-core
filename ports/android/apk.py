@@ -1,0 +1,166 @@
+#!/usr/bin/env -S python3 -E -s -S -B
+# SPDX-License-Identifier: Apache-2.0
+"""Build a local arm64-v8a test APK. No network, Gradle, installation or release keys."""
+
+import argparse
+import fcntl
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile, ZipInfo
+
+PORT = Path(__file__).resolve().parent
+ROOT = PORT.parents[1]
+OUT = ROOT / 'build/android'
+SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'Android/Sdk')).resolve()
+TOOLS = SDK / 'build-tools/36.0.0'
+NDK = SDK / 'ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin'
+ANDROID = SDK / 'platforms/android-36/android.jar'
+sys.path.insert(0, str(ROOT / 'ports/arm64'))
+import build as arm64
+
+
+def run(*command):
+    subprocess.run(command, check=True)
+
+
+def native(work, project, probe):
+    dev = arm64.dev
+    ui = dev._label('//ports/android:ui')
+    standalone = project if project.is_file() else None
+    if standalone:
+        app = dev.Target('', 'app')
+        units = list(arm64.sources(ROOT, str(ui), False, scalar=True))
+        units.append((app, '/standalone.rt', [dev.CORE, ui]))
+    else:
+        app = dev.Target(project.relative_to(ROOT).as_posix(), 'app')
+        units = list(arm64.sources(ROOT, str(app), False, scalar=True))
+        if ui not in units[-1][2]:
+            raise ValueError(f'{app} must depend on {ui}')
+    units.append((dev.Target('', 'android_entry'), '/src/ports/android/src/entry.rt', [dev.CORE, ui, app]))
+    asm = arm64.build(ROOT, units, 'aarch64-scalar', work, source_file=standalone).rename(work / 'app.s')
+    cc = NDK / 'aarch64-linux-android26-clang'
+    objects = [work / 'app.o', work / 'bridge.o']
+    run(cc, '-c', asm, '-o', objects[0])
+    run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden',
+        '-c', PORT / 'bridge.c', '-o', objects[1])
+    lib = work / 'librattle.so'
+    run(cc, '-shared', '-Wl,-soname,librattle.so,-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
+        '-Wl,--build-id=sha1', '-s', *objects, '-o', lib)
+    if probe:
+        test = work / 'probe'
+        run(cc, '-O2', '-nostdlib', '-static', '-fno-stack-protector', '-Wl,-e,_start',
+            probe, *objects, '-o', test)
+        subprocess.run(arm64.dev.SANDBOX + ['--ro-bind', shutil.which('qemu-aarch64-static'), '/qemu',
+                       '--ro-bind', test, '/test', '/qemu', '-cpu', 'cortex-a53', '/test'], check=True, timeout=20)
+        print(f'Passed: {probe} with the APK native objects')
+    return lib
+
+
+def runtime_dex(work, resources):
+    # Rattle code is always rebuilt. Cache just the platform classes, including
+    # the generated resource IDs. A corrupt or stale local cache is a miss.
+    source = PORT / 'src/RattleActivity.java'
+    compiler = shutil.which('javac')
+    if not compiler:
+        raise ValueError('install a JDK and put javac on PATH')
+    javac = Path(compiler).resolve()
+    digest = hashlib.sha256()
+    for path in (Path(__file__), source, resources, ANDROID, TOOLS / 'd8', TOOLS / 'lib/d8.jar',
+                 javac, javac.parents[1] / 'release'):
+        with path.open('rb') as file:
+            digest.update(hashlib.file_digest(file, 'sha256').digest())
+    key = digest.digest()
+    cache = OUT / 'runtime.cache'
+    if cache.is_file():
+        with cache.open('rb') as file:
+            if file.read(32) == key:
+                checksum = file.read(32)
+                data = file.read()
+                if checksum == hashlib.sha256(data).digest():
+                    return data
+
+    classes = work / 'classes'
+    classes.mkdir()
+    run(javac, '--release', '11', '-encoding', 'UTF-8', '-classpath', ANDROID, '-d', classes, source, resources)
+    run(TOOLS / 'd8', '--release', '--lib', ANDROID, '--min-api', '26', '--output', work,
+        *sorted(classes.rglob('*.class')))
+    data = (work / 'classes.dex').read_bytes()
+    with (work / cache.name).open('wb') as file:
+        file.write(key)
+        file.write(hashlib.sha256(data).digest())
+        file.write(data)
+    (work / cache.name).replace(cache)
+    return data
+
+
+def package(work, lib, name, package_id):
+    res, gen = work / 'resources.zip', work / 'gen'
+    gen.mkdir()
+    unsigned, aligned = work / 'unsigned.apk', work / 'aligned.apk'
+    manifest = work / 'AndroidManifest.xml'
+    manifest.write_text((PORT / manifest.name).read_text().replace('@string/app_name', name.title()))
+    run(TOOLS / 'aapt2', 'compile', '--dir', PORT / 'res', '-o', res)
+    run(TOOLS / 'aapt2', 'link', '-I', ANDROID, '--manifest', manifest,
+        '--rename-manifest-package', package_id, '--custom-package', 'org.oxura.rattle',
+        '--java', gen, '-o', unsigned, res)
+    dex = runtime_dex(work, gen / 'org/oxura/rattle/R.java')
+    with ZipFile(unsigned, 'a') as archive:
+        archive.writestr(ZipInfo('classes.dex'), dex)
+        archive.writestr(ZipInfo('lib/arm64-v8a/librattle.so'), lib.read_bytes())
+    run(TOOLS / 'zipalign', '-P', '16', '4', unsigned, aligned)
+
+    # A throwaway developer identity, never the user's Android or release keystore.
+    key = OUT / 'debug.p12'
+    if not key.exists():
+        run('keytool', '-genkeypair', '-keystore', work / key.name, '-storetype', 'PKCS12',
+            '-alias', 'debug', '-storepass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
+            '-dname', 'CN=Rattle local debug', '-validity', '3650')
+        (work / key.name).replace(key)
+    apk = work / (name + '.apk')
+    run(TOOLS / 'apksigner', 'sign', '--ks', key, '--ks-pass', 'pass:android',
+        '--v4-signing-enabled', 'false', '--out', apk, aligned)
+    run(TOOLS / 'apksigner', 'verify', '--verbose', apk)
+    run(TOOLS / 'zipalign', '-c', '-P', '16', '4', apk)
+    result = apk.replace(OUT / apk.name)
+    print(hashlib.sha256(result.read_bytes()).hexdigest(), result)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('project', type=Path, help='single .rt file or application directory in this checkout')
+    parser.add_argument('--probe', type=Path, help='also link a freestanding C test and run it under QEMU')
+    args = parser.parse_args()
+    project = args.project.resolve()
+    if project.is_file() and project.suffix == '.rt':
+        name = project.stem
+    elif project.is_dir() and project.is_relative_to(ROOT):
+        name = project.name.removesuffix('-android')
+    else:
+        parser.error('expected a .rt file or project directory in this checkout')
+    if not re.fullmatch('[a-z][a-z0-9_]*', name):
+        parser.error('name must match [a-z][a-z0-9_]*')
+    if args.probe and not shutil.which('qemu-aarch64-static'):
+        parser.error('install qemu-aarch64-static to run the probe')
+    for path in (ANDROID, TOOLS / 'aapt2', NDK / 'aarch64-linux-android26-clang'):
+        if not path.is_file():
+            parser.error(f'missing {path}; check ANDROID_HOME and the Android SDK packages')
+    if not (arm64.OUT / 'arm64-link').is_file():
+        parser.error('run ./ports/arm64/setup.sh first')
+    os.umask(0o077)
+    OUT.mkdir(parents=True, exist_ok=True)
+    try:
+        with (OUT / '.lock').open('w') as lock, TemporaryDirectory(dir=OUT) as folder:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            stage = Path(folder)
+            lib = native(stage, project, args.probe)
+            package(stage, lib, name, 'org.oxura.rattle.' + name)
+    except subprocess.CalledProcessError as error:
+        sys.exit(f'Android build failed at {Path(error.cmd[0]).name} (exit {error.returncode})')
+    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+        sys.exit(f'Android build failed: {error}')

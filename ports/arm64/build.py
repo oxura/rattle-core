@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / 'lsp'))
 import dev
 
 
-def sources(workspace, target, server):
+def sources(workspace, target, server, *, scalar=False):
     if server:
         graph = dev.crates(dev.UPSTREAM, dev.DIRECT)
         for label, crate in graph.items():
@@ -25,7 +25,9 @@ def sources(workspace, target, server):
     else:
         selected = dev._label(target)
         graph = dev.crates(workspace, [selected])
-        if not graph[selected].binary:
+        if scalar and graph[selected].binary:
+            raise ValueError(f'{selected}: scalar export requires a library')
+        if not scalar and not graph[selected].binary:
             raise ValueError(f'{selected} is not a program')
         for label, crate in graph.items():
             if crate.proof_unsupported:
@@ -34,10 +36,12 @@ def sources(workspace, target, server):
             yield label, f'/src/{crate.root}', crate.deps
 
 
-def build(workspace, units, platform, folder, *, hosted=False):
+def build(workspace, units, platform, folder, *, hosted=False, source_file=None):
     # The ARM64 host needs only the SDK libraries, not the x86-64 SDK tools.
     box = dev.SANDBOX + ['--ro-bind', workspace, '/src', '--ro-bind', dev.SDK / 'lib', '/sdk/lib',
                          '--ro-bind', OUT / 'listings.rt', '/listings.rt', '--bind', folder, '/work', '--chdir', '/work']
+    if source_file is not None:
+        box.extend(['--ro-bind', source_file, '/standalone.rt'])
     frontend, linker = dev.SDK / 'bin/rattle', OUT / 'arm64-link'
     emulator = []
     if hosted:
@@ -80,14 +84,17 @@ def main():
     source.add_argument('--server', action='store_true', help='compile this checkout’s semantic server')
     parser.add_argument('--workspace', type=Path, default=Path.cwd())
     parser.add_argument('--hosted', action='store_true', help='run both compiler steps and linker on Linux ARM64')
-    parser.add_argument('--platform', choices=['aarch64-linux', 'arm64-macos'], default='aarch64-linux')
+    parser.add_argument('--platform', choices=['aarch64-linux', 'arm64-macos', 'aarch64-scalar'], default='aarch64-linux')
     args = parser.parse_args()
+    scalar = args.platform == 'aarch64-scalar'
+    if scalar and args.server:
+        parser.error('scalar export requires --target')
     if not (OUT / ('host/arm64-link' if args.hosted else 'arm64-link')).is_file():
         parser.error('run ports/arm64/setup.sh first')
     root = ROOT if args.server else args.workspace.resolve()
     try:
-        units = list(sources(root, args.target, args.server))
-        output = OUT / args.platform / units[-1][0].name
+        units = list(sources(root, args.target, args.server, scalar=scalar))
+        output = OUT / args.platform / (units[-1][0].name + ('.s' if scalar else ''))
         output.parent.mkdir(exist_ok=True)
         with TemporaryDirectory(dir=OUT) as folder:
             build(root, units, args.platform, folder, hosted=args.hosted).replace(output)

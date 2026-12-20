@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A retained Android view tree, described once per event. No heap or JNI calls here.
+#![dialect(Rust)]
+
+const CAPACITY: usize = 4096;
+
+pub struct Screen {
+    data: *mut u8,
+    cursor: usize,
+    length_at: usize,
+}
+
+impl Screen {
+    // The host owns CAPACITY writable bytes for the duration of the call.
+    pub unsafe fn new(data: *mut u8) -> Self {
+        Self { data, cursor: 0, length_at: 0 }
+    }
+
+    fn byte(&mut self, value: u8) {
+        if self.cursor < CAPACITY {
+            unsafe { self.data.add(self.cursor).write(value); }
+            self.cursor += 1;
+        }
+    }
+
+    fn close(&mut self) {
+        if self.length_at != 0 && self.cursor < CAPACITY {
+            let n = self.cursor - self.length_at - 2;
+            unsafe {
+                self.data.add(self.length_at).write(n as u8);
+                self.data.add(self.length_at + 1).write((n >> 8) as u8);
+            }
+        }
+    }
+
+    fn widget(&mut self, kind: u8, arg: u32, label: &str) {
+        self.close();
+        self.byte(kind);
+        self.byte(arg as u8);
+        self.byte((arg >> 8) as u8);
+        self.byte((arg >> 16) as u8);
+        self.byte((arg >> 24) as u8);
+        self.length_at = self.cursor;
+        self.byte(0);
+        self.byte(0);
+        self.append(label);
+    }
+
+    pub fn append(&mut self, text: &str) {
+        let n = text.len();
+        if n >= CAPACITY - self.cursor {
+            self.cursor = CAPACITY;
+        } else if n != 0 {
+            // The private output buffer never aliases a label provided by the app.
+            unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), self.data.add(self.cursor), n); }
+            self.cursor += n;
+        }
+    }
+
+    pub fn digits(&mut self, value: u32) {
+        if value >= 10 { self.digits(value / 10); }
+        self.byte(48 + (value % 10) as u8);
+    }
+
+    pub fn title(&mut self, label: &str) { self.widget(1, 0, label); }
+    pub fn heading(&mut self, label: &str) { self.widget(2, 0, label); }
+    pub fn text(&mut self, label: &str) { self.widget(3, 0, label); }
+    pub fn error(&mut self, label: &str) { self.widget(4, 0, label); }
+    pub fn metric(&mut self, label: &str, value: u32) { self.widget(5, value, label); }
+    pub fn progress(&mut self, percent: u32, millis: u16) {
+        self.widget(6, percent.min(100) | ((millis as u32) << 16), "");
+    }
+    pub fn number_input(&mut self, action: u32, label: &str) { self.widget(7, action, label); }
+    pub fn button(&mut self, action: u32, label: &str) { self.widget(8, action, label); }
+    pub fn secondary(&mut self, action: u32, label: &str) { self.widget(9, action, label); }
+    pub fn clear_input(&mut self) { self.widget(10, 0, ""); }
+
+    pub fn finish(mut self) {
+        self.close();
+        if self.cursor == CAPACITY {
+            // Never present a partial screen.
+            unsafe { self.data.write(255); }
+        } else {
+            self.byte(0);
+        }
+    }
+}

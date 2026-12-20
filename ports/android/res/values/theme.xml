@@ -1,0 +1,13 @@
+<resources>
+    <item name="progress_animation" type="id" />
+    <style name="Rattle" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">@color/accent</item>
+        <item name="android:colorPrimaryDark">#132E38</item>
+        <item name="android:windowBackground">#FAFCFB</item>
+    </style>
+    <color name="accent">#08775E</color>
+    <color name="onAccent">#FFFFFF</color>
+    <color name="ink">#132E38</color>
+    <color name="muted">#4C6270</color>
+    <color name="error">#AF2B22</color>
+</resources>

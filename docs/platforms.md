@@ -77,6 +77,28 @@ The [frontend adapter](../ports/arm64/src/frontend.rt) uses upstream's argument 
 - `./ports/arm64/build.py --server --platform arm64-macos` emits a Mach-O executable under `build/arm64/arm64-macos/`. This tests encoding only, not execution, code signing acceptance or a macOS sandbox. Neither format is an Android shared library.
 - Optional comparison: build [roscopeco's translator](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos/rattle-arm64) with `cargo build --frozen` in that directory, then pass `--llvm /absolute/path/to/target/debug/rattle-arm64` to `test.py` with Clang and `ld.lld` installed. Both generators consume the same inventory and test bodies. The LLVM test compiles a Darwin object, then retargets the freestanding calculation to Linux with only an exit instruction sequence. It does not run the Darwin runtime or supply a general Linux LLVM backend.
 
+## Android apps (experimental)
+
+Application code lives in Rattle, including the screen, messages, state transitions and animation durations. See [the counter](../examples/counter.rt) and [the warehouse](../examples/warehouse-android/src/lib.rt). Both use the same Android host. The APK is **not** free of platform code: a shared Java activity owns the Android lifecycle, native widgets, accessibility, IME and animation scheduling. A small JNI adapter calls Rattle once per action, not per widget or animation frame.
+
+On the [ARM64 build host](#experimental-arm64-builds), install JDK 17 or newer with `javac` and `keytool`. Set `ANDROID_HOME` (default `$HOME/Android/Sdk`) with SDK platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Run `./ports/arm64/setup.sh` after updating the emitter. No Gradle project or Android Studio is required.
+
+```sh
+./ports/android/apk.py examples/counter.rt
+./ports/android/apk.py examples/warehouse-android
+adb install -r build/android/warehouse.apk
+```
+
+These are local `arm64-v8a` test packages for API 26 or later. The package ID is `org.oxura.rattle.<name>` using the directory basename without `-android`. Use distinct names. The builder signs with a local, disposable `build/android/debug.p12` key and checks the APK signature and 16 KiB alignment. Do not distribute this key or use it to sign releases. A different key requires uninstalling the previous test package first, which removes its data.
+
+To write another app, copy `examples/counter.rt` to `demo.rt` and run `./ports/android/apk.py demo.rt`. Single files get `core` and `ui` automatically. For more dependencies use an `app` library in the checkout as in the [warehouse project](../examples/warehouse-android/BUILD.bazel). Only the shared Android runtime DEX is cached; changing the Rattle file always rebuilds the native library.
+
+`update(saved, action, value)` returns a `u64` model. Action zero opens or restores the screen; choose nonzero action IDs for controls. The numeric input supplies a nonnegative signed 32-bit value or `u32::MAX` for empty or invalid input. `view` describes a fixed sequence of [widgets](../ports/android/src/lib.rt). Keep widget kinds and action IDs stable. Text, values, errors and progress can change. The host retains the view tree and saves the model on activity recreation. This is not durable storage.
+
+The current subset is one screen, one optional numeric field, a 4096-byte command buffer and a 64 KiB native stack budget. Use trusted apps only. The [emitter](../ports/arm64/src/scalar.rt) accepts a fixed scalar ABI, direct calls and immutable bytes. It excludes the Linux runtime, allocation, writable globals, TLS and general FFI. An abort can terminate the process. No proof covers the ARM64 emitter, JNI, UI or APK.
+
+For a device-independent warehouse check, add `--probe ports/android/tests/warehouse.c` to the build. This runs the APK's native objects against valid, rejected and overflowing shipments under QEMU, not Android. On Android ship 3 from the initial 8 held and 10 shipped. Expect 5 held and 13 shipped. Try 6 next: the totals and log must not change. Rotate and reset the batch.
+
 ## WebAssembly
 
 There is no upstream Wasm backend or matching SDK. [WASI](https://wasi.dev/) does not run an x86-64 ELF file. Even with a new code generator, a port would need runtime and filesystem adapters, an isolation design and a separate decision about proof targets. A browser could be a client of a Linux deployment, but this project supplies neither a browser engine nor a public network endpoint.

@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+use ui::Screen;
+
+pub fn update(count: u64, action: u32, _value: u32) -> u64 {
+    match action {
+        1 => (count + 1).min(10),
+        2 => 0,
+        _ => count,
+    }
+}
+
+pub fn view(ui: &mut Screen, count: u64) {
+    ui.title("Practice");
+    ui.metric("Repetitions", count as u32);
+    ui.progress(count as u32 * 10, 160);
+    ui.text(if count == 10 { "Set complete." } else { "Complete ten repetitions." });
+    ui.button(1, "Add one");
+    ui.secondary(2, "Start over");
+}

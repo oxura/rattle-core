@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+// One boundary crossing per action. An absent output buffer runs just the
+// reducer, so the exact same native path can be exercised without a window.
+pub unsafe fn rattle_entry(output: *mut u8, saved: u64, action: u32, value: u32) -> u64 {
+    let state = app::update(saved, action, value);
+    if !output.is_null() {
+        let mut screen = unsafe { ui::Screen::new(output) };
+        app::view(&mut screen, state);
+        screen.finish();
+    }
+    state
+}
