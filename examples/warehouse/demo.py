@@ -201,7 +201,7 @@ def run(call, verify):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--verify', action='store_true', help='show failed goals and require a MIR verdict')
-    parser.add_argument('--server', default=ROOT.parents[1] / 'lsp/dev.py', help='launcher path (default: checkout lsp/dev.py)')
+    parser.add_argument('--server', default=ROOT.parent.parent / 'lsp/dev.py', help='launcher path (default: checkout lsp/dev.py)')
     args = parser.parse_args()
     try:
         with subprocess.Popen([args.server, '--workspace', ROOT, 'mcp'], stdin=subprocess.PIPE,

@@ -86,6 +86,21 @@ The default location is `${XDG_CACHE_HOME:-$HOME/.cache}/rattle-lsp/proof-3237c1
 
 With the build toolchain already installed, `./lsp/setup-proof.sh /path/to/checked.tar.gz` prepares a checkout offline. To use the exact upstream source archive instead of the in-tree logic, pass `source.tar.gz` before `checked.tar.gz`. The same hashes apply offline.
 
+### Build proof inputs locally
+
+After the [compiler and SDK build](#build-the-sdk-locally), use the version of Bazel specified by [Rattle](../language/rattle/.bazelversion). Bazel may need the network to fetch its dependencies. From the repository root:
+
+```sh
+(cd language/rattle && bazel build --define checked=off //bazel:checked_linux_logic //library/std)
+export RATTLE_PROOF_DIR="$PWD/lsp/.toolchain/local-proof"
+./lsp/setup-proof.sh --local language/rattle/bazel-bin
+python3 examples/warehouse/demo.py --verify
+```
+
+`checked=off` disables reuse of prechecked release results, not checking. The local installer needs a **new** proof directory. It copies the compiler, Linux logic, contracts and theorems without downloading anything and checks the same compiler, SDK and environment digests as the archive installer. A mismatch blocks installation; building a different compiler does not authorize a new proof environment.
+
+Keep `RATTLE_PROOF_DIR` set when launching either the checkout or the installed server. The installed server can use this directory offline, without the checkout or Bazel. Run `rattle-lsp setup-proof` with that variable set to validate it.
+
 ## Supply chain
 
 All components target [anthropics/rattle at 3237c1496bb7566637d2bacf51c67d8c984d4e56](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56). There is no compatibility promise for other revisions. Upstream publishes source. The two binary distributors below are independent third parties.
@@ -101,7 +116,17 @@ All components target [anthropics/rattle at 3237c1496bb7566637d2bacf51c67d8c984d
 
 ## Rebuild the release
 
-From a fresh checkout, run `./lsp/setup.sh`, `./lsp/dev.py build` and `bash lsp/tools/package.sh`. For the original v0.1.0 layout, follow the [tagged instructions](https://github.com/oxura/rattle-lsp/blob/v0.1.0/docs/installation.md). The three outputs go to `dist/`. Packaging reads interfaces and notices directly from the checksum-pinned SDK archive, not a local SDK, and normalizes archive order, timestamps, ownership, permissions and the gzip header. Compare `SHA256SUMS` across independent builds. This procedure does not reproduce the third-party compiler bootstrap.
+From a fresh checkout, run `./lsp/setup.sh`, `./lsp/dev.py build` and `bash lsp/tools/package.sh` to package from the pinned SDK archive. For the original v0.1.0 layout, follow the [tagged instructions](https://github.com/oxura/rattle-lsp/blob/v0.1.0/docs/installation.md).
+
+Alternatively, after building the local SDK and server, generate the license bundle with the Rust toolchain used for the bootstrap. This requires Rust's documentation component and network access for any missing crate sources. The packaging step itself is offline:
+
+```sh
+(cd language/antt && rustup component add rust-docs)
+./language/rattle/bootstrap/notices.sh
+bash lsp/tools/package.sh --local
+```
+
+Both paths require the same normalized digest of all fourteen SDK interfaces and layouts plus the complete notice bundle. The installer, archive and `SHA256SUMS` go to `dist/`. Compare `SHA256SUMS` across builds. Matching packages do not establish that the compiler was independently bootstrapped.
 
 ## Redistribution
 

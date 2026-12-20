@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # A checkout supplies its own logic sources. The installed package needs the archive.
 set -euo pipefail
-[[ $# -le 2 ]] || { echo "usage: $0 [[source.tar.gz] checked.tar.gz]" >&2; exit 2; }
+usage() { echo "usage: $0 [[source.tar.gz] checked.tar.gz | --local BAZEL_BIN]" >&2; exit 2; }
+[[ $# -le 2 ]] || usage
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=tools/inputs.sh
 source "$repo/tools/inputs.sh"
@@ -9,19 +10,28 @@ check_host
 ready=${RATTLE_PROOF_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/rattle-lsp/proof-3237c14}
 [[ $ready == /* ]] || { echo 'RATTLE_PROOF_DIR must be absolute' >&2; exit 2; }
 
+compiler=$repo/.toolchain/rattle/bin/rattle
 source_archive=
 checked=
-if [[ $# == 2 ]]; then
-    source_archive=$(realpath "$1")
-    verify "$source_sha" "$source_archive"
-    shift
+bazel_bin=
+if [[ ${1:-} == --local ]]; then
+    [[ $# == 2 ]] || usage
+    [[ -f $compiler && -f $repo/src/main.rt ]] || { echo 'Local proofs require a prepared checkout' >&2; exit 1; }
+    [[ ! -e $ready && ! -L $ready ]] || { echo 'Choose a new RATTLE_PROOF_DIR for local proofs' >&2; exit 1; }
+    bazel_bin=$(realpath -e -- "$2")
+    [[ -d $bazel_bin/bazel/checked_linux_logic ]] || { echo 'Missing checked Linux logic in BAZEL_BIN' >&2; exit 1; }
+else
+    if [[ $# == 2 ]]; then
+        source_archive=$(realpath "$1")
+        verify "$source_sha" "$source_archive"
+        shift
+    fi
+    if [[ $# == 1 ]]; then
+        checked=$(realpath "$1")
+        verify "$checked_sha" "$checked"
+    fi
 fi
-if [[ $# == 1 ]]; then
-    checked=$(realpath "$1")
-    verify "$checked_sha" "$checked"
-fi
-compiler=$repo/.toolchain/rattle/bin/rattle
-if [[ -f $ready/logic/hashes && ( -f $compiler || -f $ready/rattle ) ]]; then
+if [[ -z $bazel_bin && -f $ready/logic/hashes && ( -f $compiler || -f $ready/rattle ) ]]; then
     exec python3 -I "$repo/proof_host.py" "$ready"
 fi
 
@@ -55,7 +65,7 @@ else
         exit 0
     fi
 fi
-if [[ -z $checked ]]; then
+if [[ -z $checked && -z $bazel_bin ]]; then
     (cd "$archives"; archive checked.tar.gz "$checked_sha" "$builds/checked.tar.gz")
     checked=$archives/checked.tar.gz
 fi
@@ -106,9 +116,20 @@ while read -r label name; do
 done
 GENERATE
 
-# The release contains one tar per Bazel action. Read it once, taking only
-# checked Linux logic and the proof inputs of the seven pinned SDK crates.
-python3 -I - "$checked" "$work/env" <<'EXTRACT'
+if [[ -n $bazel_bin ]]; then
+    # The installed server can use this cache offline, without the checkout.
+    cp --reflink=auto "$compiler" "$work/env/rattle"
+    # Don't inherit Bazel's read-only directories: failed installs must be removable.
+    cp -R --reflink=auto --no-preserve=mode "$bazel_bin/bazel/checked_linux_logic" "$work/env/checked"
+    for crate in core os access heap global alloc std; do
+        mkdir -p "$work/env/library/$crate"
+        cp --reflink=auto --no-preserve=mode "$bazel_bin/library/$crate/$crate".{contracts,contracts.below,contracts.layouts,contracts.records,theorem} \
+            "$work/env/library/$crate/"
+    done
+else
+    # The release contains one tar per Bazel action. Read it once, taking only
+    # checked Linux logic and the proof inputs of the seven pinned SDK crates.
+    python3 -I - "$checked" "$work/env" <<'EXTRACT'
 from pathlib import Path
 import re
 import shutil
@@ -138,6 +159,8 @@ with tarfile.open(sys.argv[1], 'r|gz') as release:
                 with target.open('xb') as out:
                     shutil.copyfileobj(action.extractfile(item), out)
 EXTRACT
+fi
+# The same complete environment pin applies to Bazel outputs and release inputs.
 python3 -I "$repo/proof_host.py" "$work/env"
 mv -T "$work/env" "$ready"
 printf 'Proof inputs installed in %s\n' "$ready"
