@@ -1,6 +1,7 @@
 #!/bin/bash
 # Copyright 2026 Anthropic PBC
 # SPDX-License-Identifier: Apache-2.0
+# Modified by rattle-lsp contributors to retain locked dependencies during license collection.
 
 # Copies the licenses and notices of everything in build/rattle and build/checked.tar.gz to build/notices,
 # which has to go wherever those go. It needs a network, but no build.
@@ -34,7 +35,8 @@ copy() {
 
 # Makes a scratch package whose dependencies are the lines on the standard input.
 depend_on() {
-  rm -f "$work/fetch/Cargo.lock"
+  # Cargo may reuse a locked version even after it is yanked from the registry.
+  install -m 644 Cargo.lock "$work/fetch"
   { printf '[package]\nname = "fetch"\nedition = "2024"\n[lib]\npath = "none.rs"\n[workspace]\n[dependencies]\n' && cat; } > "$scratch"
 }
 
@@ -42,7 +44,6 @@ depend_on() {
 locked_crates() {
   sed -En '1,/^\[dependencies\]/d; /^\[/q; s|"[^"]*antt/crates|"'"$PWD"'/crates|; p' "$rattle/bootstrap/image/Cargo.toml" | depend_on
   cargo fetch --quiet --locked
-  install -m 644 Cargo.lock "$work/fetch"
   cargo tree --quiet --offline --manifest-path "$scratch" --target $musl --edges normal,no-proc-macro --no-dedupe --prefix none |
     sed -En 's/^(\S+) v(\S+)$/\1 \2/p' | grep .
 }
