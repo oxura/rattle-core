@@ -20,7 +20,8 @@ from pathlib import Path
 # format, sorted by relative path after the compiler. Never read a checksum
 # or cache supplied by a project. The 3 GiB library is shared read-only.
 PIN = '63dbaaf986a6b1973815e9cba301dceb69155990add4cc15eee3891555cb801c'
-BUILD_COMPILER = Path(__file__).resolve().parent / '.toolchain/rattle/bin/rattle'
+SDK = Path(__file__).resolve().parent / '.toolchain/rattle'
+BUILD_COMPILER = SDK / 'bin/rattle'
 USE_BUILD_COMPILER = BUILD_COMPILER.is_file()
 TREES = ('checked', 'library', 'logic', 'sdk')
 MAX_LOG = 128 * 1024
@@ -66,18 +67,21 @@ def _check_environment(root):
         raise ValueError('RATTLE_PROOF_DIR must be absolute')
     result = hashlib.sha256()
 
-    def add(path, name):
+    def checksum(path):
         s = _regular(path)
-        digest = _digest(path, (s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns, s.st_mtime_ns))
-        result.update(f'{digest}  {name}\n'.encode())
+        return _digest(path, (s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns, s.st_mtime_ns))
 
     compiler = _compiler(root)
-    add(compiler, 'rattle')
+    result.update(f'{checksum(compiler)}  rattle\n'.encode())
     if not os.access(compiler, os.X_OK):
         raise ValueError('pinned proof compiler is not executable')
     for tree in TREES:
         for path in sorted(_tree(root / tree), key=str):
-            add(path, path.relative_to(root))
+            digest = checksum(path)
+            # A valid cache may predate a local rebuild of the analysis SDK.
+            if tree == 'sdk' and checksum(SDK / path.relative_to(root / tree)) != digest:
+                raise ValueError('analysis SDK differs from the pinned proof SDK')
+            result.update(f'{digest}  {path.relative_to(root)}\n'.encode())
     if result.hexdigest() != PIN:
         raise ValueError('proof toolchain checksum mismatch; reinstall with setup-proof.sh')
 
