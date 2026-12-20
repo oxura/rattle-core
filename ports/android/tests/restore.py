@@ -41,7 +41,14 @@ def check_form():
 
 shell(f'am force-stop {package}')
 launch()
-field = next(n for n in views() if n.get('class') == 'android.widget.EditText')
+# Persistent models open on the I/O executor. Wait for the mounted field, not a fixed delay.
+field = None
+for _ in range(4):
+    field = next((n for n in views() if n.get('class') == 'android.widget.EditText'), None)
+    if field is not None:
+        break
+if field is None:
+    raise AssertionError('the checklist did not open')
 x, y, right, bottom = map(int, re.findall(r'\d+', field.get('bounds')))
 shell(f'input tap {(x + right) // 2} {(y + bottom) // 2}; input text Pickup; input keyevent ENTER; input text Courier')
 check_form()

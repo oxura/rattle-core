@@ -1,20 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Freestanding QEMU harness for the same AArch64 objects that go into the APK.
+// The APK's AArch64 objects, linked with the NDK's static libc for QEMU.
 #include <stdint.h>
-#include <unistd.h>
-
-ssize_t write(int fd, const void *bytes, size_t count) {
-    register long result __asm__("x0") = fd;
-    register const void *ptr __asm__("x1") = bytes;
-    register size_t len __asm__("x2") = count;
-    register long nr __asm__("x8") = 64;
-    __asm__ volatile("svc #0" : "+r"(result) : "r"(ptr), "r"(len), "r"(nr) : "memory");
-    return result;
-}
+#include <stdio.h>
+#include <string.h>
 
 extern uint64_t rattle_entry(uint8_t *, uint64_t, uint32_t, uint32_t);
-enum { OPEN, PRESS, TOGGLE, SUBMIT, SAVE };
-static _Alignas(16) uint8_t session[32768];
+enum { OPEN, PRESS, TOGGLE, SUBMIT, SAVE, CLOSE, CONFIG, STORE, CHANGE, DATE };
+static _Alignas(16) uint8_t session[81920];
 static uint32_t frame;
 static uint64_t send_event(int op, uint32_t token, uint32_t value) {
     uint64_t result = rattle_entry(session, op, token, value);
@@ -42,9 +34,9 @@ static uint64_t submit(uint32_t token, const char *s) {
 
 #define CHECK(test) do { if (!(test)) return __LINE__; } while (0)
 static int exercise(void);
-void _start(void) {
-    register long code __asm__("x0") = exercise();
-    register long exit_nr __asm__("x8") = 93;
-    __asm__ volatile("svc #0" : : "r"(code), "r"(exit_nr) : "memory");
-    __builtin_unreachable();
+int main(void) {
+    int result = exercise();
+    if (result) fprintf(stderr, "probe failed at line %d\n", result);
+    send_event(CLOSE, 0, 0);
+    return result;
 }

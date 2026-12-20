@@ -1,156 +1,416 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A session checklist. Empty slots are reused without changing another task's identity.
+//! Today: quick capture, projects, cross-project search and a staged task editor.
 #![dialect(Rust)]
-use ui::{Application, Component, Event, Reader, Reply, Screen, Text, Writer};
+use ui::{Application, Component, Event, Reader, Reply, Screen, Writer};
 
+// Budget for a 64 KiB snapshot, including three live drafts. Only visible rows need bindings.
+const MAX_TASKS: usize = 256;
+const MAX_PROJECTS: usize = 32;
+const PAGE_SIZE: usize = 10;
 const DRAFT: u32 = 1;
-const LIMIT: usize = 12;
+const QUERY: u32 = 6;
+const PROJECT: u32 = 7;
+const TITLE: u32 = 8;
 
 #[derive(Clone, Copy)]
-pub enum Message { Add, Check(usize), Filter, Clear }
+pub enum Message {
+    Add, Check(usize), Filter, Clear, Confirm, Back, Projects, Search, Query, NewProject,
+    Select(usize), Edit(usize), Rename, Move, Due, RemoveDue, Show(usize),
+}
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page { List, Projects, Search, Edit, Move, Confirm }
+
 struct Task {
     slot: usize,
-    title: Text<96>,
+    title: String,
+    folded: String,
+    project: usize,
+    due: u32,
     done: bool,
+}
+
+fn valid_date(date: u32) -> bool {
+    if date == 0 { return true; }
+    let year = date / 10000;
+    let day = date % 100;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match date / 100 % 100 {
+        2 => if leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return false,
+    };
+    year >= 1 && year <= 9999 && day >= 1 && day <= days
+}
+
+fn show_date(ui: &mut Screen<Message>, date: u32) {
+    ui.digits(date / 10000);
+    for part in [date / 100 % 100, date % 100] {
+        ui.append(if part < 10 { "-0" } else { "-" });
+        ui.digits(part);
+    }
 }
 
 impl Component<Message> for Task {
     fn view(&self, ui: &mut Screen<Message>) {
         ui.checkbox(100 + self.slot as u32, Message::Check(self.slot), self.title.as_str(), self.done);
+        if self.due != 0 { ui.append("\nDue "); show_date(ui, self.due); }
+        ui.accessory(400 + self.slot as u32, Message::Edit(self.slot), "Edit");
     }
 }
 
-#[derive(Clone, Copy)]
-enum Issue { Blank, TooLong, Full }
-
-#[derive(Clone, Copy)]
-pub struct App {
-    tasks: [Option<Task>; LIMIT],
-    hide_done: bool,
-    issue: Option<Issue>,
+struct Editor {
+    slot: usize,
+    title: String,
+    project: usize,
+    due: u32,
+    from_search: bool,
 }
+
+pub struct App {
+    projects: Vec<String>,
+    tasks: Vec<Option<Task>>,
+    selected: usize,
+    page: Page,
+    offset: usize,
+    hide_done: bool,
+    draft: String,
+    query: String,
+    editor: Option<Editor>,
+    issue: &'static str,
+}
+
+fn title_ok(title: &str) -> bool { !title.trim().is_empty() && title.len() <= 160 }
 
 impl App {
-    fn add(&mut self, input: &str) -> Reply {
-        let value = input.trim();
-        if value.is_empty() { self.issue = Some(Issue::Blank); return Reply::Keep; }
-        let Some(title) = Text::new(value) else {
-            self.issue = Some(Issue::TooLong);
-            return Reply::Keep;
-        };
-        for slot in 0..LIMIT {
-            if self.tasks[slot].is_none() {
-                self.tasks[slot] = Some(Task { slot, title, done: false });
-                self.issue = None;
-                return Reply::Clear(DRAFT);
-            }
-        }
-        self.issue = Some(Issue::Full);
-        Reply::Keep
+    fn go(&mut self, page: Page) -> Reply {
+        self.page = page;
+        self.issue = "";
+        Reply::RENDER
     }
 
-    fn group(&self, ui: &mut Screen<Message>, done: bool) {
-        for task in &self.tasks {
-            if let Some(item) = task && item.done == done { ui.component(item); }
+    fn leave_editor(&mut self) -> Reply {
+        let search = self.editor.take().unwrap().from_search;
+        self.go(if search { Page::Search } else { Page::List })
+    }
+
+    fn error(&mut self, message: &'static str) -> Reply {
+        self.issue = message;
+        Reply::BODY
+    }
+
+    fn add(&mut self, text: &str) -> Reply {
+        let title = text.trim();
+        if title.is_empty() { return self.error("Enter a task first."); }
+        if !title_ok(title) { return self.error("Shorten the title to 160 UTF-8 bytes or less."); }
+        let mut slot = 0;
+        while slot < self.tasks.len() && self.tasks[slot].is_some() { slot += 1; }
+        if slot == MAX_TASKS { return self.error("256 tasks saved. Clear completed tasks to add more."); }
+        let task = Task { slot, title: String::from(title), folded: title.to_lowercase(),
+                          project: self.selected, due: 0, done: false };
+        if slot == self.tasks.len() { self.tasks.push(Some(task)); } else { self.tasks[slot] = Some(task); }
+        self.draft.clear();
+        self.issue = "";
+        self.offset = 0;
+        Reply::BODY.clear(DRAFT).save()
+    }
+
+    fn project(&mut self, text: &str) -> Reply {
+        let name = text.trim();
+        if name.is_empty() || name.len() > 64 { return self.error("Use 1 to 64 UTF-8 bytes for the project name."); }
+        if self.projects.len() == MAX_PROJECTS { return self.error("All 32 projects are in use."); }
+        for other in &self.projects {
+            if name.eq_ignore_ascii_case(other.as_str()) { return self.error("That project already exists."); }
+        }
+        self.selected = self.projects.len();
+        self.projects.push(String::from(name));
+        self.offset = 0;
+        self.hide_done = false;
+        self.go(Page::List).save()
+    }
+
+    fn rename(&mut self, text: &str) -> Reply {
+        let title = text.trim();
+        if !title_ok(title) { return self.error("Use 1 to 160 UTF-8 bytes for the title."); }
+        let edit = self.editor.as_ref().unwrap();
+        let task = self.tasks[edit.slot].as_mut().unwrap();
+        if title != task.title.as_str() {
+            task.title = String::from(title);
+            task.folded = title.to_lowercase();
+        }
+        task.project = edit.project;
+        task.due = edit.due;
+        self.leave_editor().save()
+    }
+
+    fn list(&self, ui: &mut Screen<Message>) {
+        let searching = self.page == Page::Search;
+        let query = if searching { self.query.trim().to_lowercase() } else { String::new() };
+        // Partition only indices. The model and its owned strings stay in place.
+        let mut slots = [0usize; MAX_TASKS];
+        let mut open = 0;
+        let mut done = 0;
+        for slot in &self.tasks {
+            let Some(task) = slot else { continue; };
+            if searching {
+                if !query.is_empty() && !task.folded.as_str().contains(query.as_str()) { continue; }
+            } else if task.project != self.selected { continue; }
+            if task.done { done += 1; slots[MAX_TASKS - done] = task.slot; }
+            else { slots[open] = task.slot; open += 1; }
+        }
+        let total = open + done;
+        if total == 0 {
+            ui.text(if searching { "No matching tasks." } else { "Add a task to start your checklist." });
+            return;
+        }
+        ui.text(""); ui.digits(done as u32); ui.append(" of "); ui.digits(total as u32); ui.append(" completed");
+        ui.progress((done * 100 / total) as u32, 180);
+        let hide = self.hide_done && !searching;
+        let visible = if hide { open } else { total };
+        let start = self.offset.min(visible.saturating_sub(1) / PAGE_SIZE * PAGE_SIZE);
+        let end = visible.min(start + PAGE_SIZE);
+        if open == 0 { ui.heading("All done"); }
+        for i in start..end {
+            if open != 0 && (i == start || i == open) {
+                ui.heading(if i < open { "To do" } else { "Completed" });
+            }
+            let slot = if i < open { slots[i] } else { slots[MAX_TASKS - 1 - (i - open)] };
+            let task = self.tasks[slot].as_ref().unwrap();
+            ui.component(task);
+            if searching { ui.text(self.projects[task.project].as_str()); }
+        }
+        if start > 0 { ui.secondary(30, Message::Show(start - PAGE_SIZE), "Previous tasks"); }
+        if end < visible { ui.secondary(31, Message::Show(end), "More tasks"); }
+        if !searching && done != 0 {
+            ui.secondary(2, Message::Filter, if hide { "Show completed" } else { "Hide completed" });
+            if !hide { ui.secondary(3, Message::Clear, "Clear completed"); }
         }
     }
+
+    fn encode(&self, out: &mut Writer, session: bool) {
+        out.byte(self.projects.len() as u8);
+        for project in &self.projects { out.text(project.as_str()); }
+        out.word(self.tasks.len() as u32);
+        for slot in &self.tasks {
+            if let Some(task) = slot {
+                out.byte(if task.done { 2 } else { 1 });
+                out.byte(task.project as u8);
+                out.word(task.due);
+                out.text(task.title.as_str());
+            } else { out.byte(0); }
+        }
+        out.byte(self.selected as u8);
+        out.byte(session as u8);
+        if !session { return; }
+        out.byte(self.page as u8);
+        out.word(self.offset as u32);
+        out.byte(self.hide_done as u8);
+        out.text(self.draft.as_str());
+        out.text(self.query.as_str());
+        if let Some(edit) = &self.editor {
+            out.word(edit.slot as u32);
+            out.byte(edit.project as u8);
+            out.word(edit.due);
+            out.byte(edit.from_search as u8);
+            out.text(edit.title.as_str());
+        }
+    }
+}
+
+fn flag(input: &mut Reader) -> Option<bool> {
+    match input.byte()? { 0 => Some(false), 1 => Some(true), _ => None }
+}
+
+fn draft(input: &mut Reader) -> Option<String> {
+    let text = input.text()?;
+    if text.len() > 4096 { return None; }
+    Some(String::from(text))
 }
 
 impl Application for App {
     type Message = Message;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
 
-    fn init() -> Self { Self { tasks: [None; LIMIT], hide_done: false, issue: None } }
+    fn init() -> Self {
+        let mut projects = Vec::new();
+        projects.push(String::from("Inbox"));
+        Self { tasks: Vec::new(), projects, selected: 0, page: Page::List, offset: 0, hide_done: false,
+               draft: String::new(), query: String::new(), editor: None, issue: "" }
+    }
 
     fn update(&mut self, event: Event<Message>) -> Reply {
+        use Message::*;
         match event {
-            Event::Submit(Message::Add, input) => return self.add(input),
-            Event::Toggle(Message::Check(i), done) => {
-                if let Some(task) = &mut self.tasks[i] { task.done = done; }
+            Event::Change(Add, text) => { self.draft.clear(); self.draft.push_str(text); Reply::QUIET }
+            Event::Submit(Add, text) => self.add(text),
+            Event::Submit(NewProject, text) => self.project(text),
+            Event::Change(Query, text) | Event::Submit(Query, text) => {
+                self.query.clear(); self.query.push_str(text); self.offset = 0; Reply::BODY
             }
-            Event::Press(Message::Filter) => self.hide_done = !self.hide_done,
-            Event::Press(Message::Clear) => {
-                for slot in &mut self.tasks {
-                    if let Some(task) = slot && task.done { *slot = None; }
+            Event::Change(Rename, text) => {
+                let title = &mut self.editor.as_mut().unwrap().title;
+                title.clear(); title.push_str(text); Reply::QUIET
+            }
+            Event::Submit(Rename, text) => self.rename(text),
+            Event::Toggle(Check(i), done) => {
+                self.tasks[i].as_mut().unwrap().done = done;
+                Reply::BODY.save()
+            }
+            Event::Press(Projects) => self.go(Page::Projects),
+            Event::Press(Search) => { self.query.clear(); self.offset = 0; self.go(Page::Search) }
+            Event::Press(Back) => match self.page {
+                Page::Move => self.go(Page::Edit),
+                Page::Edit => self.leave_editor(),
+                _ => { self.offset = 0; self.go(Page::List) }
+            },
+            Event::Press(Select(i)) => {
+                if let Some(edit) = &mut self.editor {
+                    edit.project = i;
+                    self.go(Page::Edit)
+                } else {
+                    self.selected = i; self.hide_done = false; self.offset = 0;
+                    self.go(Page::List).save()
                 }
-                self.hide_done = false;
-                self.issue = None;
             }
-            _ => {}
+            Event::Press(Edit(i)) => {
+                let task = self.tasks[i].as_ref().unwrap();
+                self.editor = Some(Editor { slot: i, title: task.title.clone(), project: task.project,
+                    due: task.due, from_search: self.page == Page::Search });
+                self.go(Page::Edit)
+            }
+            Event::Press(Move) => self.go(Page::Move),
+            Event::Date(Due, date) => {
+                if !valid_date(date) { return self.error("Choose a valid date."); }
+                self.editor.as_mut().unwrap().due = date;
+                self.issue = ""; Reply::BODY
+            }
+            Event::Press(RemoveDue) => { self.editor.as_mut().unwrap().due = 0; Reply::BODY }
+            Event::Press(Filter) => { self.hide_done = !self.hide_done; self.offset = 0; Reply::BODY }
+            Event::Press(Clear) => self.go(Page::Confirm),
+            Event::Press(Confirm) => {
+                for slot in &mut self.tasks {
+                    if let Some(task) = slot && task.project == self.selected && task.done { *slot = None; }
+                }
+                self.offset = 0; self.hide_done = false;
+                self.go(Page::List).save()
+            }
+            Event::Press(Show(start)) => { self.offset = start; Reply::BODY }
+            _ => Reply::QUIET,
         }
-        Reply::Keep
     }
 
     fn view(&self, ui: &mut Screen<Message>) {
-        let mut total = 0u32;
-        let mut done = 0u32;
-        for slot in &self.tasks {
-            if let Some(task) = slot {
-                total += 1;
-                if task.done { done += 1; }
+        ui.page(self.page as u32 + 1);
+        if self.page != Page::List { ui.back(9, Message::Back, "Back"); }
+        match self.page {
+            Page::List => {
+                ui.title(if self.selected == 0 { "Today" } else { self.projects[self.selected].as_str() });
+                ui.secondary(4, Message::Projects, "Projects");
+                ui.accessory(5, Message::Search, "Search");
+                ui.edit(DRAFT, Message::Add, "New task", self.draft.as_str());
+                ui.submit(DRAFT, "Add task");
             }
-        }
-        ui.title("Today");
-        if total == 0 {
-            ui.text("Add a task to start your checklist.");
-        } else {
-            ui.text("");
-            ui.digits(done);
-            ui.append(" of ");
-            ui.digits(total);
-            ui.append(" completed");
-            ui.progress(done * 100 / total, 180);
-        }
-        ui.text_input(DRAFT, Message::Add, "New task");
-        match self.issue {
-            Some(Issue::Blank) => ui.error("Enter a task first."),
-            Some(Issue::TooLong) => ui.error("Shorten the title to 96 UTF-8 bytes or less."),
-            Some(Issue::Full) => ui.error("All 12 slots are in use. Clear completed tasks to add more."),
-            None => {}
-        }
-        ui.submit(DRAFT, "Add task");
-        if done < total {
-            ui.heading("To do");
-            self.group(ui, false);
-        } else if total != 0 {
-            ui.heading("All done");
-        }
-        if done != 0 {
-            ui.secondary(2, Message::Filter, if self.hide_done { "Show completed" } else { "Hide completed" });
-            if !self.hide_done {
-                self.group(ui, true);
-                ui.secondary(3, Message::Clear, "Clear completed");
+            Page::Search => {
+                ui.title("Search");
+                ui.edit(QUERY, Message::Query, "Across all projects", self.query.as_str());
+                ui.focus(QUERY);
+            }
+            Page::Projects => {
+                ui.title("Projects");
+                ui.text_input(PROJECT, Message::NewProject, "New project");
+                ui.submit(PROJECT, "Create project");
+            }
+            Page::Move => ui.title("Choose project"),
+            Page::Edit => {
+                ui.title("Edit task");
+                let edit = self.editor.as_ref().unwrap();
+                ui.edit(TITLE, Message::Rename, "Task title", edit.title.as_str());
+                ui.focus(TITLE);
+            }
+            Page::Confirm => {
+                ui.title("Clear completed tasks?");
+                ui.text("This permanently removes completed tasks from ");
+                ui.append(self.projects[self.selected].as_str()); ui.append(".");
+                ui.button(15, Message::Confirm, "Remove completed tasks");
             }
         }
     }
 
-    fn save(&self, out: &mut Writer) {
-        out.byte(self.hide_done as u8);
-        out.byte(match self.issue {
-            None => 0, Some(Issue::Blank) => 1, Some(Issue::TooLong) => 2, Some(Issue::Full) => 3,
-        });
-        for slot in &self.tasks {
-            if let Some(task) = slot {
-                out.byte(if task.done { 2 } else { 1 });
-                out.text(task.title.as_str());
-            } else { out.byte(0); }
+    fn body(&self, ui: &mut Screen<Message>) {
+        if !self.issue.is_empty() { ui.error(self.issue); }
+        match self.page {
+            Page::List | Page::Search => self.list(ui),
+            Page::Projects | Page::Move => {
+                for i in 0..self.projects.len() {
+                    ui.link(700 + i as u32, Message::Select(i), self.projects[i].as_str());
+                }
+            }
+            Page::Edit => {
+                let edit = self.editor.as_ref().unwrap();
+                ui.link(10, Message::Move, "Project: "); ui.append(self.projects[edit.project].as_str());
+                ui.date(11, Message::Due, if edit.due == 0 { "Set due date" } else { "Change due date" }, edit.due);
+                if edit.due != 0 {
+                    ui.text("Due "); show_date(ui, edit.due);
+                    ui.secondary(12, Message::RemoveDue, "Remove due date");
+                }
+                ui.submit(TITLE, "Save changes");
+            }
+            Page::Confirm => {}
         }
     }
+
+    fn persistent() -> bool { true }
+    fn store(&self, out: &mut Writer) { self.encode(out, false); }
+    fn save(&self, out: &mut Writer) { self.encode(out, true); }
 
     fn restore(input: &mut Reader) -> Option<Self> {
+        let count = input.byte()? as usize;
+        if count == 0 || count > MAX_PROJECTS { return None; }
         let mut app = Self::init();
-        app.hide_done = match input.byte()? { 0 => false, 1 => true, _ => return None };
-        app.issue = match input.byte()? {
-            0 => None, 1 => Some(Issue::Blank), 2 => Some(Issue::TooLong),
-            3 => Some(Issue::Full), _ => return None,
+        for i in 0..count {
+            let name = input.text()?;
+            if i == 0 {
+                if name != "Inbox" { return None; }
+            } else {
+                if name.len() > 64 || name.trim().is_empty() { return None; }
+                for other in &app.projects {
+                    if name.eq_ignore_ascii_case(other.as_str()) { return None; }
+                }
+                app.projects.push(String::from(name));
+            }
+        }
+        let len = input.word()? as usize;
+        if len > MAX_TASKS { return None; }
+        app.tasks.reserve(len);
+        for slot in 0..len {
+            let status = input.byte()?;
+            if status == 0 { app.tasks.push(None); continue; }
+            let project = input.byte()? as usize;
+            let due = input.word()?;
+            let title = input.text()?;
+            if status > 2 || project >= count || !valid_date(due) || !title_ok(title) { return None; }
+            app.tasks.push(Some(Task { slot, title: String::from(title), folded: title.to_lowercase(),
+                                       project, due, done: status == 2 }));
+        }
+        app.selected = input.byte()? as usize;
+        if app.selected >= count { return None; }
+        if !flag(input)? { return Some(app); }
+        app.page = match input.byte()? {
+            0 => Page::List, 1 => Page::Projects, 2 => Page::Search, 3 => Page::Edit,
+            4 => Page::Move, 5 => Page::Confirm, _ => return None,
         };
-        for slot in 0..LIMIT {
-            let done = match input.byte()? { 0 => continue, 1 => false, 2 => true, _ => return None };
-            let value = input.text()?;
-            if value.trim().is_empty() { return None; }
-            app.tasks[slot] = Some(Task { slot, title: Text::new(value)?, done });
+        app.offset = input.word()? as usize;
+        if app.offset > MAX_TASKS || app.offset % PAGE_SIZE != 0 { return None; }
+        app.hide_done = flag(input)?;
+        app.draft = draft(input)?;
+        app.query = draft(input)?;
+        if app.page == Page::Edit || app.page == Page::Move {
+            let slot = input.word()? as usize;
+            let project = input.byte()? as usize;
+            let due = input.word()?;
+            if slot >= len || app.tasks[slot].is_none() || project >= count || !valid_date(due) { return None; }
+            app.editor = Some(Editor { slot, project, due, from_search: flag(input)?, title: draft(input)? });
         }
         Some(app)
     }

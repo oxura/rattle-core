@@ -20,7 +20,7 @@ impl Application for App {
             Event::Press(Message::Reset) => self.count = 0,
             _ => {}
         }
-        Reply::Keep
+        Reply::RENDER
     }
 
     fn view(&self, ui: &mut Screen<Message>) {

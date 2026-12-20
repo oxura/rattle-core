@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Android applications can own `Vec` and `String`, navigate between screens, refresh just the body, and save private data asynchronously. Today adds projects, live search, task editing and due dates.
+- The APK builder runs Rattle's MIR optimizer by default. Use `--no-optimize` for comparison. Rebuild the experimental cross-linker with `./ports/arm64/setup.sh` before building APKs.
 - [Build Android test APKs](docs/platforms.md#android-apps-experimental) for the warehouse, checklist and counter. Rattle UI supports typed models and messages, reusable components, keyed native controls and versioned instance state on the shared `arm64-v8a` host.
 - [Cross-build ARM64 programs and a Linux server package](docs/platforms.md#experimental-arm64-builds) from an x86-64 checkout. This experimental path is separate from the release and does not support formal verification.
 - The checkout now contains the pinned Rattle, AnTT and x86 model sources in `language/`. Run server development commands from `lsp/`. The installed `rattle-lsp` command and protocols are unchanged.

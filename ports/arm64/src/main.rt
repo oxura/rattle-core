@@ -3,16 +3,29 @@
 #![dialect(Rust)]
 
 use arm64_macos::{Arm64Os, compile_program_for};
+use base::ItemId;
 use cli::{disk, header::Kind, steps};
 use codegen::{Named, Unit};
 use limits::CompilationConfig;
-use mir_library::Bodies;
+use mir_library::{Bodies, Library};
+use mir_optimizer::Budget;
+use pool::Pool;
 use object::Rope;
 
-fn unit(bodies: Bodies) -> Result<Unit, String> {
-    if let Some(name) = bodies.foreign().first() {
-        return Err(format!("foreign function `{}` needs an ABI adapter; not supported", name.as_str()));
+fn check_imports(bodies: &Bodies, android_entry: bool) -> Result<(), String> {
+    for name in bodies.foreign() {
+        // The compiler records both the linker symbol and the generated call adapter.
+        if !android_entry || !matches!(name.as_str(),
+            "rattle_alloc" | "android_entry::rattle_alloc::adapter" |
+            "rattle_free" | "android_entry::rattle_free::adapter")
+        {
+            return Err(format!("foreign function `{}` needs an ABI adapter; not supported", name.as_str()));
+        }
     }
+    Ok(())
+}
+
+fn unit(bodies: Bodies) -> Result<Unit, String> {
     let (functions, declarations) = bodies.into_items();
     let mut defined = Vec::with_capacity(functions.len());
     for it in functions {
@@ -26,25 +39,47 @@ fn unit(bodies: Bodies) -> Result<Unit, String> {
     Ok(Unit::new(defined, declarations))
 }
 
+// Only reuse the upstream MIR passes. Its optimizing machine-code backend is x86-only.
+fn optimized(crates: Vec<Bodies>, name: &str, limits: CompilationConfig) -> Result<Vec<Unit>, String> {
+    let root = ItemId::root(name).child("rattle_entry");
+    let program = Bodies::program(crates, vec![root])
+        .map_err(|item| format!("duplicate item `{}`", item.as_str()))?;
+    let run = {
+        let library = Library::new(std::slice::from_ref(&program), limits);
+        let lent = library.lend();
+        let budget = Budget { specializes_pointers: false, ..Budget::large() };
+        mir_optimizer::rewrite(ItemId::root("scalar program"), &program, lent, lent, budget, &Pool::new(4))
+    };
+    let original = [unit(program)?];
+    steps::check_ids(&original, name)?;
+    apply::apply(&original, &[run], limits).map_err(|error| format!("incompatible MIR rewrite: {error:?}"))
+}
+
 fn link(args: &[String]) -> Result<(), String> {
     if args.len() < 5 {
-        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar CRATE OUTPUT BODIES...".to_string());
+        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar[-opt] CRATE OUTPUT BODIES...".to_string());
     }
     let os = match args[1].as_str() {
         "aarch64-linux" => Some(Arm64Os::Linux),
         "arm64-macos" => Some(Arm64Os::Macos),
-        "aarch64-scalar" => None,
+        "aarch64-scalar" | "aarch64-scalar-opt" => None,
         other => return Err(format!("unsupported target `{other}`")),
     };
     let limits = CompilationConfig::default();
     let mut versions = Vec::new();
+    let optimize = args[1] == "aarch64-scalar-opt";
     let mut units = Vec::new();
-    for path in &args[4..] {
+    let mut inputs = Vec::new();
+    for (i, path) in args[4..].iter().enumerate() {
         let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
         versions.push(version);
-        units.push(unit(bodies)?);
+        // Only the SDK's final entry unit imports the two scalar allocator shims.
+        let android_entry = os.is_none() && args[2] == "android_entry" && i + 5 == args.len();
+        check_imports(&bodies, android_entry)?;
+        if optimize { inputs.push(bodies); } else { units.push(unit(bodies)?); }
     }
     steps::check_versions(&versions)?;
+    if optimize { units = optimized(inputs, &args[2], limits)?; }
     steps::check_ids(&units, &args[2])?;
     let Some(os) = os else {
         let assembly = arm64_macos::scalar::assembly(&units, &args[2], limits)?;

@@ -4,25 +4,31 @@ use crate::{Component, Writer};
 pub(crate) const PRESS: u64 = 1;
 pub(crate) const TOGGLE: u64 = 2;
 pub(crate) const SUBMIT: u64 = 3;
+pub(crate) const CHANGE: u64 = 8;
+pub(crate) const DATE: u64 = 9;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Binding<M: Copy> {
     pub kind: u64,
+    pub token: u32,
     pub message: M,
 }
 
 pub(crate) struct Bindings<M: Copy> {
     slots: [Option<Binding<M>>; 128],
-    base: u32,
+    generation: u32,
     count: usize,
+    prefix: usize,
 }
 
 impl<M: Copy> Bindings<M> {
-    pub fn new() -> Self { Self { slots: [None; 128], base: 1, count: 0 } }
+    pub fn new() -> Self { Self { slots: [None; 128], generation: 0, count: 0, prefix: 0 } }
 
     pub fn lookup(&self, token: u32) -> Option<Binding<M>> {
-        let index = token.wrapping_sub(self.base) as usize;
-        if index < self.count { self.slots[index] } else { None }
+        let index = (token & 127) as usize;
+        if index >= self.count { return None; }
+        let binding = self.slots[index]?;
+        if binding.token == token { Some(binding) } else { None }
     }
 }
 
@@ -34,10 +40,15 @@ pub struct Screen<'a, M: Copy> {
 }
 
 impl<'a, M: Copy> Screen<'a, M> {
-    pub(crate) fn new(bytes: &'a mut [u8], bindings: &'a mut Bindings<M>) -> Self {
-        bindings.base = bindings.base.wrapping_add(bindings.count as u32);
-        bindings.count = 0;
+    pub(crate) fn new(bytes: &'a mut [u8], bindings: &'a mut Bindings<M>, body_only: bool) -> Self {
+        bindings.generation = bindings.generation.wrapping_add(128);
+        bindings.count = if body_only { bindings.prefix } else { 0 };
         Self { out: Writer::new(bytes), label: 0, bindings }
+    }
+
+    pub(crate) fn start_body(&mut self) {
+        self.bindings.prefix = self.bindings.count;
+        self.widget(17, 0, 0, "");
     }
 
     fn close(&mut self) {
@@ -60,9 +71,9 @@ impl<'a, M: Copy> Screen<'a, M> {
             self.out.failed = true;
             return;
         }
-        self.bindings.slots[i] = Some(Binding { kind: event, message });
+        let token = self.bindings.generation | i as u32;
+        self.bindings.slots[i] = Some(Binding { kind: event, token, message });
         self.bindings.count += 1;
-        let token = self.bindings.base.wrapping_add(i as u32);
         self.widget(kind, key, token, label);
     }
 
@@ -105,6 +116,29 @@ impl<'a, M: Copy> Screen<'a, M> {
     }
     pub fn checkbox(&mut self, key: u32, message: M, label: &str, checked: bool) {
         self.control(if checked { 140 } else { 12 }, key, label, TOGGLE, message);
+    }
+
+    /// Call first in view(). A changed page discards the previous native control tree.
+    pub fn page(&mut self, id: u32) { self.widget(13, 0, id, ""); }
+    pub fn back(&mut self, key: u32, message: M, label: &str) {
+        self.control(14, key, label, PRESS, message);
+    }
+    pub fn focus(&mut self, field: u32) { self.widget(15, 0, field, ""); }
+    /// A live field reports edits and IME submission. Seed only on first mount.
+    pub fn edit(&mut self, key: u32, message: M, label: &str, initial: &str) {
+        self.control(16, key, label, CHANGE, message);
+        self.widget(18, 0, key, initial);
+    }
+    pub fn date(&mut self, key: u32, message: M, label: &str, yyyymmdd: u32) {
+        self.control(19, key, label, DATE, message);
+        self.widget(20, key, yyyymmdd, "");
+    }
+    /// A second action on the preceding checkbox or secondary button.
+    pub fn accessory(&mut self, key: u32, message: M, label: &str) {
+        self.control(21, key, label, PRESS, message);
+    }
+    pub fn link(&mut self, key: u32, message: M, label: &str) {
+        self.control(22, key, label, PRESS, message);
     }
 
     pub(crate) fn finish(mut self) -> u64 {

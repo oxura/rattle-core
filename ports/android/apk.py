@@ -29,21 +29,22 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
-def native(work, project, probe):
+def native(work, project, probe, optimize):
     dev = arm64.dev
     ui = dev._label('//sdk/ui:ui')
     standalone = project if project.is_file() else None
     if standalone:
         app = dev.Target('', 'app')
         units = list(arm64.sources(ROOT, str(ui), False, scalar=True))
-        units.append((app, '/standalone.rt', [dev.CORE, ui]))
+        units.append((app, '/standalone.rt', [dev.CORE, dev.STD, ui]))
     else:
         app = dev.Target(project.relative_to(ROOT).as_posix(), 'app')
         units = list(arm64.sources(ROOT, str(app), False, scalar=True))
         if ui not in units[-1][2]:
             raise ValueError(f'{app} must depend on {ui}')
-    units.append((dev.Target('', 'android_entry'), '/src/ports/android/src/entry.rt', [dev.CORE, ui, app]))
-    asm = arm64.build(ROOT, units, 'aarch64-scalar', work, source_file=standalone).rename(work / 'app.s')
+    units.append((dev.Target('', 'android_entry'), '/src/ports/android/src/entry.rt', [dev.CORE, dev.STD, ui, app]))
+    target = 'aarch64-scalar-opt' if optimize else 'aarch64-scalar'
+    asm = arm64.build(ROOT, units, target, work, source_file=standalone).rename(work / 'app.s')
     cc = NDK / 'aarch64-linux-android26-clang'
     objects = [work / 'app.o', work / 'bridge.o']
     run(cc, '-c', asm, '-o', objects[0])
@@ -54,8 +55,7 @@ def native(work, project, probe):
         '-Wl,--build-id=sha1', '-s', *objects, '-o', lib)
     if probe:
         test = work / 'probe'
-        run(cc, '-O2', '-nostdlib', '-static', '-fno-stack-protector', '-Wl,-e,_start',
-            probe, *objects, '-o', test)
+        run(cc, '-O2', '-static', probe, *objects, '-o', test)
         subprocess.run(arm64.dev.SANDBOX + ['--ro-bind', shutil.which('qemu-aarch64-static'), '/qemu',
                        '--ro-bind', test, '/test', '/qemu', '-cpu', 'cortex-a53', '/test'], check=True, timeout=20)
         print(f'Passed: {probe} with the APK native objects')
@@ -65,13 +65,13 @@ def native(work, project, probe):
 def runtime_dex(work, resources):
     # Rattle code is always rebuilt. Cache just the platform classes, including
     # the generated resource IDs. A corrupt or stale local cache is a miss.
-    source = PORT / 'src/RattleActivity.java'
+    sources = sorted((PORT / 'src').glob('*.java'))
     compiler = shutil.which('javac')
     if not compiler:
         raise ValueError('install a JDK and put javac on PATH')
     javac = Path(compiler).resolve()
     digest = hashlib.sha256()
-    for path in (Path(__file__), source, resources, ANDROID, TOOLS / 'd8', TOOLS / 'lib/d8.jar',
+    for path in (Path(__file__), *sources, resources, ANDROID, TOOLS / 'd8', TOOLS / 'lib/d8.jar',
                  javac, javac.parents[1] / 'release'):
         with path.open('rb') as file:
             digest.update(hashlib.file_digest(file, 'sha256').digest())
@@ -87,7 +87,7 @@ def runtime_dex(work, resources):
 
     classes = work / 'classes'
     classes.mkdir()
-    run(javac, '--release', '11', '-encoding', 'UTF-8', '-classpath', ANDROID, '-d', classes, source, resources)
+    run(javac, '--release', '11', '-encoding', 'UTF-8', '-classpath', ANDROID, '-d', classes, *sources, resources)
     run(TOOLS / 'd8', '--release', '--lib', ANDROID, '--min-api', '26', '--output', work,
         *sorted(classes.rglob('*.class')))
     data = (work / 'classes.dex').read_bytes()
@@ -134,7 +134,9 @@ def package(work, lib, name, package_id):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('project', type=Path, help='single .rt file or application directory in this checkout')
-    parser.add_argument('--probe', type=Path, help='also link a freestanding C test and run it under QEMU')
+    parser.add_argument('--probe', type=Path, help='also link a static Bionic test and run it under QEMU')
+    parser.add_argument('--optimize', action=argparse.BooleanOptionalAction, default=True,
+                        help='run upstream MIR optimization before ARM64 emission (default: enabled)')
     args = parser.parse_args()
     project = args.project.resolve()
     if project.is_file() and project.suffix == '.rt':
@@ -158,7 +160,7 @@ if __name__ == '__main__':
         with (OUT / '.lock').open('w') as lock, TemporaryDirectory(dir=OUT) as folder:
             fcntl.flock(lock, fcntl.LOCK_EX)
             stage = Path(folder)
-            lib = native(stage, project, args.probe)
+            lib = native(stage, project, args.probe, args.optimize)
             package(stage, lib, name, 'org.oxura.rattle.' + name)
     except subprocess.CalledProcessError as error:
         sys.exit(f'Android build failed at {Path(error.cmd[0]).name} (exit {error.returncode})')

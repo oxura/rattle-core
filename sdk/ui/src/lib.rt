@@ -10,25 +10,47 @@ pub use state::{Reader, Text, Writer};
 pub use screen::Screen;
 
 /// The model lives in place between events. Only save/restore crosses a process boundary.
-pub trait Application: Copy {
+pub trait Application: Drop {
     type Message: Copy;
     const VERSION: u32;
 
     fn init() -> Self;
     fn update(&mut self, event: Event<Self::Message>) -> Reply;
     fn view(&self, ui: &mut Screen<Self::Message>);
+    /// A separately invalidated section after the stable part of this screen.
+    fn body(&self, _ui: &mut Screen<Self::Message>) {}
+
     fn save(&self, out: &mut Writer);
     fn restore(input: &mut Reader) -> Option<Self>;
+    /// Opt in to private storage. Omit transient navigation and drafts in store().
+    fn persistent() -> bool { false }
+    fn store(&self, out: &mut Writer) { self.save(out); }
 }
 
 pub enum Event<'a, M: Copy> {
     Press(M),
     Toggle(M, bool),
     Submit(M, &'a str),
+    Change(M, &'a str),
+    Date(M, u32),
 }
 
-/// Leave drafts alone or clear the named input after a successful operation.
-pub enum Reply { Keep, Clear(u32) }
+/// Only invalidate the body if the header and its bindings are still valid.
+pub struct Reply {
+    pub(crate) flags: u32,
+}
+
+impl Reply {
+    pub const RENDER: Self = Self { flags: 0 };
+    pub const BODY: Self = Self { flags: 1 << 24 };
+    pub const QUIET: Self = Self { flags: 1 << 25 };
+
+    pub fn save(self) -> Self { Self { flags: self.flags | (1 << 26) } }
+    pub fn clear(self, key: u32) -> Self {
+        assert!(key > 0 && key <= 0x00ff_ffff);
+        Self { flags: (self.flags & 0xff00_0000) | key }
+    }
+}
 
 pub trait Component<M: Copy> {
     fn view(&self, ui: &mut Screen<M>);

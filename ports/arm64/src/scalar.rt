@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A freestanding AAPCS64 entry point. Linked into the pinned emitter by setup.sh.
-//! Only direct calls and immutable data. No process entry, TLS or OS.
+//! Direct calls and static data. No process entry, TLS or OS.
 
 use crate::buf::{CodeBuf, FixupKind, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
 use crate::data::{Interner, encode_static};
@@ -101,7 +101,7 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
             let decl = d.item().get();
             items.insert(d.id(), &decl);
             if matches!(decl, Declaration::Static(_)) {
-                statics.insert(d.id().to_bits(), d.item());
+                statics.insert(d.id().to_bits(), d);
             }
         }
     }
@@ -123,6 +123,11 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
     interner.intern_callee(id, Vec::new());
     let mut out = String::from(ENTRY);
     let foreign = HashMap::new();
+    let allocate = object::foreign_id("android_entry::rattle_alloc::adapter");
+    let free = object::foreign_id("android_entry::rattle_free::adapter");
+    if name == "android_entry" && (functions.contains_key(&allocate.to_bits()) || functions.contains_key(&free.to_bits())) {
+        return Err(String::from("scalar: allocator import conflicts with a definition"));
+    }
     let mut index = 0usize;
     while let Some(key) = interner.worklist.get(index).copied() {
         index = index.wrapping_add(1);
@@ -140,19 +145,44 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
             continue;
         }
         if key.kind == KIND_STATIC {
-            let Some(&packed) = statics.get(&key.id) else {
+            let Some(item) = statics.get(&key.id) else {
                 return Err(String::from("scalar: missing static"));
             };
-            let Declaration::Static(st) = packed.get() else {
+            let Declaration::Static(st) = item.item().get() else {
                 return Err(String::from("scalar: not a static"));
             };
-            let data = encode_static(&mut types, &st, &mut interner)?;
-            if data.writable || !data.relocs.is_empty() {
-                return Err(String::from("scalar: mutable or relocated static is unsupported"));
-            }
-            write!(out, ".pushsection .rodata\n.balign {}\n.Ld{}:\n", data.align, key.id)
+            let mut data = encode_static(&mut types, &st, &mut interner)?;
+            let section = if data.writable {
+                // The SDK allocator's ledger and allocator handle have stable addresses.
+                // User state stays session-local, not in process-global writable statics.
+                let path = item.name().as_str();
+                if name != "android_entry" || !(path.starts_with("alloc::") || path.starts_with("android_entry::")) {
+                    return Err(format!("scalar: writable static `{path}` is unsupported"));
+                }
+                ".data"
+            } else if data.relocs.is_empty() {
+                ".rodata"
+            } else {
+                // The loader fixes up pointers between immutable tables before applying RELRO.
+                ".data.rel.ro,\"aw\",%progbits"
+            };
+            write!(out, ".pushsection {section}\n.balign {}\n.Ld{}:\n", data.align, key.id)
                 .map_err(|_| String::from("scalar: cannot write data label"))?;
-            for byte in data.bytes {
+            data.relocs.sort_unstable_by_key(|r| r.offset);
+            let mut cursor = 0usize;
+            for r in data.relocs {
+                let at = r.offset as usize;
+                if r.target.kind != KIND_STATIC || at < cursor || at > data.bytes.len() || data.bytes.len() - at < 8 {
+                    return Err(String::from("scalar: unsupported static pointer relocation"));
+                }
+                for byte in &data.bytes[cursor..at] {
+                    write!(out, ".byte {byte}\n").map_err(|_| String::from("scalar: cannot write data"))?;
+                }
+                write!(out, ".xword .Ld{}+{}\n", r.target.id, r.addend)
+                    .map_err(|_| String::from("scalar: cannot write pointer"))?;
+                cursor = at + 8;
+            }
+            for byte in &data.bytes[cursor..] {
                 write!(out, ".byte {byte}\n").map_err(|_| String::from("scalar: cannot write data"))?;
             }
             out.push_str(".popsection\n");
@@ -164,6 +194,14 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
         let Some(callee) = interner.callees.get(key.id as usize).cloned() else {
             return Err(String::from("scalar: missing callee"));
         };
+        // Both shims have only word arguments and a pointer or void result.
+        // This is not a general C ABI adapter. The SDK declares the imports.
+        if name == "android_entry" && (callee.id == allocate || callee.id == free) {
+            let symbol = if callee.id == allocate { "rattle_alloc" } else { "rattle_free" };
+            write!(out, ".Lfn{}:\n    b {symbol}\n", key.id)
+                .map_err(|_| String::from("scalar: cannot write allocator branch"))?;
+            continue;
+        }
         let Some(&packed) = functions.get(&callee.id.to_bits()) else {
             return Err(String::from("scalar: missing function body"));
         };

@@ -3,37 +3,56 @@ package org.oxura.rattle;
 
 import android.animation.ObjectAnimator;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.DatePickerDialog;
+import android.os.Build;
 import android.os.Bundle;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.SparseArray;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.Calendar;
 
 /** Android owns native controls, drafts and frame scheduling, never application data. */
 public final class RattleActivity extends Activity {
     static { System.loadLibrary("rattle"); }
     private static native long render(ByteBuffer session, long operation, int token, int value);
 
-    private static final int OPEN = 0, PRESS = 1, TOGGLE = 2, SUBMIT = 3, SAVE = 4;
+    private static final int OPEN = 0, PRESS = 1, TOGGLE = 2, SUBMIT = 3, SAVE = 4,
+        CLOSE = 5, CONFIG = 6, STORE = 7, CHANGE = 8, PICK = 9;
+    private static final int BODY_ONLY = 1 << 24, QUIET = 1 << 25, PERSIST = 1 << 26;
     private static final int TITLE = 1, HEADING = 2, TEXT = 3, ERROR = 4, METRIC = 5,
-        PROGRESS = 6, NUMBER = 7, PRIMARY = 8, SECONDARY = 9, SEND = 10, FIELD = 11, CHECK = 12;
-    private static final int CAPACITY = 16384;
-    // Never read or write the opaque native session in the second half.
-    private final ByteBuffer buffer = ByteBuffer.allocateDirect(2 * CAPACITY).order(ByteOrder.LITTLE_ENDIAN);
+        PROGRESS = 6, NUMBER = 7, PRIMARY = 8, SECONDARY = 9, SEND = 10, FIELD = 11, CHECK = 12,
+        PAGE = 13, BACK = 14, FOCUS = 15, EDIT = 16, BODY = 17, SEED = 18, DATE = 19,
+        DATE_VALUE = 20, ACCESSORY = 21, LINK = 22;
+    static final int CAPACITY = 65536;
+    private static final int MAX_INPUT = 16384;
+    // The last 16 KiB are private to Rattle. Native allocations belong to this activity.
+    private final ByteBuffer buffer = ByteBuffer.allocateDirect(CAPACITY + 16384).order(ByteOrder.LITTLE_ENDIAN);
     private SparseArray<Node> nodes = new SparseArray<>(), next = new SparseArray<>();
+    private final SparseArray<Node> header = new SparseArray<>();
     private LinearLayout column;
-    private boolean stackMetrics, resetDrafts;
+    private ScrollView scroll;
+    private boolean stackMetrics, resetDrafts, binding, opened, dirty;
+    private int page, bodyStart, saveId;
+    private Node back;
+    private LocalStore store;
+    private Object backCallback;
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
-        ScrollView scroll = new ScrollView(this);
+        scroll = new ScrollView(this);
         scroll.setFitsSystemWindows(true);
         column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
@@ -43,56 +62,143 @@ public final class RattleActivity extends Activity {
         column.setPadding(gutter, dp(12), gutter, dp(32));
         scroll.addView(column);
         setContentView(scroll);
+        if (render(buffer, CONFIG, 0, 0) == 1) store = new LocalStore(getFilesDir());
         byte[] model = saved == null ? null : saved.getByteArray("model");
-        resetDrafts = saved != null && (model == null || model.length == 0 || model.length > CAPACITY);
-        int length = model == null || resetDrafts ? 0 : model.length;
-        if (length > 0) buffer.put(model);
-        dispatch(OPEN, 0, length);
+        resetDrafts = saved != null && (model == null || model.length < 4 || model.length > CAPACITY);
+        if (model != null && !resetDrafts) {
+            open(model, false);
+            if (store != null && saved.getBoolean("dirty") && !resetDrafts) persist();
+        } else if (store != null) load();
+        else open(null, false);
+    }
+
+    private void open(byte[] model, boolean fromDisk) {
+        int size = model == null ? 0 : model.length;
+        buffer.position(0).limit(CAPACITY);
+        if (model != null) buffer.put(model);
+        long result = render(buffer, OPEN, 0, size);
+        opened = true;
+        if ((int)(result >>> 32) == -1) {
+            resetDrafts = true;
+            if (fromDisk) {
+                render(buffer, CLOSE, 0, 0);
+                opened = false;
+                loadFailed();
+                return;
+            }
+            if (store != null) {
+                render(buffer, CLOSE, 0, 0);
+                opened = false;
+                load();
+                return;
+            }
+        }
+        apply((int)result, 0, false);
+    }
+
+    private void load() {
+        store.load((model, error) -> {
+            if (isDestroyed() || isFinishing()) return;
+            if (error != null) loadFailed();
+            else open(model, true);
+        });
+    }
+
+    private void loadFailed() {
+        new AlertDialog.Builder(this).setMessage(R.string.read_failed).setCancelable(false)
+            .setPositiveButton(R.string.retry, (dialog, which) -> load())
+            .setNegativeButton(android.R.string.cancel, (dialog, which) -> finish()).show();
+    }
+
+    private byte[] snapshot(int op) {
+        int size = (int)render(buffer, op, 0, 0);
+        if (size <= 0 || size > CAPACITY) throw new IllegalStateException("Rattle snapshot exceeds 64 KiB");
+        byte[] model = new byte[size];
+        buffer.position(0).limit(size);
+        buffer.get(model);
+        return model;
+    }
+
+    private void persist() {
+        dirty = true;
+        int id = ++saveId;
+        store.save(snapshot(STORE), (ignored, error) -> {
+            if (id != saveId || isDestroyed() || isFinishing()) return;
+            if (error == null) { dirty = false; return; }
+            new AlertDialog.Builder(this).setMessage(R.string.write_failed)
+                .setPositiveButton(R.string.retry, (dialog, which) -> persist())
+                .setNegativeButton(android.R.string.cancel, null).show();
+        });
+    }
+
+    @Override protected void onDestroy() {
+        if (opened) render(buffer, CLOSE, 0, 0);
+        opened = false;
+        super.onDestroy();
     }
 
     @Override protected void onRestoreInstanceState(Bundle saved) {
         // An old model must not populate unrelated new fields with old drafts.
+        binding = true;
         super.onRestoreInstanceState(resetDrafts ? new Bundle() : saved);
+        binding = false;
     }
 
     @Override protected void onSaveInstanceState(Bundle saved) {
         super.onSaveInstanceState(saved);
-        int size = (int)render(buffer, SAVE, 0, 0);
-        if (size <= 0 || size > CAPACITY) throw new IllegalStateException("Rattle snapshot exceeds 16 KiB");
-        byte[] model = new byte[size];
-        buffer.position(0).limit(size);
-        buffer.get(model);
-        saved.putByteArray("model", model);
+        if (opened) {
+            saved.putByteArray("model", snapshot(SAVE));
+            saved.putBoolean("dirty", dirty);
+        }
     }
 
-    private void submit(Node node) {
+    private void submit(Node node, int operation) {
         byte[] text = node.input.getText().toString().getBytes(StandardCharsets.UTF_8);
-        if (text.length > CAPACITY) {
+        if (text.length > MAX_INPUT) {
             node.input.setError(getString(R.string.too_long));
             return;
         }
         buffer.position(0).limit(CAPACITY);
         buffer.put(text);
-        dispatch(SUBMIT, node.arg, text.length);
+        dispatch(operation, node.arg, text.length);
     }
 
     private void dispatch(int operation, int token, int value) {
         long result = render(buffer, operation, token, value);
-        int size = (int)result;
-        if (size <= 0 || size > CAPACITY) throw new IllegalStateException("Invalid Rattle event, key or capacity");
-        int clear = (int)(result >>> 32);
-        if (operation == OPEN && clear == -1) resetDrafts = true;
-        else if (clear != 0) {
+        int flags = (int)(result >>> 32);
+        apply((int)result, flags, true);
+        if ((flags & PERSIST) != 0) {
+            if (store == null) throw new IllegalStateException("Application did not opt into persistence");
+            persist();
+        }
+    }
+
+    private static void copyNodes(SparseArray<Node> from, SparseArray<Node> to) {
+        to.clear();
+        for (int i = 0; i < from.size(); ++i) to.append(from.keyAt(i), from.valueAt(i));
+    }
+
+    private void apply(int size, int flags, boolean animate) {
+        binding = true;
+        int clear = flags & 0x00ffffff;
+        if (clear != 0) {
             Node field = nodes.get(clear);
             if (field != null && field.input != null) field.input.setText("");
         }
+        if ((flags & QUIET) != 0) { binding = false; return; }
+        if (size <= 0 || size > CAPACITY) throw new IllegalStateException("Invalid Rattle event, key or capacity");
         buffer.position(0).limit(size);
-        int index = 0;
+        boolean partial = (flags & BODY_ONLY) != 0;
+        int index = partial ? bodyStart : 0;
+        if (partial) copyNodes(header, next);
+        else back = null;
+        int focus = 0;
+        boolean entering = false;
         LinearLayout metrics = null;
         int cells = 0;
         while (true) {
-            int flags = buffer.get() & 255;
-            int kind = flags & 127;
+            int bits = buffer.get() & 255;
+            int kind = bits & 127;
             if (kind != METRIC && metrics != null) {
                 if (metrics.getChildCount() > cells) metrics.removeViews(cells, metrics.getChildCount() - cells);
                 metrics = null;
@@ -101,6 +207,52 @@ public final class RattleActivity extends Activity {
             int key = buffer.getInt();
             int arg = buffer.getInt();
             int length = buffer.getShort() & 65535;
+            if (kind == PAGE) {
+                if (page != arg) {
+                    entering = true;
+                    page = arg;
+                    nodes.clear();
+                    column.removeAllViews();
+                    scroll.scrollTo(0, 0);
+                }
+                continue;
+            }
+            if (kind == BODY) { bodyStart = index; copyNodes(next, header); continue; }
+            if (kind == FOCUS) { focus = arg; continue; }
+            if (kind == DATE_VALUE) { next.get(key).date = arg; continue; }
+            if (kind == SEED) {
+                Node field = next.get(arg);
+                if (field == nodes.get(arg)) buffer.position(buffer.position() + length);
+                else {
+                    byte[] initial = new byte[length];
+                    buffer.get(initial);
+                    field.input.setText(new String(initial, StandardCharsets.UTF_8));
+                    field.input.setSelection(field.input.length());
+                }
+                continue;
+            }
+            if (kind == ACCESSORY) {
+                LinearLayout row = (LinearLayout)column.getChildAt(index - 1);
+                if (next.get(key) != null) throw new IllegalStateException("Duplicate control key " + key);
+                Node item = nodes.get(key);
+                if (item == null || item.kind != kind) item = create(key, kind);
+                next.put(key, item);
+                if (row.getChildAt(1) != item.root) {
+                    if (row.getChildCount() == 2) row.removeViewAt(1);
+                    if (item.root.getParent() != null) ((LinearLayout)item.root.getParent()).removeView(item.root);
+                    row.addView(item.root, stackMetrics ? -1 : -2, -2);
+                }
+                boolean changed = item.label(buffer, length);
+                if (row.getChildAt(0) instanceof CheckBox) {
+                    CharSequence title = ((CheckBox)row.getChildAt(0)).getText();
+                    if (changed || title != item.relatedTitle) {
+                        item.relatedTitle = title;
+                        item.caption.setContentDescription(item.caption.getText() + ": " + title);
+                    }
+                }
+                item.arg = arg;
+                continue;
+            }
             if (kind == METRIC) {
                 if (metrics == null) {
                     metrics = (LinearLayout)place(index, -index - 1, METRIC).root;
@@ -119,10 +271,15 @@ public final class RattleActivity extends Activity {
             Node node = place(index, key == 0 ? -index - 1 : key, kind);
             ++index;
             if (kind == PROGRESS) {
-                if (node.arg != arg) progress((ProgressBar)node.root, arg, operation != OPEN);
+                if (node.arg != arg) progress((ProgressBar)node.root, arg, animate);
             } else {
                 node.label(buffer, length);
-                if (kind == CHECK) ((CheckBox)node.root).setChecked((flags & 128) != 0);
+                if (kind == CHECK) ((CheckBox)node.caption).setChecked((bits & 128) != 0);
+                if (kind == BACK) back = node;
+                if ((kind == CHECK || kind == SECONDARY) && buffer.get(buffer.position()) != ACCESSORY) {
+                    LinearLayout row = (LinearLayout)node.root;
+                    if (row.getChildCount() == 2) row.removeViewAt(1);
+                }
             }
             node.arg = arg;
         }
@@ -131,6 +288,37 @@ public final class RattleActivity extends Activity {
         nodes = next;
         next = old;
         next.clear();
+        binding = false;
+        if (Build.VERSION.SDK_INT >= 33) syncBack();
+        if (entering && animate) {
+            InputMethodManager keyboard = getSystemService(InputMethodManager.class);
+            Node field = nodes.get(focus);
+            if (field != null && field.input != null) {
+                field.input.requestFocus();
+                field.input.post(() -> {
+                    if (field.input.isAttachedToWindow() && field.input.hasFocus())
+                        keyboard.showSoftInput(field.input, InputMethodManager.SHOW_IMPLICIT);
+                });
+            } else keyboard.hideSoftInputFromWindow(column.getWindowToken(), 0);
+        }
+    }
+
+    private void syncBack() {
+        if (back != null && backCallback == null) {
+            android.window.OnBackInvokedCallback callback = () -> { if (back != null) dispatch(PRESS, back.arg, 0); };
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            backCallback = callback;
+        } else if (back == null && backCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                (android.window.OnBackInvokedCallback)backCallback);
+            backCallback = null;
+        }
+    }
+
+    @Override public void onBackPressed() {
+        if (back != null) dispatch(PRESS, back.arg, 0);
+        else super.onBackPressed();
     }
 
     /** Only controls have explicit keys. Passive labels are local to a position and kind. */
@@ -151,7 +339,8 @@ public final class RattleActivity extends Activity {
         final View root;
         final TextView caption;
         EditText input;
-        int arg;
+        int arg, date;
+        CharSequence relatedTitle;
         byte[] bytes;
 
         Node(int kind, View root, TextView caption, int top) {
@@ -197,7 +386,7 @@ public final class RattleActivity extends Activity {
             bar.setMax(1000);
             return new Node(kind, bar, null, dp(12));
         }
-        if (kind == NUMBER || kind == FIELD) {
+        if (kind == NUMBER || kind == FIELD || kind == EDIT) {
             LinearLayout group = new LinearLayout(this);
             group.setOrientation(LinearLayout.VERTICAL);
             TextView caption = text(16, true);
@@ -212,21 +401,41 @@ public final class RattleActivity extends Activity {
             // Do not silently filter pasted text into a different number.
             if (kind == NUMBER) input.setRawInputType(InputType.TYPE_CLASS_NUMBER);
             input.setImeOptions(EditorInfo.IME_ACTION_DONE);
+            // Bound the three live drafts in a session without truncating a paste
+            // or splitting an IME composition. Ordinary short edits allocate nothing here.
+            if (kind == EDIT) input.setFilters(new android.text.InputFilter[] {
+                (source, start, end, dest, from, to) -> {
+                    if (dest.length() - (to - from) + end - start <= 1365) return null;
+                    String proposed = dest.subSequence(0, from).toString() + source.subSequence(start, end)
+                                    + dest.subSequence(to, dest.length());
+                    if (proposed.getBytes(StandardCharsets.UTF_8).length <= 4096) return null;
+                    input.setError(getString(R.string.draft_limit));
+                    return dest.subSequence(from, to);
+                }
+            });
+            if (kind == EDIT) input.addTextChangedListener(new TextWatcher() {
+                public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                public void afterTextChanged(Editable text) {
+                    if (!binding && opened && nodes.get(key) == node) submit(node, CHANGE);
+                }
+            });
             input.setOnEditorActionListener((v, ime, event) -> {
                 if (nodes.get(key) != node) return false;
                 if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER) {
-                    if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) submit(node);
+                    if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) submit(node, SUBMIT);
                     return true;
                 }
                 if (ime != EditorInfo.IME_ACTION_DONE) return false;
-                submit(node);
+                submit(node, SUBMIT);
                 return true;
             });
             group.addView(caption, -1, -2);
             group.addView(input, -1, -2);
             return node;
         }
-        if (kind == PRIMARY || kind == SECONDARY || kind == SEND || kind == CHECK) {
+        if (kind == PRIMARY || kind == SECONDARY || kind == SEND || kind == CHECK ||
+                kind == BACK || kind == DATE || kind == ACCESSORY || kind == LINK) {
             boolean primary = kind == PRIMARY || kind == SEND;
             Button button = kind == CHECK ? new CheckBox(this) : new Button(this, null,
                 primary ? android.R.attr.buttonStyle : android.R.attr.borderlessButtonStyle);
@@ -235,10 +444,21 @@ public final class RattleActivity extends Activity {
             button.setAllCaps(false);
             button.setTextColor(getColor(kind == CHECK ? R.color.ink : primary ? R.color.onAccent : R.color.accent));
             if (primary) button.setBackgroundTintList(getColorStateList(R.color.accent));
-            Node node = new Node(kind, button, button, dp(primary ? 16 : 8));
+            if (kind == LINK || kind == BACK || kind == DATE) button.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            View root = button;
+            if (kind == CHECK || kind == SECONDARY) {
+                LinearLayout row = new LinearLayout(this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setOrientation(stackMetrics ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+                row.addView(button, stackMetrics ? new LinearLayout.LayoutParams(-1, -2)
+                                                 : new LinearLayout.LayoutParams(0, -2, 1));
+                root = row;
+            }
+            Node node = new Node(kind, root, button, dp(primary ? 16 : 8));
             button.setOnClickListener(v -> {
                 if (nodes.get(key) != node) return;
-                if (kind == SEND) submit(nodes.get(node.arg));
+                if (kind == SEND) submit(nodes.get(node.arg), SUBMIT);
+                else if (kind == DATE) pickDate(key, node);
                 else if (kind == CHECK) dispatch(TOGGLE, node.arg, ((CheckBox)v).isChecked() ? 1 : 0);
                 else dispatch(PRESS, node.arg, 0);
             });
@@ -252,6 +472,15 @@ public final class RattleActivity extends Activity {
         return new Node(kind, view, view, dp(kind == HEADING ? 24 : 8));
     }
 
+    private void pickDate(int key, Node node) {
+        Calendar start = Calendar.getInstance();
+        if (node.date != 0) start.set(node.date / 10000, (node.date / 100) % 100 - 1, node.date % 100);
+        int token = node.arg;
+        new DatePickerDialog(this, (picker, year, month, day) -> {
+            if (nodes.get(key) == node && token == node.arg)
+                dispatch(PICK, token, year * 10000 + (month + 1) * 100 + day);
+        }, start.get(Calendar.YEAR), start.get(Calendar.MONTH), start.get(Calendar.DAY_OF_MONTH)).show();
+    }
     private void bindMetric(LinearLayout row, int index, int length, int arg) {
         LinearLayout cell = (LinearLayout)row.getChildAt(index);
         if (cell == null) {

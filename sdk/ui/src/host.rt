@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The wire format is private to the SDK and its host. Session bytes are never a snapshot.
+//! Wire format private to the SDK and its host. Session bytes are never a snapshot.
 use crate::{Application, Event, Reader, Reply, Screen, Writer};
-use crate::screen::{Bindings, PRESS, SUBMIT, TOGGLE};
+use crate::screen::{Bindings, CHANGE, DATE, PRESS, SUBMIT, TOGGLE};
 
 const OPEN: u64 = 0;
 const SAVE: u64 = 4;
-const CAPACITY: usize = 16384;
+const CLOSE: u64 = 5;
+const CONFIG: u64 = 6;
+const STORE: u64 = 7;
+const SCRATCH: usize = 65536;
+const SESSION: usize = 16384;
+const MAX_INPUT: usize = 16384;
 const RESET_DRAFTS: u32 = 0xffff_ffff;
 
 struct Session<A: Application> {
@@ -20,55 +25,72 @@ fn load<A: Application>(bytes: &[u8]) -> Option<A> {
     if input.rest.is_empty() { Some(app) } else { None }
 }
 
-/// `buffer` is a private, zero-initialized 32 KiB allocation owned by one host instance.
-/// Call OPEN first, never relocate or modify the second half, and serialize calls on the UI thread.
-/// The low result word is the frame or snapshot length (0 = failure); the high word clears a draft.
+/// The host owns a private zeroed 80 KiB buffer. Serialize calls, never touch the
+/// last 16 KiB and CLOSE before releasing it. The final byte marks a live Session.
 pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, value: u32) -> u64 {
-    if core::mem::size_of::<Session<A>>() > CAPACITY { return 0; }
-    let ptr = unsafe { buffer.add(CAPACITY) } as *mut Session<A>;
+    if op == CONFIG { return A::persistent() as u64; }
+    if core::mem::size_of::<Session<A>>() >= SESSION { return 0; }
+    let ptr = unsafe { buffer.add(SCRATCH) } as *mut Session<A>;
     if !ptr.is_aligned() { return 0; }
-    let bytes = unsafe { core::slice::from_raw_parts_mut(buffer, CAPACITY) };
+    let live = unsafe { &mut *buffer.add(SCRATCH + SESSION - 1) };
+    if op == CLOSE || op == OPEN {
+        if *live != 0 {
+            *live = 0;
+            unsafe { core::ptr::drop_in_place(ptr); }
+        }
+        if op == CLOSE { return 1; }
+    }
+    let bytes = unsafe { core::slice::from_raw_parts_mut(buffer, SCRATCH) };
     let n = value as usize;
-    let mut clear = 0u32;
+    let mut flags = 0u32;
     if op == OPEN {
         let app = if n == 0 {
             A::init()
-        } else if n > CAPACITY {
+        } else if n > SCRATCH {
             return 0;
         } else if let Some(saved) = load::<A>(&bytes[..n]) {
             saved
         } else {
-            clear = RESET_DRAFTS;
+            flags = RESET_DRAFTS;
             A::init()
         };
         unsafe { ptr.write(Session { app, bindings: Bindings::new() }); }
+        *live = 1;
     }
-    // Only OPEN constructs a Session, from typed values, never from caller-provided bytes.
+    if *live == 0 { return 0; }
     let session = unsafe { &mut *ptr };
-    if op == SAVE {
+    if op == SAVE || op == STORE {
         let mut out = Writer::new(bytes);
         out.word(A::VERSION);
-        session.app.save(&mut out);
+        if op == STORE { session.app.store(&mut out); } else { session.app.save(&mut out); }
         return if out.failed { 0 } else { out.used as u64 };
     }
     if op != OPEN {
         let Some(binding) = session.bindings.lookup(token) else { return 0; };
-        if op != binding.kind { return 0; }
+        if op != binding.kind && !(op == SUBMIT && binding.kind == CHANGE) { return 0; }
         let message = binding.message;
+        if binding.kind == CHANGE && n > 4096 { return 0; }
         let event = match op {
             PRESS => Event::Press(message),
             TOGGLE if value <= 1 => Event::Toggle(message, value != 0),
-            SUBMIT if n <= CAPACITY => {
+            DATE => Event::Date(message, value),
+            SUBMIT | CHANGE if n <= MAX_INPUT => {
                 let Ok(text) = core::str::from_utf8(&bytes[..n]) else { return 0; };
-                Event::Submit(message, text)
+                if op == CHANGE { Event::Change(message, text) } else { Event::Submit(message, text) }
             }
             _ => return 0,
         };
-        if let Reply::Clear(key) = session.app.update(event) { clear = key; }
+        flags = session.app.update(event).flags;
+        if flags & Reply::QUIET.flags != 0 { return (flags as u64) << 32; }
     }
-    let mut ui = Screen::new(bytes, &mut session.bindings);
-    session.app.view(&mut ui);
+    let partial = op != OPEN && flags & Reply::BODY.flags != 0;
+    let mut ui = Screen::new(bytes, &mut session.bindings, partial);
+    if !partial {
+        session.app.view(&mut ui);
+        ui.start_body();
+    }
+    session.app.body(&mut ui);
     let len = ui.finish();
     if len == 0 { return 0; }
-    len | ((clear as u64) << 32)
+    len | ((flags as u64) << 32)
 }
