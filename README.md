@@ -62,7 +62,7 @@ flowchart LR
   V[Optional AnTT checks] -.-> D
 ```
 
-[Architecture](docs/architecture.md) · [Installation and compatibility](docs/installation.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+[Architecture](docs/architecture.md) · [Installation and compatibility](docs/installation.md) · [Roadmap](docs/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
 
 Independent project, not affiliated with Anthropic. [Rattle](https://github.com/anthropics/rattle) is an unaudited research preview. Use trusted inputs only. The server itself is built without proofs. See [security and trust boundaries](SECURITY.md).
 
