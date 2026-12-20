@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- [Cross-build ARM64 programs and a Linux server package](docs/platforms.md#experimental-arm64-builds) from an x86-64 checkout. This experimental path is separate from the release and does not support formal verification.
 - The checkout now contains the pinned Rattle, AnTT and x86 model sources in `language/`. Run server development commands from `lsp/`. The installed `rattle-lsp` command and protocols are unchanged.
 - [Build the SDK locally](docs/installation.md#build-the-sdk-locally) from the bundled standard library and trusted Rattle and AnTT executables.
 - [Package a local SDK](docs/installation.md#rebuild-the-release) and [install proof inputs from Bazel](docs/installation.md#build-proof-inputs-locally) without downloading prebuilt archives. Both paths enforce the release input digests.

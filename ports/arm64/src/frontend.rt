@@ -1,0 +1,39 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Adapted by rattle-lsp contributors from compiler/cli/{bootstrap/src/main,rattle/src/bodies}.rt.
+// Only the two steps used by the ARM64 driver. No Rust AnTT facade or optimizer.
+#![dialect(Rust)]
+
+use cli::arguments::{Arguments, Step};
+use cli::{disk, exports, render, steps};
+use mir_library::Visible;
+use pool::Pool;
+
+fn compile(words: &[String]) -> Result<(), String> {
+    let args = Arguments::parse(words)?;
+    if !matches!(args.step, Step::Interface | Step::Bodies)
+        || args.export_output.is_some() || !args.if_io_tests.is_empty()
+    {
+        return Err(String::from("expected interface or bodies without exports or test selection"));
+    }
+    disk::remove_old_output(args.output)?;
+    let pool = Pool::new(args.threads.unwrap_or(1));
+    if matches!(args.step, Step::Interface) {
+        return steps::interface(&args, &pool);
+    }
+
+    let (mut session, mut versions) = steps::open_for_linking(&args, &pool)?;
+    let result = session.bodies_and_interfaces(&pool);
+    steps::check_layouts(&args, &session)?;
+    let (bodies, interface, layouts) = result.map_err(|errors| render::errors(&session, &errors))?;
+    steps::add_own_versions(&mut versions, &interface, &layouts);
+    let parts = mir_library::to_parts(&bodies, false);
+    let exported = mir_library::to_parts(&bodies.export(Visible::Generic), false);
+    versions.add_encoded("all bodies", &parts.0);
+    versions.add_encoded("exported bodies", &exported.0);
+    exports::write(args.output, versions, args.limits, parts)
+}
+
+fn main() -> std::process::ExitCode {
+    cli::finish(compile(&std::env::args().skip(1).collect::<Vec<_>>()))
+}

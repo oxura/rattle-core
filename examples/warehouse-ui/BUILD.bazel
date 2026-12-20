@@ -1,6 +1,11 @@
 # Static project description for rattle-lsp. build.sh supplies RPUI and links SDL.
 rattle_library(name = "rpui", root = "build/rpui/src/lib.rt", deps = ["//library/std"])
 rattle_binary(
+    name = "check",
+    root = "src/check.rt",
+    deps = ["//library/std", "//examples/warehouse:inventory", ":rpui"],
+)
+rattle_binary(
     name = "desk",
     deps = ["//library/std", "//examples/warehouse:inventory", ":rpui"],
     cc_deps = [":sdl"],

@@ -246,14 +246,6 @@ def _run(box, root, parent, stage, args, output, codegen, products, out):
 
 def _session(connection, directory, root, sandbox, libs, parent, cache):
     inputs, out = directory / 'input', directory / 'out'
-    inputs.mkdir()
-    out.mkdir()
-    # file!() must expand as it did during the semantic preview. Only
-    # uploaded inputs are mounted here, never the live workspace.
-    box = sandbox + ['--ro-bind', _compiler(root), '/tools/rattle', '--ro-bind', inputs, '/workspace',
-                     '--bind', out, '/out', '--chdir', '/out']
-    for tree in TREES:
-        box.extend(['--ro-bind', root / tree, '/' + tree])
     files = {}
     size = 0
     used, products = set(), set()
@@ -287,12 +279,21 @@ def _session(connection, directory, root, sandbox, libs, parent, cache):
                                       allow_nan=False, separators=(',', ':'))
                 response = dict(ok=True, sha256=hashlib.sha256(data.encode()).hexdigest())
             elif not begun and op == 'begin':
+                if root is None:
+                    raise ValueError('proof execution is unavailable in the experimental ARM64 package')
                 if not root.is_dir():
                     raise ValueError('proof runtime unavailable; run setup-proof.sh')
                 _check_environment(root)
                 scope = request.get('scope', '')
                 if not isinstance(scope, str) or any(ch not in 'pl-' for ch in scope):
                     raise ValueError('invalid verification scope')
+                inputs.mkdir()
+                out.mkdir()
+                # Match file!() paths in preview. Never mount the live workspace.
+                box = sandbox + ['--ro-bind', _compiler(root), '/tools/rattle',
+                                 '--ro-bind', inputs, '/workspace', '--bind', out, '/out', '--chdir', '/out']
+                for tree in TREES:
+                    box.extend(['--ro-bind', root / tree, '/' + tree])
                 begun = True
                 response = dict(ok=True, environment=PIN)
             elif begun and op == 'file' and not used:
@@ -372,7 +373,7 @@ def _serve(listener, folder, root, sandbox, libs, parent):
                     pass  # The server may have closed its side during a stage.
 
 
-def attach(sandbox, libs):
+def attach(sandbox, libs, *, allow_proofs):
     """Keep dev.py's exec/stdio lifecycle. Watch its PID even across exec and SIGKILL."""
     cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
     root = Path(os.environ.get('RATTLE_PROOF_DIR') or cache / 'rattle-lsp/proof-3237c14')
@@ -390,7 +391,7 @@ def attach(sandbox, libs):
             with open(os.devnull, 'r+b') as null:
                 for fd in (0, 1, 2):
                     os.dup2(null.fileno(), fd)
-            _serve(listener, folder, root, sandbox, libs, parent)
+            _serve(listener, folder, root if allow_proofs else None, sandbox, libs, parent)
         finally:
             shutil.rmtree(folder)
             os._exit(0)

@@ -1,0 +1,54 @@
+// SPDX-License-Identifier: Apache-2.0
+// Unit conversion adapted from Anthropic PBC's compiler/cli/rattle/src/build/whole.rt (2026).
+#![dialect(Rust)]
+
+use arm64_macos::{Arm64Os, compile_program_for};
+use cli::{disk, header::Kind, steps};
+use codegen::{Named, Unit};
+use limits::CompilationConfig;
+use mir_library::Bodies;
+use object::Rope;
+
+fn unit(bodies: Bodies) -> Result<Unit, String> {
+    if let Some(name) = bodies.foreign().first() {
+        return Err(format!("foreign function `{}` needs an ABI adapter; not supported", name.as_str()));
+    }
+    let (functions, declarations) = bodies.into_items();
+    let mut defined = Vec::with_capacity(functions.len());
+    for it in functions {
+        let Some(source) = it.source else {
+            return Err(format!("missing body for `{}`; supply a complete .rtb", it.name.as_str()));
+        };
+        defined.push(Named::new(it.id, it.name, source.function));
+    }
+    let declarations = declarations.into_iter()
+        .map(|it| Named::new(it.id, it.name, it.declaration)).collect();
+    Ok(Unit::new(defined, declarations))
+}
+
+fn link(args: &[String]) -> Result<(), String> {
+    if args.len() < 5 {
+        return Err("usage: arm64-link aarch64-linux|arm64-macos CRATE OUTPUT BODIES...".to_string());
+    }
+    let os = match args[1].as_str() {
+        "aarch64-linux" => Arm64Os::Linux,
+        "arm64-macos" => Arm64Os::Macos,
+        other => return Err(format!("unsupported target `{other}`")),
+    };
+    let limits = CompilationConfig::default();
+    let mut versions = Vec::new();
+    let mut units = Vec::new();
+    for path in &args[4..] {
+        let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
+        versions.push(version);
+        units.push(unit(bodies)?);
+    }
+    steps::check_versions(&versions)?;
+    steps::check_ids(&units, &args[2])?;
+    let bytes = compile_program_for(os, &units, &args[2], None, limits)?;
+    disk::write_executable(&args[3], &Rope::from_vec(bytes))
+}
+
+fn main() -> std::process::ExitCode {
+    cli::finish(link(&std::env::args().collect::<Vec<_>>()))
+}

@@ -1,0 +1,1 @@
+rattle_binary(name = "stock", root = "tests/stock.rt", deps = ["//examples/warehouse:inventory"])

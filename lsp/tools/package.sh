@@ -5,17 +5,30 @@ cd "$(dirname "$0")/.."
 source tools/inputs.sh
 export LC_ALL=C
 umask 022
-[[ $# == 0 || ( $# == 1 && $1 == --local ) ]] || { echo "usage: $0 [--local]" >&2; exit 2; }
 read -r _ version _ < <(./dev.py --version)
 name=rattle-lsp-$version-linux-x86_64
-mkdir -p ../dist
-stage=$(mktemp -d ../dist/.package.XXXXXXXX)
+dest=../dist
+arch=x86_64
+if [[ ${1:-} == --arm64 ]]; then
+    arch=aarch64
+    name=rattle-lsp-$version-experimental-linux-aarch64
+    dest=../build/arm64/package
+    shift
+fi
+[[ $# == 0 || ( $# == 1 && $1 == --local ) ]] || { echo "usage: $0 [--arm64] [--local]" >&2; exit 2; }
+mkdir -p "$dest"
+stage=$(mktemp -d "$dest/.package.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 pkg=$stage/$name
-install -Dm755 build/rattle-lsp "$pkg/build/rattle-lsp"
+if [[ $arch == x86_64 ]]; then
+    install -Dm755 build/rattle-lsp "$pkg/build/rattle-lsp"
+    install -m755 setup-proof.sh "$pkg/"
+    install -Dm644 tools/inputs.sh "$pkg/tools/inputs.sh"
+else
+    ../ports/arm64/build.py --server
+    install -Dm755 ../build/arm64/aarch64-linux/rattle_lsp "$pkg/build/rattle-lsp-aarch64"
+fi
 install -m755 dev.py "$pkg/rattle-lsp"
-install -m755 setup-proof.sh "$pkg/"
-install -Dm644 tools/inputs.sh "$pkg/tools/inputs.sh"
 install -m644 proof_host.py ../LICENSE ../NOTICE "$pkg/"
 
 if [[ ${1:-} == --local ]]; then
@@ -41,6 +54,12 @@ runtime=$(pack "$pkg" .toolchain notices | sha256sum)
     exit 1
 }
 pack "$stage" "$name" | gzip -n -9 > "$stage/$name.tar.gz"
+if [[ $arch == aarch64 ]]; then
+    (cd "$stage" && sha256sum "$name.tar.gz" > SHA256SUMS)
+    mv "$stage/$name.tar.gz" "$stage/SHA256SUMS" "$dest/"
+    cat "$dest/SHA256SUMS"
+    exit 0
+fi
 sum=$(sha256sum < "$stage/$name.tar.gz")
 sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/${sum%% *}/g" tools/install.sh.in > "$stage/install.sh"
 (cd "$stage" && sha256sum "$name.tar.gz" install.sh > SHA256SUMS)

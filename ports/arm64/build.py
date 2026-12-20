@@ -1,0 +1,102 @@
+#!/usr/bin/env -S python3 -E -s -S -B
+"""Experimental ARM64 build using Rattle's frontend on x86-64 or Linux ARM64."""
+
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / 'build/arm64'
+sys.path.insert(0, str(ROOT / 'lsp'))
+import dev
+
+
+def sources(workspace, target, server):
+    if server:
+        graph = dev.crates(dev.UPSTREAM, dev.DIRECT)
+        for label, crate in graph.items():
+            path = '/listings.rt' if label.name == 'table_listings' else f'/src/language/rattle/{crate.root}'
+            yield label, path, crate.deps
+        yield dev.Target('', 'rattle_lsp'), '/src/lsp/src/main.rt', [dev.CORE, dev.STD, *dev.DIRECT]
+    else:
+        selected = dev._label(target)
+        graph = dev.crates(workspace, [selected])
+        if not graph[selected].binary:
+            raise ValueError(f'{selected} is not a program')
+        for label, crate in graph.items():
+            if crate.proof_unsupported:
+                options = crate.proof_unsupported.removeprefix('unsupported proof configuration: ')
+                raise ValueError(f'{label}: unsupported cross-build options: {options}')
+            yield label, f'/src/{crate.root}', crate.deps
+
+
+def build(workspace, units, platform, folder, *, hosted=False):
+    # The ARM64 host needs only the SDK libraries, not the x86-64 SDK tools.
+    box = dev.SANDBOX + ['--ro-bind', workspace, '/src', '--ro-bind', dev.SDK / 'lib', '/sdk/lib',
+                         '--ro-bind', OUT / 'listings.rt', '/listings.rt', '--bind', folder, '/work', '--chdir', '/work']
+    frontend, linker = dev.SDK / 'bin/rattle', OUT / 'arm64-link'
+    emulator = []
+    if hosted:
+        frontend, linker = OUT / 'host/rattle-front', OUT / 'host/arm64-link'
+        if os.uname().machine != 'aarch64':
+            qemu = shutil.which('qemu-aarch64-static')
+            if not qemu:
+                raise ValueError('install qemu-aarch64-static for --hosted on a non-ARM64 host')
+            box.extend(['--ro-bind', qemu, '/qemu'])
+            emulator = ['/qemu', '-cpu', 'cortex-a53']
+    box.extend(['--ro-bind', frontend, '/front', '--ro-bind', linker, '/link', *emulator])
+    libs = [dev.CORE]
+    if any(dep in dev.SDK_LIBS and dep != dev.CORE for _, _, deps in units for dep in deps):
+        libs = list(dev.SDK_LIBS)
+    bodies = [dev.SDK_LIBS[label] + '.rtb' for label in libs]
+    main = units[-1][0]
+    names = set(dev.LIBS.split(','))
+    for label, path, deps in units:
+        name = label.name
+        if name in names:
+            raise ValueError(f'duplicate or reserved crate name: {name}')
+        names.add(name)
+        flags = ['--threads', '4', '--library-crates', dev.LIBS, '--crate-name', name]
+        for dep in deps:
+            stem = dev.SDK_LIBS.get(dep, dep.name)
+            flags.extend(['--interface', stem + '.rti', '--codegen-interface', stem + '.rtc'])
+        if label != main:
+            subprocess.run(box + ['/front', 'interface', *flags, '--output', name + '.rti',
+                                  '--codegen-output', name + '.rtc', path], check=True)
+        bodies.append(name + '.rtb')
+        subprocess.run(box + ['/front', 'bodies', *flags, '--output', bodies[-1], path], check=True)
+    subprocess.run(box + ['/link', platform, main.name, 'program', *bodies], check=True)
+    return Path(folder) / 'program'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--target', metavar='//PACKAGE:NAME')
+    source.add_argument('--server', action='store_true', help='compile this checkout’s semantic server')
+    parser.add_argument('--workspace', type=Path, default=Path.cwd())
+    parser.add_argument('--hosted', action='store_true', help='run both compiler steps and linker on Linux ARM64')
+    parser.add_argument('--platform', choices=['aarch64-linux', 'arm64-macos'], default='aarch64-linux')
+    args = parser.parse_args()
+    if not (OUT / ('host/arm64-link' if args.hosted else 'arm64-link')).is_file():
+        parser.error('run ports/arm64/setup.sh first')
+    root = ROOT if args.server else args.workspace.resolve()
+    try:
+        units = list(sources(root, args.target, args.server))
+        output = OUT / args.platform / units[-1][0].name
+        output.parent.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=OUT) as folder:
+            build(root, units, args.platform, folder, hosted=args.hosted).replace(output)
+        print(f'Built {output} (unproved)', file=sys.stderr)
+    except subprocess.CalledProcessError as exc:
+        sys.exit(f'ARM64 build failed (exit {exc.returncode}); no output installed')
+    except (OSError, ValueError, SyntaxError) as exc:
+        sys.exit(str(exc))
+
+
+if __name__ == '__main__':
+    main()

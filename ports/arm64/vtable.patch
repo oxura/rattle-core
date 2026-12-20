@@ -1,0 +1,103 @@
+--- a/rattle/compiler/backend/arm64/src/data.rt
++++ b/rattle/compiler/backend/arm64/src/data.rt
+@@ -1,12 +1,13 @@
+ // Copyright 2026 Anthropic PBC
+ // SPDX-License-Identifier: Apache-2.0
+ 
++// Modified by rattle-lsp contributors: only emit fully instantiated method descriptors.
+ //! Statics, descriptors, vtables (dyn tables), thread locals, interning, and pointer relocations.
+ 
+ use crate::buf::*;
+ use base::ItemId;
+ use layout::{Concrete, Environment, Types, View};
+-use mir::{Constant, Declaration, Generics, Static, Ty};
++use mir::{Constant, Declaration, Generics, PackedFunction, Static, Ty};
+ use std::collections::HashMap;
+ 
+ /// A pointer inside a data/rodata/descriptor/table item that `Start` must relocate by `BaseReg`.
+@@ -452,6 +453,7 @@
+     types: &mut Types<'_>,
+     target: Concrete,
+     interner: &mut Interner,
++    functions: &HashMap<u64, &PackedFunction>,
+ ) -> Result<EncodedData, String> {
+     if let View::Witness(impl_id) = types.view(target) {
+         if let Some(Declaration::Impl(imp)) = types.declaration(impl_id) {
+@@ -465,7 +467,18 @@
+             while i < rows {
+                 let row_off = (i as u64).wrapping_mul(16);
+                 if i < mcount {
+-                    if let Ok((fn_id, fn_args)) = types.method(target, trait_id, i as u32) {
++                    let (fn_id, fn_args) = types.method(target, trait_id, i as u32)
++                        .map_err(|_| String::from("arm64: cannot resolve vtable method"))?;
++                    let Some(f) = functions.get(&fn_id.to_bits()) else {
++                        return Err(String::from("arm64: missing vtable method"));
++                    };
++                    // A witness supplies only the impl's arguments. Method-level
++                    // generics are supplied at a static call, never by this slot.
++                    let arity = f.get().generics.parameter_count as usize;
++                    if fn_args.len() > arity {
++                        return Err(String::from("arm64: invalid vtable method arity"));
++                    }
++                    if fn_args.len() == arity {
+                         let cid = interner.intern_descriptor(fn_id, fn_args);
+                         relocs.push(PtrReloc {
+                             offset: row_off,
+--- a/rattle/compiler/backend/arm64/src/emit.rt
++++ b/rattle/compiler/backend/arm64/src/emit.rt
+@@ -449,6 +449,7 @@
+     /// Resolve a `FunctionRef` into either a direct `ItemKey` or code address loaded into `X16`.
+     #[partial]
+     fn resolve_callee(&mut self, fref: &FunctionRef<'_>) -> Result<Option<ItemKey>, String> {
++        check_method_args(fref)?;
+         match fref {
+             FunctionRef::Function(id, gargs) => {
+                 // Check if this is an extern foreign adapter call (`foreign_id(...)`)!
+@@ -547,6 +548,7 @@
+     /// Resolve a `FunctionRef` to a function pointer value (`descriptor + 8`) into `X0`.
+     #[partial]
+     fn eval_function_pointer(&mut self, fref: &FunctionRef<'_>) -> Result<(), String> {
++        check_method_args(fref)?;
+         match fref {
+             FunctionRef::Function(id, gargs) => {
+                 let mut concrete_args = Vec::new();
+@@ -2496,6 +2498,20 @@
+     }
+ }
+ 
++// Modified by rattle-lsp contributors: a generic call needs a concrete receiver
++// and all its own arguments. Never read a non-dispatchable vtable slot.
++#[partial]
++fn check_method_args(fref: &FunctionRef<'_>) -> Result<(), String> {
++    if let FunctionRef::Method(witness, _, _, args) = fref {
++        for arg in args.clone() {
++            if !matches!(witness, GenericArg::Known(_)) || !matches!(arg, GenericArg::Known(_)) {
++                return Err(String::from("arm64: dynamic generic methods are not supported"));
++            }
++        }
++    }
++    Ok(())
++}
++
+ /// Compile one monomorphized MIR `Function` at `generic_args` into an ARM64 `CodeBuf`.
+ #[partial]
+ pub fn compile_function(
+--- a/rattle/compiler/backend/arm64/src/lib.rt
++++ b/rattle/compiler/backend/arm64/src/lib.rt
+@@ -1,6 +1,7 @@
+ // Copyright 2026 Anthropic PBC
+ // SPDX-License-Identifier: Apache-2.0
+ 
++// Modified by rattle-lsp contributors: pass function signatures to the vtable builder.
+ //! Native Apple Silicon ARM64 Mach-O backend for Rattle.
+ //!
+ //! Compiles MIR [`Unit`]s directly into a self-signed 64-bit ARM64 Mach-O executable
+@@ -254,7 +255,7 @@
+             let Some(&target) = interner.tables.get(key.id as usize) else {
+                 return Err(String::from("arm64: internal missing table in interner"));
+             };
+-            let enc = data::encode_table(&mut types, target, &mut interner)?;
++            let enc = data::encode_table(&mut types, target, &mut interner, &funcs)?;
+             if enc.relocs.is_empty() {
+                 rodata_items.push((key, enc));
+             } else {

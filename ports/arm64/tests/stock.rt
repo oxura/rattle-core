@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+// No platform services: both native and LLVM backends can run this exact MIR.
+use inventory::{Stock, try_post};
+
+fn main() -> u8 {
+    let stock = Stock { free: 4, held: 8, sent: 10 };
+    let after = try_post(stock, 3);
+    if after.free != 4 || after.held != 5 || after.sent != 13 { return 1; }
+    let refused = try_post(after, 6);
+    if refused.free != 4 || refused.held != 5 || refused.sent != 13 { return 2; }
+    let mut held = 0u16;
+    while held < 256 {
+        let mut qty = 0u16;
+        while qty < 256 {
+            for sent in [0u16, 10, 127, 254, 255] {
+                let before = Stock { free: 19, held: held as u8, sent: sent as u8 };
+                let result = try_post(before, qty as u8);
+                let shipped = if qty <= held && sent + qty <= 255 { qty } else { 0 };
+                if result.free != 19 || result.held as u16 + shipped != held || result.sent as u16 != sent + shipped {
+                    return 3;
+                }
+            }
+            qty += 1;
+        }
+        held += 1;
+    }
+    after.sent
+}

@@ -8,7 +8,7 @@ The release runs on **x86-64 Linux with AVX2**. Use an x86-64-v3 CPU, a kernel w
 | Windows x64 | A suitable [WSL 2](https://learn.microsoft.com/en-us/windows/wsl/compare-versions) distribution or an SSH host. WSL 1 and native Windows are not targets. Keep the project and cache on the Linux filesystem. |
 | macOS Intel | An x86-64 Linux VM exposing AVX2, or an SSH host. No Mach-O executable. |
 | macOS Apple Silicon | An x86-64 Linux SSH host. [Intel translation in ARM Linux VMs](https://developer.apple.com/documentation/Virtualization/running-intel-binaries-in-linux-vms) is not a native port; the Linux guest, CPU flags and sandbox are separate requirements. |
-| Linux ARM64 | An x86-64 Linux SSH host. A full x86-64 guest would require CPU emulation, not just an `amd64` container image. |
+| Linux ARM64 | For the release, use an x86-64 Linux SSH host. An [experimental cross-build](#experimental-arm64-builds) is available from source. |
 
 The tested execution environments are Linux x86-64 on hardware and a Linux x86-64 KVM guest. WSL, macOS hosts, translation and ARM hardware have not been validated. A successful remote request demonstrates the transport, not native support on the client.
 
@@ -45,6 +45,37 @@ For WSL 2, install **inside** the Linux distribution. A Windows client can invok
 The server is Rattle code linked with the compiler. Upstream [supports one target](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#limitations). Its [linker](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/compiler/backend/link/src/elf.rt) writes x86-64 ELF relocations. ABI tables, SDK layouts, OS interfaces and the [x86/Linux model](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/x86-model) are target-specific. Verification also uses prechecked Linux logic and an exact compiler identity. A verdict concerns that model, not the client OS.
 
 The Python launcher uses Linux namespace mounts and memory-backed descriptors; the proof host uses a local socket and process descriptors. Packaging those scripts alone wouldn't move the compiler or establish equivalent isolation on another OS.
+
+## Experimental ARM64 builds
+
+Start on a trusted [x86-64 Linux source checkout](installation.md#build-from-source) with the project SDK, Git, `flock` and GNU `patch`. These are local experiments, not release artifacts. No ARM hardware or macOS host has been validated.
+
+```sh
+./lsp/setup.sh                       # skip if the SDK is already installed
+./ports/arm64/setup.sh               # cross-linker and Linux ARM64 host tools
+./ports/arm64/build.py --target //ports/arm64:stock
+./ports/arm64/build.py --hosted --target //ports/arm64:stock
+./ports/arm64/test.py --samples     # requires qemu-aarch64-static
+./lsp/tools/package.sh --arm64       # builds the server and an isolated Linux archive
+```
+
+Use `--arm64 --local` with a locally built SDK and generated notices. The package goes to `build/arm64/package/`, not `dist/`. Copy the archive and `SHA256SUMS` to an empty directory, run `sha256sum -c SHA256SUMS`, extract the archive and run its `rattle-lsp` with Python 3.11+, bubblewrap and a Linux kernel with the same sandbox features as the x86-64 release. On x86-64, launching that package requires a registered AArch64 `binfmt_misc` interpreter that works inside the sandbox. The tests of generated programs invoke QEMU explicitly.
+
+Run `./ports/arm64/test.py --package /path/to/extracted/rattle-lsp` to check the launcher, LSP, warehouse walkthrough and proof isolation. The package supports editing and analysis, including CLI/JSON and MCP. It has no proof installer. Proof execution returns `unavailable` even when a host proof cache is present. Check-only edit plans can still use the local hashing service. An x86-64 MIR verdict is **not** evidence for emitted ARM instructions.
+
+### Running the compiler on ARM64
+
+By default `build.py` runs the x86-64 SDK and cross-linker. `--hosted` runs `build/arm64/host/rattle-front` and `build/arm64/host/arm64-link`, both AArch64 executables. On x86-64 the driver explicitly runs them under `qemu-aarch64-static`. The host experiment needs the prebuilt SDK libraries, but not its compiler executable. The two builds should give byte-identical `.rti`, `.rtc`, `.rtb` and ELF files for the stock example.
+
+The [frontend adapter](../ports/arm64/src/frontend.rt) uses upstream's argument parser, session, layout checks and serializers for `interface` and complete `bodies` only. The upstream bootstrap command lacks `bodies`; the full CLI links the AnTT Rust facade. This is not a self-hosting bootstrap, optimizing compiler, prover or drop-in replacement for `rattle`. The compiler tools are separate from the server package.
+
+### Scope and provenance
+
+- The [build driver](../ports/arm64/build.py) accepts explicit static targets from the server's project model, relative to `--workspace` (default: current directory), or `--server` for this checkout. It generates complete `.rtb` bodies with the existing compiler. The [linker](../ports/arm64/src/main.rt) checks compiler identity, limits, body availability, crate versions and item IDs before emission. It does not verify programs. Only use trusted compiler inputs.
+- [xymoxy's Rattle emitter](https://github.com/xymoxy/rattle/tree/f303a4ba99bf85ee89e3bea5788657ffcc01db6b/rattle/compiler/backend/arm64) and runtime tests are pinned by commit and archive digest. A [local patch](../ports/arm64/vtable.patch) keeps methods needing more type arguments out of dynamic dispatch slots and rejects unsupported dynamic generic calls. The main compiler, SDK and proof pins are unchanged. The cached archive is under `build/arm64/`; an unexpected repack fails closed.
+- Linux produces a static AArch64 ELF, tested under QEMU's Cortex-A53 model. The frontend still uses upstream's x86-64 Linux layout and target constants. The runtime translates a subset of OS calls and structures. Foreign calls, including the SDL bridge, are not supported. The [headless warehouse renderer](warehouse.md#run-the-interactive-example) can be cross-built after `./examples/warehouse-ui/build.sh --test` using `./ports/arm64/build.py --target //examples/warehouse-ui:check`.
+- `./ports/arm64/build.py --server --platform arm64-macos` emits a Mach-O executable under `build/arm64/arm64-macos/`. This tests encoding only, not execution, code signing acceptance or a macOS sandbox. Neither format is an Android shared library.
+- Optional comparison: build [roscopeco's translator](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos/rattle-arm64) with `cargo build --frozen` in that directory, then pass `--llvm /absolute/path/to/target/debug/rattle-arm64` to `test.py` with Clang and `ld.lld` installed. Both generators consume the same inventory and test bodies. The LLVM test compiles a Darwin object, then retargets the freestanding calculation to Linux with only an exit instruction sequence. It does not run the Darwin runtime or supply a general Linux LLVM backend.
 
 ## WebAssembly
 

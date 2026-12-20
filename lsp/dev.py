@@ -18,6 +18,10 @@ SDK = ROOT / '.toolchain/rattle'
 SOURCES = ROOT.parent / 'language'
 UPSTREAM = SOURCES / 'rattle'
 OUT = ROOT / 'build'
+# Experimental packages carry only the cross-built engine. Never select it over a source build.
+ARM_ENGINE = OUT / 'rattle-lsp-aarch64'
+ARM_PACKAGE = ARM_ENGINE.is_file() and not (ROOT / 'src/main.rt').is_file()
+ENGINE = ARM_ENGINE if ARM_PACKAGE else OUT / 'rattle-lsp'
 INTERFACES = OUT / 'interfaces'
 LIBS = 'core,os,access,heap,global,alloc,std'
 SANDBOX = ['bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
@@ -359,7 +363,7 @@ def _stat_identity(path):
 def _fingerprint(plan):
     # Stat identities keep agent startup cheap while binding the plan to the
     # trusted compiler and exactly the interface files consumed by its units.
-    identities = {'server': _stat_identity(OUT / 'rattle-lsp')}
+    identities = {'server': _stat_identity(ENGINE)}
     for target in (CORE, STD):
         for extension in ('.rti', '.rtc'):
             path = SDK / 'lib' / (target.name + extension)
@@ -383,7 +387,7 @@ def _fingerprint(plan):
 
 def _launch(workspace, targets, mode=None, params=None):
     box = SANDBOX + [
-        '--ro-bind', SDK / 'lib', '/sdk/lib', '--ro-bind', OUT / 'rattle-lsp', '/rattle-lsp',
+        '--ro-bind', SDK / 'lib', '/sdk/lib', '--ro-bind', ENGINE, '/rattle-lsp',
     ]
     server = ['/rattle-lsp', '/sdk/lib']
     if workspace is None:
@@ -398,7 +402,7 @@ def _launch(workspace, targets, mode=None, params=None):
     if mode in ('verify', 'proof', 'edit', 'mcp'):
         sys.dont_write_bytecode = True
         import proof_host
-        box.extend(proof_host.attach(SANDBOX, LIBS))
+        box.extend(proof_host.attach(SANDBOX, LIBS, allow_proofs=not ARM_PACKAGE))
     with os.fdopen(os.memfd_create('project'), 'w', encoding='utf-8') as plan_file:
         json.dump(plan, plan_file, separators=(',', ':'))
         plan_file.seek(0)
@@ -415,10 +419,13 @@ def _launch(workspace, targets, mode=None, params=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     operations = ('search', 'inspect', 'context', 'diagnostics', 'impact', 'preview', 'verify', 'proof', 'edit')
-    actions = ['setup-proof', 'mcp', *operations]
+    actions = ['mcp', *operations]
+    if not ARM_PACKAGE:
+        actions.insert(0, 'setup-proof')
     if (ROOT / 'src/main.rt').is_file():
         actions.insert(0, 'build')
-    parser.add_argument('--version', action='version', version='rattle-lsp 0.1.0 (Rattle 3237c14, x86_64-linux)')
+    platform = 'aarch64-linux experimental' if ARM_PACKAGE else 'x86_64-linux'
+    parser.add_argument('--version', action='version', version=f'rattle-lsp 0.1.0 (Rattle 3237c14, {platform})')
     parser.add_argument('action', nargs='?', choices=actions)
     parser.add_argument('--stdio', action='store_true', help='serve LSP on standard input/output (default)')
     parser.add_argument('--workspace', type=Path, help='read-only project directory or Bazel package')

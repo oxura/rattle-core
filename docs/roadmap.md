@@ -36,6 +36,8 @@ For each candidate, pin a commit, review the diff and licenses (including assets
 
 The [warehouse desktop experiment](warehouse.md#run-the-interactive-example) exercises the RPUI renderer with a separate SDL3 window adapter. It is an opt-in source build, not part of the language server package.
 
+The [ARM64 experiment](platforms.md#experimental-arm64-builds) cross-builds the warehouse logic, headless renderer and server. It also tests an ARM64-hosted compiler subset against the cross-build. QEMU covers Linux user mode; Apple Silicon execution, real hardware and a full toolchain bootstrap are separate gates.
+
 ## 3. Unify project builds
 
 Give the compiler, LSP, CLI and MCP the same project roots, dependency graph, target settings and SDK identity. Make creating, running, testing, verifying and packaging an application possible without hand-editing compiler build rules. Measure incremental builds against clean builds and compare their outputs before reusing more work.
