@@ -56,6 +56,30 @@ record(s, serial)
 
 These values follow from the source. The walkthrough does not execute a warehouse binary.
 
+## Run the interactive example
+
+The [desktop example](../examples/warehouse-ui/src/desk.rt) uses the same [inventory module](../examples/warehouse/src/inventory.rt) as the investigation. It calls `try_post` instead of the deliberately broken `dispatch`. The library accepts any `u8` quantity: zero, an excessive quantity or an overflowing shipment total must leave **all** stock fields unchanged. The UI keeps a session log in memory. Nothing here applies the proposed edit to the original program.
+
+On Linux x86-64, use the [source SDK](installation.md) and run the following from the repository root. The first build downloads a checksum-pinned [RPUI revision](https://github.com/avias8/rpui/tree/ae40c408f9b067586773701397634d4dff2b9502) and the [Inter license](https://github.com/rsms/inter/blob/e3a3d4c57d5ecc01453a575621882a384c1995a3/LICENSE.txt). Subsequent builds use the cached inputs. No second compiler or Bazel installation is needed.
+
+```sh
+cd examples/warehouse-ui
+./build.sh --test    # six upstream frames and the warehouse interaction tests, no display needed
+./build.sh           # also requires a C compiler, pkg-config and SDL3 development files (3.2+)
+./build/desk
+```
+
+Type `3` and press Enter. Expect 5 held and 13 shipped. Try `6` next: the totals and log must not change. Tab and Shift+Tab move focus; Enter or Space activates a button. Reset batch restores the opening stock and clears the log. Ctrl+Q exits. The CPU renderer uses an ASCII glyph atlas. The [SDL bridge](../examples/warehouse-ui/sdl.c) receives local window events and presents RGB frames. No unauthenticated X server or TCP listener is needed.
+
+From the repository root, after either build:
+
+```sh
+./lsp/dev.py diagnostics --workspace . --target //examples/warehouse-ui:desk
+./lsp/dev.py verify --workspace examples/warehouse --target //:inventory  # optional proof environment
+```
+
+A `typed_theorems` result covers the inventory library only. The RPUI code, desktop program, SDL bridge and linked executable are **not proved**. `build.sh` keeps RPUI's Apache-2.0 license and NOTICE and the Inter SIL OFL 1.1 license alongside the atlas in `build/`. These optional components do not ship in the standalone server.
+
 ## Repeat the queries by hand
 
 These Bash commands use the [JSON CLI](agents.md) for the same operations. Enter the requested values from your own responses, without JSON quotes. Keep the workspace unchanged between calls.
@@ -122,7 +146,7 @@ warehouse edit <<JSON
 JSON
 ```
 
-Look for `status: ready`, `applied: false` and a single edit in `src/main.rt` at the inspected argument. The preview should have no diagnostics, unchanged written contracts, no changed interfaces and no added dependencies. In `check` mode `proof` is null. In `verify` mode the `contracts`, `theorem` and `verdict` stages must pass, with one MIR verdict and no reported axioms. That verdict concerns the proposed source, not the original file.
+Look for `status: ready`, `applied: false` and a single edit in `src/main.rt` at the inspected argument. The preview should have no diagnostics, unchanged written contracts, no changed interfaces and no added dependencies. In `check` mode `proof` is null. In `verify` mode, check `interface`, `contracts`, `theorem` and `typing` for `inventory`, then `contracts`, `theorem` and `verdict` for `warehouse`. Require one MIR verdict and no reported axioms. That verdict concerns the proposed source, not the original file.
 
 To replay, send the same request with the returned `plan_id` as another top-level field. Do not reuse IDs from another checkout or a different verification level. If the snapshot is stale, start again with `diagnostics`.
 

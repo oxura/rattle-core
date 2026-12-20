@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+use inventory::{Stock, try_post};
+use rpui::widgets::{TextEdit, text_input};
+use rpui::{Context, Div, FontWeight, Fonts, Key, KeyEvent, Render, Window, div, rgb, text};
+
+const INK: u32 = 0x132e38;
+const MUTED: u32 = 0x4c6270;
+const LINE: u32 = 0xd6e0e0;
+const PAPER: u32 = 0xffffff;
+const HELD: u32 = 0xe49b43;
+const SENT: u32 = 0x08775e;
+const FREE: u32 = 0x788b99;
+const ERROR: u32 = 0xaf2b22;
+const OPENING: Stock = Stock { free: 4, held: 8, sent: 10 };
+
+pub struct Desk {
+    pub stock: Stock,
+    pub quantity: TextEdit,
+    pub error: Option<String>,
+    pub log: Vec<(u8, Stock)>,
+    follow: bool,
+}
+
+pub fn open(fonts: Fonts) -> Window<Desk> {
+    let mut window = Window::new(Desk::new(), 620, 532, rgb(PAPER), fonts);
+    window.focused = Some("quantity".to_string());
+    window
+}
+
+impl Desk {
+    fn new() -> Desk {
+        Desk {
+            stock: OPENING,
+            quantity: TextEdit::new(),
+            error: None,
+            log: Vec::new(),
+            follow: false,
+        }
+    }
+
+    fn edit(&mut self, key: &KeyEvent) {
+        // A fourth character makes the entire value invalid, never a valid truncated prefix.
+        if let Key::Char(_) = key.key {
+            if self.quantity.text.len() >= 4 { return; }
+        }
+        if self.quantity.apply(key) {
+            self.submit();
+        } else {
+            self.error = None;
+        }
+    }
+
+    fn submit(&mut self) {
+        let input = self.quantity.text.as_str();
+        if input.len() > 3 || !input.bytes().all(|b| b.is_ascii_digit()) {
+            self.error = Some("Enter up to three digits.".to_string());
+            return;
+        }
+        let qty = input.parse::<u8>().unwrap_or(0);
+        let after = try_post(self.stock, qty);
+        if after.held == self.stock.held {
+            self.error = Some(if qty == 0 {
+                "Enter a quantity from 1 to 255.".to_string()
+            } else if qty > self.stock.held {
+                format!("Only {} on hold. Nothing shipped.", self.stock.held)
+            } else {
+                "Shipment total would exceed 255.".to_string()
+            });
+            return;
+        }
+        self.stock = after;
+        self.log.push((qty, after));
+        self.follow = true;
+        self.quantity.take();
+        self.error = None;
+    }
+}
+
+fn metric(label: &str, value: u8, color: u32) -> Div<Desk> {
+    div().flex_1().gap(3.0)
+        .child(div().flex_row().items_center().gap(7.0)
+            .child(div().size(10.0).rounded(2.0).bg(rgb(color)))
+            .child(text(label).color(rgb(MUTED))))
+        .child(text(value.to_string()).size(28.0).weight(FontWeight::Bold))
+}
+
+fn summary(s: Stock) -> Div<Desk> {
+    let mut strip = div().flex_row().gap(3.0).h(14.0);
+    for (count, color) in [(s.held, HELD), (s.sent, SENT), (s.free, FREE)] {
+        for _ in 0..count {
+            strip = strip.child(div().flex_1().h_full().rounded(2.0).bg(rgb(color)));
+        }
+    }
+    div().h(128.0).justify_center().gap(12.0)
+        .child(div().flex_row()
+            .child(metric("On hold", s.held, HELD))
+            .child(metric("Shipped", s.sent, SENT))
+            .child(metric("Free", s.free, FREE)))
+        .child(strip)
+}
+
+fn action(id: &str, label: &str, primary: bool, act: fn(&mut Desk)) -> Div<Desk> {
+    let button = div().id(id).focusable().h(44.0).rounded(7.0).px(16.0)
+        .items_center().justify_center().font_semibold().text_color(rgb(PAPER)).child(label)
+        .on_click(act).on_key(move |desk: &mut Desk, e: &KeyEvent| {
+            if e.key == Key::Enter || e.key == Key::Char(' ') { act(desk); }
+        });
+    if primary {
+        button.bg(rgb(SENT)).hover_bg(rgb(0x075b4a))
+    } else {
+        button.border(1.0, rgb(0x89a2aa)).hover_bg(rgb(0x294956))
+    }
+}
+
+fn row(label: String, s: Stock) -> Div<Desk> {
+    div().flex_row().items_center().h(36.0).text_color(rgb(MUTED))
+        .child(div().flex_1().child(text(label).color(rgb(INK))))
+        .child(div().w(76.0).items_end().child(format!("{} held", s.held)))
+        .child(div().w(108.0).items_end().child(format!("{} shipped", s.sent)))
+}
+
+impl Render for Desk {
+    fn render(&mut self, cx: &Context) -> Div<Desk> {
+        let pad = if cx.width < 460 { 16.0 } else { 32.0 };
+        let width = cx.width.min(720) as f32;
+        let title = div().h(72.0).bg(rgb(INK)).items_center().justify_center()
+            .child(div().w(width).px(pad).flex_row().justify_between().items_center()
+                .child(text("Warehouse").size(28.0).weight(FontWeight::Bold).color(rgb(PAPER)))
+                .child(action("reset", "Reset batch", false, |d| *d = Desk::new())));
+        let mut entry = div().flex_row().gap(12.0).items_center().h(44.0);
+        let (message, color) = if self.stock.held == 0 {
+            entry = entry.child(text("All held stock has shipped.").size(18.0).semibold());
+            ("Reset the batch to start again.".to_string(), MUTED)
+        } else {
+            let field = text_input("quantity", &self.quantity, cx.is_focused("quantity"), "")
+                .flex_1().h(44.0).border(1.0, rgb(FREE)).text_lg()
+                .on_key(|desk: &mut Desk, key| desk.edit(key));
+            entry = entry.child(field).child(action("ship", "Ship units", true, Desk::submit));
+            match &self.error {
+                Some(e) => (e.clone(), ERROR),
+                None if self.stock.held == 1 => ("Enter 1 to ship the last unit.".to_string(), MUTED),
+                None => (format!("Choose 1 to {} units. Press Enter to ship.", self.stock.held), MUTED),
+            }
+        };
+        let form = div().gap(8.0).h(128.0).justify_center()
+            .child(text(if self.stock.held == 0 { "Batch complete" } else { "Quantity to ship" }).semibold())
+            .child(entry)
+            .child(text(message).color(rgb(color)));
+        let mut log = div().id("log").flex_1().overflow_y_scroll().px(12.0)
+            .child(row("Opening".to_string(), OPENING));
+        for &(qty, after) in &self.log {
+            log = log.child(row(format!("Shipped {}", qty), after));
+        }
+        if self.follow {
+            log = log.scroll_to_end();
+            self.follow = false;
+        }
+        let body = div().w(width).px(pad).flex_1()
+            .child(summary(self.stock))
+            .child(div().h(1.0).bg(rgb(LINE)))
+            .child(form)
+            .child(div().h(1.0).bg(rgb(LINE)))
+            .child(div().h(48.0).justify_center().child(text("Shipment log").semibold().size(18.0)))
+            .child(log);
+        div().items_center().text_color(rgb(INK)).child(title.w_full()).child(body)
+    }
+}

@@ -1,5 +1,4 @@
 #![total]
-mod inventory;
 mod journal;
 use inventory::{Stock, post};
 use journal::{Receipt, record};

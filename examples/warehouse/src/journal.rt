@@ -1,4 +1,4 @@
-use crate::inventory::Stock;
+use inventory::Stock;
 
 #[derive(Clone, Copy)]
 pub struct Receipt { pub serial: u8, pub remaining: u8, pub open: u8, pub delivered: u8 }

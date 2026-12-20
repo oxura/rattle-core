@@ -1,6 +1,7 @@
 #[derive(Clone, Copy)]
 pub struct Stock { pub free: u8, pub held: u8, pub sent: u8 }
 
+#[total]
 fn release(count: u8, qty: u8) -> u8
     requires { qty ≤ count }
     ensures { result + qty ≡ count }
@@ -8,6 +9,7 @@ fn release(count: u8, qty: u8) -> u8
     count - qty
 }
 
+#[total]
 fn credit(count: u8, qty: u8) -> u8
     requires { count + qty < 256 }
     ensures { result ≡ count + qty }
@@ -15,6 +17,7 @@ fn credit(count: u8, qty: u8) -> u8
     count + qty
 }
 
+#[total]
 pub fn post(s: Stock, qty: u8) -> Stock
     requires { qty ≤ s.held }
     requires { s.sent + qty < 256 }
@@ -25,4 +28,20 @@ pub fn post(s: Stock, qty: u8) -> Stock
     let open = release(s.held, qty);
     let total = credit(s.sent, qty);
     Stock { free: s.free, held: open, sent: total }
+}
+
+// Unlike post, this entry point accepts every quantity from a client.
+#[total]
+pub fn try_post(s: Stock, qty: u8) -> Stock
+    ensures { qty ≡ 0 → result ≡ s }
+    ensures { s.held < qty → result ≡ s }
+    ensures { 255 < s.sent + qty → result ≡ s }
+    ensures { result.free ≡ s.free }
+    ensures { qty ≤ s.held → s.sent + qty < 256 → result.held + qty ≡ s.held }
+    ensures { qty ≤ s.held → s.sent + qty < 256 → result.sent ≡ s.sent + qty }
+{
+    if qty == 0 { return s; }
+    if qty > s.held { return s; }
+    if qty > 255 - s.sent { return s; }
+    post(s, qty)
 }

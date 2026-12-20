@@ -53,6 +53,11 @@ jobs:
             python3 "lsp/tests/$suite.py" ./lsp/dev.py
           done
           python3 examples/warehouse/demo.py
+      - name: Test the warehouse renderer without a display
+        run: |
+          ./examples/warehouse-ui/build.sh --test
+          ./lsp/dev.py diagnostics --workspace . --target //examples/warehouse-ui:desk |
+            python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["status"] == "checked" and r["total"] == 0, r'
       - name: Package and install the base server without proof inputs
         run: |
           bash lsp/tools/package.sh

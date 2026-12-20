@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+mod desk;
+mod desktop;
+
+use std::process::ExitCode;
+
+fn fonts() -> Option<rpui::Fonts> {
+    let mut path = std::env::current_exe().ok()?;
+    path.set_file_name("inter.rpfont");
+    rpui::Fonts::parse(&std::fs::read(&path).ok()?)
+}
+
+fn main() -> ExitCode {
+    let Some(fonts) = fonts() else {
+        eprintln!("Missing or invalid inter.rpfont beside the executable");
+        return ExitCode::FAILURE;
+    };
+    if desktop::run(desk::open(fonts)) { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+}

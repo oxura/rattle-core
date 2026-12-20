@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+use rpui::{point, Key, KeyEvent, Render, Window};
+
+unsafe extern "C" {
+    fn desk_open(width: i32, height: i32) -> *mut u8;
+    fn desk_wait(handle: *mut u8, x: &mut f32, y: &mut f32, scroll: &mut f32) -> i32;
+    fn desk_present(handle: *mut u8, pixels: &[u8], width: i32, height: i32) -> bool;
+    fn desk_close(handle: *mut u8, failed: bool);
+}
+
+pub fn run<V: Render>(mut window: Window<V>) -> bool {
+    let handle = unsafe { desk_open(window.width as i32, window.height as i32) };
+    let ok = !handle.is_null() && events(handle, &mut window);
+    unsafe { desk_close(handle, !ok); }
+    ok
+}
+
+fn events<V: Render>(handle: *mut u8, window: &mut Window<V>) -> bool {
+    window.draw();
+    loop {
+        let canvas = window.draw_cached();
+        if !unsafe { desk_present(handle, &canvas.pixels, canvas.width as i32, canvas.height as i32) } {
+            return false;
+        }
+        // Sleep until input changes the scene or the compositor needs the cached frame again.
+        loop {
+            let (mut x, mut y, mut scroll) = (0.0, 0.0, 0.0);
+            let tag = unsafe { desk_wait(handle, &mut x, &mut y, &mut scroll) };
+            match tag {
+                0 => return true,
+                -1 => return false,
+                -2 => {
+                    if x as usize != window.width || y as usize != window.height {
+                        window.resize(x as usize, y as usize);
+                        window.draw();
+                    }
+                    break;
+                }
+                -3 => window.mouse_move(point(x, y)),
+                -4 => { window.click(point(x, y)); }
+                -5 => window.scroll(point(x, y), scroll),
+                -6 => window.mouse = None,
+                _ => {
+                    let key = match tag {
+                        -7 | 9 => Key::Tab,
+                        -8 => Key::Left,
+                        -9 => Key::Right,
+                        -10 => Key::Home,
+                        -11 => Key::End,
+                        8 => Key::Backspace,
+                        13 => Key::Enter,
+                        27 => Key::Escape,
+                        127 => Key::Delete,
+                        32..=126 => Key::Char(char::from(tag as u8)),
+                        _ => continue,
+                    };
+                    window.key(KeyEvent { key, ctrl: false, shift: tag == -7 });
+                }
+            }
+            window.draw();
+            if !window.damage.is_empty() { break; }
+        }
+    }
+}

@@ -34,6 +34,8 @@ Once the baseline is stable, run small experiments against the same compiler rev
 
 For each candidate, pin a commit, review the diff and licenses (including assets), reproduce the author's tests and add negative cases. Preserve attribution and integrate only the parts that pass. Do not merge entire competing forks or maintain separate implementations of language semantics.
 
+The [warehouse desktop experiment](warehouse.md#run-the-interactive-example) exercises the RPUI renderer with a separate SDL3 window adapter. It is an opt-in source build, not part of the language server package.
+
 ## 3. Unify project builds
 
 Give the compiler, LSP, CLI and MCP the same project roots, dependency graph, target settings and SDK identity. Make creating, running, testing, verifying and packaging an application possible without hand-editing compiler build rules. Measure incremental builds against clean builds and compare their outputs before reusing more work.

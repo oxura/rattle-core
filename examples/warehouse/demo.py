@@ -147,7 +147,9 @@ def check_receipt(result, constraints, expected, environment, candidate):
             and proof['scope'] == 'all_plan_units' and proof['environment'] == environment
             and proof['inputs_sha256'] == proof_digest(candidate), 'wrong verification scope, inputs or verdict')
     stages = proof['stages']
-    require([s['stage'] for s in stages] == ['contracts', 'theorem', 'verdict']
+    expected_stages = [('inventory', step) for step in ('interface', 'contracts', 'theorem', 'typing')]
+    expected_stages += [('warehouse', step) for step in ('contracts', 'theorem', 'verdict')]
+    require([(s['unit'], s['stage']) for s in stages] == expected_stages
             and all(s['status'] == 'passed' and s['artifact'] and len(bytes.fromhex(s['sha256'])) == 32
                     and not s['axioms'] for s in stages), 'incomplete verification evidence')
     print(f"proof: mir_verdict; verdict SHA-256 {stages[-1]['sha256']}")
