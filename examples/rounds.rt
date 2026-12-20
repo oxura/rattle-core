@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Gate inspections: one virtual, keyed list, including its progress header.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use ui::scene::{Cell, Element::*, Style};
+
+const COUNT: usize = 96;
+
+pub struct App {
+    names: Vec<String>,
+    checked: [bool; COUNT],
+    completed: u32,
+}
+
+impl Application for App {
+    type Message = usize;
+    const VERSION: u32 = 1;
+
+    fn init() -> Self {
+        let mut names = Vec::with_capacity(COUNT);
+        for n in 1..=COUNT {
+            let mut title = String::from("Gate ");
+            title.push((b'0' + (n / 10) as u8) as char);
+            title.push((b'0' + (n % 10) as u8) as char);
+            names.push(title);
+        }
+        Self { names, checked: [false; COUNT], completed: 0 }
+    }
+
+    fn update(&mut self, event: Event<usize>) -> Reply {
+        if let Event::Toggle(i, checked) = event && self.checked[i] != checked {
+            self.checked[i] = checked;
+            if checked { self.completed += 1; } else { self.completed -= 1; }
+            return Reply::TILE;
+        }
+        Reply::QUIET
+    }
+
+    fn view(&self, ui: &mut Screen<usize>) {
+        let summary = format!("{} of {COUNT} checked", self.completed);
+        let title = if ui.width() < ui.scaled(175) { Style::Body } else { Style::Title };
+        let heading = [Cell(0, Space), Cell(ui.scaled(42), Label(title, "Gate checks")),
+                       Cell(ui.scaled(26), Label(Style::Note, &summary)), Cell(10, Space),
+                       Cell(6, Progress(self.completed * 100 / COUNT as u32)), Cell(0, Space)];
+        ui.panel(1000, ui.scaled(124), &Column(0, &heading));
+        let compact = ui.width() < ui.scaled(230);
+        let range = if let Some(i) = ui.changed_tile() { i..i + 1 } else { 0..COUNT };
+        for i in range {
+            let checked = self.checked[i];
+            let zone = if i < 48 { "North terminal" } else { "South terminal" };
+            let details = [Cell(0, Space), Cell(ui.scaled(26), Label(Style::Body, &self.names[i])),
+                           Cell(ui.scaled(22), Label(Style::Note, zone)), Cell(0, Space)];
+            let action = Label(Style::Action, if checked { "Done" } else { "Check" });
+            let cells = [Cell(0, Column(0, &details)), Cell(ui.scaled(if compact { 32 } else { 68 }), action)];
+            let row = if compact { Column(0, &cells) } else { Row(12, &cells) };
+            ui.tile(i as u32 + 1, i, checked, ui.scaled(if compact { 100 } else { 80 }), &row);
+        }
+    }
+
+    fn save(&self, out: &mut Writer) {
+        for &checked in &self.checked { out.byte(checked as u8); }
+    }
+
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let mut app = Self::init();
+        for i in 0..COUNT {
+            match input.byte()? {
+                0 => {}
+                1 => { app.checked[i] = true; app.completed += 1; }
+                _ => return None,
+            }
+        }
+        Some(app)
+    }
+}

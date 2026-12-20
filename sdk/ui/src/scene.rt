@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A virtual list is a whole screen. Resolve nested rows and columns in dp,
+//! then hand the host flat draw records, not application state or a layout tree.
+use crate::Screen;
+use crate::screen::TOGGLE;
+
+#[derive(Clone, Copy)]
+pub enum Style { Title, Body, Note, Action }
+
+/// A zero span shares the remaining main-axis space with other flexible cells.
+pub struct Cell<'a>(pub u32, pub Element<'a>);
+
+pub enum Element<'a> {
+    Row(u32, &'a [Cell<'a>]),
+    Column(u32, &'a [Cell<'a>]),
+    Label(Style, &'a str),
+    Progress(u32),
+    Space,
+}
+
+#[derive(Clone, Copy)]
+struct Rect { x: u32, y: u32, w: u32, h: u32 }
+
+impl Rect {
+    fn paint<M: Copy>(&self, ui: &mut Screen<M>, kind: u8, text: &str) {
+        if self.w != 0 && self.h != 0 {
+            ui.widget(kind, self.x | (self.y << 16), self.w | (self.h << 16), text);
+        }
+    }
+
+    fn draw<M: Copy>(&self, ui: &mut Screen<M>, element: &Element, depth: u32) {
+        assert!(depth <= 16);
+        match element {
+            Element::Label(style, text) => self.paint(ui, 26 + *style as u8, text),
+            Element::Progress(value) => {
+                self.paint(ui, 30, "");
+                let mut fill = *self;
+                fill.w = self.w * (*value).min(100) / 100;
+                fill.paint(ui, 31, "");
+            }
+            Element::Space => {}
+            Element::Row(gap, cells) | Element::Column(gap, cells) => {
+                let horizontal = matches!(element, Element::Row(_, _));
+                let extent = if horizontal { self.w } else { self.h };
+                let mut free = extent;
+                let mut flexible = 0;
+                for (i, cell) in cells.iter().enumerate() {
+                    if i != 0 { free = free.saturating_sub(*gap); }
+                    if cell.0 == 0 { flexible += 1; } else { free = free.saturating_sub(cell.0); }
+                }
+                let mut start = 0;
+                for cell in cells.iter() {
+                    let span = if cell.0 != 0 { cell.0 } else {
+                        let share = free / flexible;
+                        free -= share;
+                        flexible -= 1;
+                        share
+                    };
+                    let size = span.min(extent - start);
+                    let mut child = *self;
+                    if horizontal { child.x += start; child.w = size; }
+                    else { child.y += start; child.h = size; }
+                    child.draw(ui, &cell.1, depth + 1);
+                    start = (start + size).saturating_add(*gap).min(extent);
+                }
+            }
+        }
+    }
+}
+
+impl<'a, M: Copy> Screen<'a, M> {
+    /// Width inside the host's safe-area gutters, in dp.
+    pub fn width(&self) -> u32 { (self.viewport & 65535).max(1) }
+
+    /// Reserve line space for the system font size. Never shrink the touch target.
+    pub fn scaled(&self, dp: u32) -> u32 { (dp * (self.viewport >> 16).max(100) + 99) / 100 }
+
+    fn contents(&mut self, height: u32, root: &Element) {
+        assert!(height > 0 && height <= 65535);
+        let w = self.width();
+        self.widget(25, w, height, "");
+        Rect { x: 0, y: 0, w, h: height }.draw(self, root, 0);
+    }
+
+    /// A passive list item. Every item must have a distinct nonzero key.
+    pub fn panel(&mut self, key: u32, height: u32, root: &Element) {
+        assert!(key > 0 && key <= 0x00ff_ffff);
+        self.widget(23, key, 0, "");
+        self.contents(height, root);
+    }
+
+    /// The entire tile is one accessible toggle, including its labels.
+    pub fn tile(&mut self, key: u32, message: M, checked: bool, height: u32, root: &Element) {
+        self.control(if checked { 152 } else { 24 }, key, "", TOGGLE, message);
+        self.contents(height.max(48), root);
+    }
+}

@@ -4,6 +4,7 @@
 
 mod state;
 mod screen;
+pub mod scene;
 pub mod host;
 
 pub use state::{Reader, Text, Writer};
@@ -44,6 +45,8 @@ impl Reply {
     pub const RENDER: Self = Self { flags: 0 };
     pub const BODY: Self = Self { flags: 1 << 24 };
     pub const QUIET: Self = Self { flags: 1 << 25 };
+    /// Replace just the toggled scene tile and any affected passive panels.
+    pub const TILE: Self = Self { flags: 1 << 28 };
 
     pub fn save(self) -> Self { Self { flags: self.flags | (1 << 26) } }
     pub fn clear(self, key: u32) -> Self {

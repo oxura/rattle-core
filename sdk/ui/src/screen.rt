@@ -11,6 +11,7 @@ pub(crate) const DATE: u64 = 9;
 pub(crate) struct Binding<M: Copy> {
     pub kind: u64,
     pub token: u32,
+    pub key: u32,
     pub message: M,
 }
 
@@ -37,14 +38,20 @@ pub struct Screen<'a, M: Copy> {
     out: Writer<'a>,
     label: usize,
     bindings: &'a mut Bindings<M>,
+    pub(crate) viewport: u32,
+    patch: Option<Binding<M>>,
 }
 
 impl<'a, M: Copy> Screen<'a, M> {
-    pub(crate) fn new(bytes: &'a mut [u8], bindings: &'a mut Bindings<M>, body_only: bool) -> Self {
+    pub(crate) fn new(bytes: &'a mut [u8], bindings: &'a mut Bindings<M>, body_only: bool,
+                      viewport: u32, patch: Option<Binding<M>>) -> Self {
         bindings.generation = bindings.generation.wrapping_add(128);
-        bindings.count = if body_only { bindings.prefix } else { 0 };
-        Self { out: Writer::new(bytes), label: 0, bindings }
+        if patch.is_none() { bindings.count = if body_only { bindings.prefix } else { 0 }; }
+        Self { out: Writer::new(bytes), label: 0, bindings, viewport, patch }
     }
+
+    /// Some only for Reply::TILE. Emit the same keyed tile exactly once.
+    pub fn changed_tile(&self) -> Option<M> { self.patch.map(|old| old.message) }
 
     pub(crate) fn start_body(&mut self) {
         self.bindings.prefix = self.bindings.count;
@@ -56,7 +63,7 @@ impl<'a, M: Copy> Screen<'a, M> {
     }
 
     // [kind:u8, key:u32, argument:u32, UTF-8 length:u16, label...], little endian.
-    fn widget(&mut self, kind: u8, key: u32, arg: u32, label: &str) {
+    pub(crate) fn widget(&mut self, kind: u8, key: u32, arg: u32, label: &str) {
         self.close();
         let [k0, k1, k2, k3] = key.to_le_bytes();
         let [a0, a1, a2, a3] = arg.to_le_bytes();
@@ -65,15 +72,24 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.out.append(label.as_bytes());
     }
 
-    fn control(&mut self, kind: u8, key: u32, label: &str, event: u64, message: M) {
-        let i = self.bindings.count;
-        if i >= self.bindings.slots.len() || key == 0 || key > 0x00ff_ffff {
-            self.out.failed = true;
-            return;
-        }
+    pub(crate) fn control(&mut self, kind: u8, key: u32, label: &str, event: u64, message: M) {
+        let i = if let Some(old) = self.patch {
+            if kind & 127 != 24 || old.key != key || self.bindings.lookup(old.token).is_none() {
+                self.out.failed = true;
+                return;
+            }
+            (old.token & 127) as usize
+        } else {
+            let i = self.bindings.count;
+            if i >= self.bindings.slots.len() || key == 0 || key > 0x00ff_ffff {
+                self.out.failed = true;
+                return;
+            }
+            self.bindings.count += 1;
+            i
+        };
         let token = self.bindings.generation | i as u32;
-        self.bindings.slots[i] = Some(Binding { kind: event, token, message });
-        self.bindings.count += 1;
+        self.bindings.slots[i] = Some(Binding { kind: event, token, key, message });
         self.widget(kind, key, token, label);
     }
 
@@ -86,8 +102,16 @@ impl<'a, M: Copy> Screen<'a, M> {
 
     pub fn digits(&mut self, value: u32) {
         if self.label == 0 { self.out.failed = true; return; }
-        if value >= 10 { self.digits(value / 10); }
-        self.out.byte(48 + (value % 10) as u8);
+        let mut number = value;
+        let mut digits = [0u8; 10];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = 48 + (number % 10) as u8;
+            number /= 10;
+            if number == 0 { break; }
+        }
+        self.out.append(&digits[start..]);
     }
 
     pub fn title(&mut self, label: &str) { self.widget(1, 0, 0, label); }
@@ -142,6 +166,7 @@ impl<'a, M: Copy> Screen<'a, M> {
     }
 
     pub(crate) fn finish(mut self) -> u64 {
+        if let Some(old) = self.patch && self.bindings.lookup(old.token).is_some() { return 0; }
         self.close();
         self.out.byte(0);
         if self.out.failed { 0 } else { self.out.used as u64 }

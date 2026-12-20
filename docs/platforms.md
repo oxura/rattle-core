@@ -79,7 +79,7 @@ The [frontend adapter](../ports/arm64/src/frontend.rt) uses upstream's argument 
 
 ## Android apps (experimental)
 
-Application code lives in Rattle, including the screen, messages, state transitions and animation durations. The [counter](../examples/counter.rt), [task manager](../examples/tasks.rt) and [warehouse](../examples/warehouse-android/src/lib.rt) share the same [UI library](../sdk/ui/src/lib.rt) and Android host. Java handles the Android lifecycle, native widgets, accessibility, keyboard, file I/O and animation scheduling. JNI carries one event at a time and a separate snapshot request for saves, not a call per widget or animation frame.
+Application code lives in Rattle, including the screen, messages and state transitions. The [counter](../examples/counter.rt), [task manager](../examples/tasks.rt), [gate inspections](../examples/rounds.rt) and [warehouse](../examples/warehouse-android/src/lib.rt) share the same [UI library](../sdk/ui/src/lib.rt) and Android host. Java handles the Android lifecycle, native widgets, Canvas drawing, accessibility, keyboard, file I/O and animation scheduling. An event and its optional disk snapshot share one JNI call when they fit in the same buffer. Larger snapshots use a separate request.
 
 On the [ARM64 build host](#experimental-arm64-builds), install JDK 17 or newer with `javac` and `keytool`. Set `ANDROID_HOME` (default `$HOME/Android/Sdk`) with SDK platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Run `./ports/arm64/setup.sh` after updating the emitter. No Gradle project or Android Studio is required.
 
@@ -108,10 +108,19 @@ The host reserves 16 KiB for the native model and 128 message slots, 64 KiB of s
 
 In Today, use **Projects** to create a project and **Search** to find tasks across projects. **Edit** stages title, project and due date changes until **Save changes**. The example bounds the snapshot to 256 tasks and 32 projects, with ten tasks rendered per page. Clearing completed tasks affects only the selected project.
 
+### Drawing a list in Rattle
+
+[Gate checks](../examples/rounds.rt) uses a whole screen of `panel` and `tile` items. Give each item a unique stable key and a height in dp. A tile has a single toggle action, not multiple independent buttons. Use `ui.width()` for the available width and `ui.scaled()` to reserve space for large fonts. [Rows and columns](../sdk/ui/src/scene.rt) allocate fixed spans and gaps first, then divide the remainder between zero-span cells. Sizes are clipped to the parent. Nest at most 16 levels. Labels are single-line; allow enough space or Android will ellipsize them.
+
+Use `Reply::RENDER` for structural changes. After a toggle, `Reply::TILE` calls `view` with the original message in `ui.changed_tile()`. Emit the same keyed tile once and any affected passive panels. Other rows retain their bindings. Don't mix a scene list with ordinary widgets, page commands or body-only updates. The full display list must fit in 64 KiB with up to 128 actions.
+
+Android recycles visible views, scrolls natively and draws on the system Canvas. Press feedback follows the system animation setting. This is not a standalone GPU backend. Persistent applications restore the model and build their initial disk-backed frame on a worker; subsequent event handlers still run on the UI thread.
+
 Run the native objects under QEMU with `qemu-aarch64-static` installed:
 
 ```sh
 ./ports/android/apk.py examples/tasks.rt --probe ports/android/tests/tasks.c
+./ports/android/apk.py examples/rounds.rt --probe ports/android/tests/rounds.c
 ./ports/android/apk.py examples/warehouse-android --probe ports/android/tests/warehouse.c
 ```
 

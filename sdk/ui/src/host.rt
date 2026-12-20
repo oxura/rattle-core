@@ -12,10 +12,13 @@ const SCRATCH: usize = 65536;
 const SESSION: usize = 16384;
 const MAX_INPUT: usize = 16384;
 const RESET_DRAFTS: u32 = 0xffff_ffff;
+const ATTACH_STORE: u64 = 1 << 8;
+const ATTACHED: u32 = 1 << 27;
 
 struct Session<A: Application> {
     app: A,
     bindings: Bindings<A::Message>,
+    viewport: u32,
 }
 
 fn load<A: Application>(bytes: &[u8]) -> Option<A> {
@@ -28,6 +31,8 @@ fn load<A: Application>(bytes: &[u8]) -> Option<A> {
 /// The host owns a private zeroed 80 KiB buffer. Serialize calls, never touch the
 /// last 16 KiB and CLOSE before releasing it. The final byte marks a live Session.
 pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, value: u32) -> u64 {
+    let attach = op & ATTACH_STORE != 0;
+    let op = op & !ATTACH_STORE;
     if op == CONFIG { return A::persistent() as u64; }
     if core::mem::size_of::<Session<A>>() >= SESSION { return 0; }
     let ptr = unsafe { buffer.add(SCRATCH) } as *mut Session<A>;
@@ -54,7 +59,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
             flags = RESET_DRAFTS;
             A::init()
         };
-        unsafe { ptr.write(Session { app, bindings: Bindings::new() }); }
+        unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport: token }); }
         *live = 1;
     }
     if *live == 0 { return 0; }
@@ -65,6 +70,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         if op == STORE { session.app.store(&mut out); } else { session.app.save(&mut out); }
         return if out.failed { 0 } else { out.used as u64 };
     }
+    let mut patch = None;
     if op != OPEN {
         let Some(binding) = session.bindings.lookup(token) else { return 0; };
         if op != binding.kind && !(op == SUBMIT && binding.kind == CHANGE) { return 0; }
@@ -81,16 +87,35 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
             _ => return 0,
         };
         flags = session.app.update(event).flags;
-        if flags & Reply::QUIET.flags != 0 { return (flags as u64) << 32; }
+        if flags & Reply::TILE.flags != 0 {
+            if op != TOGGLE { return 0; }
+            patch = Some(binding);
+        }
     }
-    let partial = op != OPEN && flags & Reply::BODY.flags != 0;
-    let mut ui = Screen::new(bytes, &mut session.bindings, partial);
-    if !partial {
-        session.app.view(&mut ui);
-        ui.start_body();
+    let mut len = 0;
+    if op == OPEN || flags & Reply::QUIET.flags == 0 {
+        let partial = op != OPEN && flags & Reply::BODY.flags != 0;
+        let mut ui = Screen::new(bytes, &mut session.bindings, partial, session.viewport, patch);
+        if !partial { session.app.view(&mut ui); }
+        if patch.is_none() {
+            if !partial { ui.start_body(); }
+            session.app.body(&mut ui);
+        }
+        len = ui.finish();
+        if len == 0 { return 0; }
     }
-    session.app.body(&mut ui);
-    let len = ui.finish();
-    if len == 0 { return 0; }
+    // A frame and snapshot normally fit together. A full frame still gets the
+    // entire scratch buffer; the host requests STORE separately if necessary.
+    let pos = len as usize;
+    if attach && op != OPEN && flags & (1 << 26) != 0 && pos + 4 <= SCRATCH {
+        let mut out = Writer::new(&mut bytes[pos + 4..]);
+        out.word(A::VERSION);
+        session.app.store(&mut out);
+        if !out.failed {
+            let size = out.used as u32;
+            bytes[pos..pos + 4].copy_from_slice(&size.to_le_bytes());
+            flags |= ATTACHED;
+        }
+    }
     len | ((flags as u64) << 32)
 }

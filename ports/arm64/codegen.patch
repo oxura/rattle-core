@@ -1,0 +1,238 @@
+--- a/rattle/compiler/backend/arm64/src/buf.rt
++++ b/rattle/compiler/backend/arm64/src/buf.rt
+@@ -1,6 +1,7 @@
+ // Copyright 2026 Anthropic PBC
+ // SPDX-License-Identifier: Apache-2.0
+ 
++// Modified by rattle-lsp contributors: track deep homes and use ARM64 SIMD for bulk copies.
+ //! Fast single-pass ARM64 instruction buffer with O(1) labels, link-time fixups, and memory helpers.
+ 
+ use crate::arm64::*;
+@@ -95,6 +96,8 @@
+     after_label: usize,
+     // Frame addresses materialized by the emitter may be used indirectly.
+     escaped: Vec<u64>,
++    // Direct accesses beyond SP/FP immediate range: (first instruction, address length, depth).
++    far: Vec<(usize, usize, u64)>,
+     variable_sp: bool,
+ }
+ 
+@@ -109,6 +112,7 @@
+             frame: 0,
+             after_label: 0,
+             escaped: Vec::new(),
++            far: Vec::new(),
+             variable_sp: false,
+         }
+     }
+@@ -326,6 +330,21 @@
+                 self.variable_sp = true;
+             }
+         }
++        self.subtract(rd, rn, n);
++    }
++
++    fn address_below(&mut self, base: u32, off: i64) {
++        let depth = 0i64.wrapping_sub(off) as u64;
++        // X15 is private scratch, consumed by the immediately following load/store.
++        // Unlike sub_const, this does not hand a pointer to the program.
++        let first = self.words.len();
++        self.subtract(X15, base, depth);
++        if base == FP && self.frame != 0 && self.frame <= 32768 {
++            self.far.push((first, self.words.len().wrapping_sub(first), depth));
++        }
++    }
++
++    fn subtract(&mut self, rd: u32, rn: u32, n: u64) {
+         if n == 0 {
+             if rd != rn {
+                 self.emit(mov_sp(rd, rn));
+@@ -409,7 +428,7 @@
+             self.add_const(X15, base, off as u64);
+             self.emit(ldr_uoff(w, rt, X15, 0));
+         } else {
+-            self.sub_const(X15, base, (0i64.wrapping_sub(off)) as u64);
++            self.address_below(base, off);
+             self.emit(ldr_uoff(w, rt, X15, 0));
+         }
+     }
+@@ -430,7 +449,7 @@
+             self.add_const(X15, base, off as u64);
+             self.emit(str_uoff(w, rt, X15, 0));
+         } else {
+-            self.sub_const(X15, base, (0i64.wrapping_sub(off)) as u64);
++            self.address_below(base, off);
+             self.emit(str_uoff(w, rt, X15, 0));
+         }
+     }
+@@ -482,13 +501,22 @@
+         self.emit_memcpy_up(X10, X11, X12);
+     }
+ 
+-    /// Forward copy loop: `dst` (clobbered), `src` (clobbered), `count` (clobbered); scratch X9.
++    /// Forward copy: X9 and caller-saved V31 are scratch. No overread at either end.
+     pub fn emit_memcpy_up(&mut self, dst: u32, src: u32, count: u32) {
+         let l_words = self.new_label();
+         let l_bytes = self.new_label();
+         let l_done = self.new_label();
+ 
++        let tail = self.new_label();
+         self.bind(l_words);
++        self.emit(cmp_imm(count, 16));
++        self.b_cond(Cond::Lo, tail);
++        self.emit(0x3cc1_041f | (src << 5)); // LDR Q31, [src], #16
++        self.emit(0x3c81_041f | (dst << 5)); // STR Q31, [dst], #16
++        self.emit(sub_imm(count, count, 16));
++        self.b(l_words);
++
++        self.bind(tail);
+         self.emit(cmp_imm(count, 8));
+         self.b_cond(Cond::Lo, l_bytes);
+         self.emit(ldr_uoff(Width::B64, X9, src, 0));
+@@ -496,7 +524,6 @@
+         self.emit(add_imm(src, src, 8));
+         self.emit(add_imm(dst, dst, 8));
+         self.emit(sub_imm(count, count, 8));
+-        self.b(l_words);
+ 
+         self.bind(l_bytes);
+         self.cbz(count, l_done);
+--- a/rattle/compiler/backend/arm64/src/buf/promote.rt
++++ b/rattle/compiler/backend/arm64/src/buf/promote.rt
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
++// Modified by rattle-lsp contributors: promote direct accesses through X15 too.
+ // Keep frequently used, non-addressed frame locations in registers. This works
+ // on the emitter's own instructions before local and image relocations are set.
+ use crate::arm64::*;
+@@ -23,8 +24,13 @@
+            first: usize::MAX, last: 0, reads: 0, local: true, reg: 0 }
+ }
+ 
+-/// Only decode the two addressing modes emitted directly by load_at/store_at.
+-fn access(word: u32, frame: u64) -> Option<(u64, bool, u32)> {
++// Treat address materialization and its memory instruction as one operation.
++fn access(code: &CodeBuf, pc: usize, word: u32, far: &mut usize) -> Option<(u64, bool, u32, usize)> {
++    if let Some(&(start, extra, depth)) = code.far.get(*far) && start == pc {
++        *far = (*far).wrapping_add(1);
++        let memory = *code.words.get(pc.wrapping_add(extra))?;
++        return Some((depth, memory & 0x0040_0000 != 0, memory >> 30, extra));
++    }
+     let base = (word >> 5) & 31;
+     let width = word >> 30;
+     let depth = if base == FP && (word & 0x3fA0_0c00) == 0x3800_0000 {
+@@ -32,11 +38,11 @@
+         if raw < 256 { return None; }
+         512u64.wrapping_sub(raw)
+     } else if base == SP && (word & 0x3f80_0000) == 0x3900_0000 {
+-        frame.wrapping_sub((((word >> 10) & 4095) as u64) << width)
++        code.frame.wrapping_sub((((word >> 10) & 4095) as u64) << width)
+     } else {
+         return None;
+     };
+-    Some((depth, (word & 0x0040_0000) != 0, width))
++    Some((depth, (word & 0x0040_0000) != 0, width, 0))
+ }
+ 
+ fn index(depth: u64) -> usize {
+@@ -213,13 +219,14 @@
+         }
+         let mut wide = false;
+         let mut block = entry;
++        let mut far = 0;
+         for (pc, &word) in self.words.iter().enumerate() {
+             if *split.get(pc).unwrap_or(&false) { block = pc; }
+             if word == blr(X16) || word == RET || (word & 31) == RES_REG {
+                 block = pc.wrapping_add(1);
+             }
+             if (word & 31) == X6 || (word & 31) == X7 { wide = true; }
+-            if let Some((depth, load, width)) = access(word, self.frame) {
++            if let Some((depth, load, width, extra)) = access(self, pc, word, &mut far) {
+                 if depth & 7 != 0 {
+                     // An unaligned store can overlap two adjacent lanes.
+                     if let Some(owner) = slots.get(index(depth)).map(|s| s.owner) {
+@@ -236,7 +243,7 @@
+                     if depth & 7 != 0 || width != slot.width { slot.ineligible = true; }
+                     if slot.first < block { slot.local = false; }
+                     if load { slot.reads = slot.reads.wrapping_add(1); }
+-                    slot.last = pc;
++                    slot.last = pc.wrapping_add(extra);
+                 }
+             }
+         }
+@@ -256,15 +263,20 @@
+         let used = assign(&mut slots, &joined, &incoming, wide);
+         let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
+         let mut out = Vec::with_capacity(self.words.len());
++        far = 0;
++        let mut skip_until = 0;
+         for (pc, &word) in self.words.iter().enumerate() {
+             if pc == entry { preserve(&mut out, used, false); }
+             now.push(out.len());
++            if pc < skip_until { continue; }
+             if word == mov_sp(SP, FP) { preserve(&mut out, used, true); }
+-            if let Some((depth, load, width)) = access(word, self.frame) {
++            if let Some((depth, load, width, extra)) = access(self, pc, word, &mut far) {
+                 let reg = slots.get(index(depth)).map(|s| s.reg).unwrap_or(0);
+-                if reg == XZR { continue; }
+-                let rt = word & 31;
+                 if reg != 0 {
++                    let end = pc.wrapping_add(extra);
++                    skip_until = end.wrapping_add(1);
++                    if reg == XZR { continue; }
++                    let rt = self.words.get(end).copied().unwrap_or(word) & 31;
+                     if load {
+                         out.push(mov_reg(rt, reg));
+                     } else {
+--- a/rattle/compiler/backend/arm64/src/emit.rt
++++ b/rattle/compiler/backend/arm64/src/emit.rt
+@@ -1,6 +1,7 @@
+ // Copyright 2026 Anthropic PBC
+ // SPDX-License-Identifier: Apache-2.0
+ 
++// Modified by rattle-lsp contributors: fold constant element offsets.
+ //! Monomorphizing ARM64 MIR function code generator.
+ 
+ use crate::arm64::*;
+@@ -308,6 +309,16 @@
+         Ok(())
+     }
+ 
++    fn add_element(&mut self, dst: u32, idx: Operand, size: u64) {
++        if size == 0 { return; }
++        if let Operand::Constant(_, n) = idx {
++            self.b.add_const(dst, dst, n.wrapping_mul(size));
++        } else {
++            self.load_word(idx, X11);
++            self.b.add_index(dst, X11, size);
++        }
++    }
++
+     /// Compute address of `Place` into `dst_reg`, returning the final concrete `Concrete` type at that place.
+     /// Clobbers X9, X11, X12, X15 (not `dst_reg` if `dst_reg` is X0..X7 or X10).
+     #[partial]
+@@ -344,10 +355,7 @@
+                         .layout(elem_ty)
+                         .map_err(|_| String::from("arm64: elem layout failed"))?
+                         .size();
+-                    if elem_sz > 0 {
+-                        self.load_word(idx_op, X11);
+-                        self.b.add_index(dst_reg, X11, elem_sz);
+-                    }
++                    self.add_element(dst_reg, idx_op, elem_sz);
+                     cur_ty = elem_ty;
+                 }
+                 Projection::Further(idx_op) => {
+@@ -356,10 +364,7 @@
+                         .layout(cur_ty)
+                         .map_err(|_| String::from("arm64: Further layout failed"))?
+                         .size();
+-                    if cur_sz > 0 {
+-                        self.load_word(idx_op, X11);
+-                        self.b.add_index(dst_reg, X11, cur_sz);
+-                    }
++                    self.add_element(dst_reg, idx_op, cur_sz);
+                 }
+                 Projection::Unaligned => {}
+             }

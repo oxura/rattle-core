@@ -30,6 +30,7 @@ public final class RattleActivity extends Activity {
     private static final int OPEN = 0, PRESS = 1, TOGGLE = 2, SUBMIT = 3, SAVE = 4,
         CLOSE = 5, CONFIG = 6, STORE = 7, CHANGE = 8, PICK = 9;
     private static final int BODY_ONLY = 1 << 24, QUIET = 1 << 25, PERSIST = 1 << 26;
+    private static final int ATTACH_STORE = 1 << 8, ATTACHED = 1 << 27, TILE_ONLY = 1 << 28;
     private static final int TITLE = 1, HEADING = 2, TEXT = 3, ERROR = 4, METRIC = 5,
         PROGRESS = 6, NUMBER = 7, PRIMARY = 8, SECONDARY = 9, SEND = 10, FIELD = 11, CHECK = 12,
         PAGE = 13, BACK = 14, FOCUS = 15, EDIT = 16, BODY = 17, SEED = 18, DATE = 19,
@@ -42,6 +43,8 @@ public final class RattleActivity extends Activity {
     private final SparseArray<Node> header = new SparseArray<>();
     private LinearLayout column;
     private ScrollView scroll;
+    private SceneList scene;
+    private int viewport, gutter;
     private boolean stackMetrics, resetDrafts, binding, opened, dirty;
     private int page, bodyStart, saveId;
     private Node back;
@@ -57,7 +60,9 @@ public final class RattleActivity extends Activity {
         column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
         android.content.res.Configuration config = getResources().getConfiguration();
-        int gutter = dp(Math.max(24, (config.screenWidthDp - 580) / 2));
+        int margin = Math.max(24, (config.screenWidthDp - 580) / 2);
+        gutter = dp(margin);
+        viewport = Math.max(1, config.screenWidthDp - 2 * margin) | (Math.round(config.fontScale * 100) << 16);
         stackMetrics = config.fontScale > 1.3f || config.screenWidthDp < 320;
         column.setPadding(gutter, dp(12), gutter, dp(32));
         scroll.addView(column);
@@ -66,17 +71,20 @@ public final class RattleActivity extends Activity {
         byte[] model = saved == null ? null : saved.getByteArray("model");
         resetDrafts = saved != null && (model == null || model.length < 4 || model.length > CAPACITY);
         if (model != null && !resetDrafts) {
-            open(model, false);
-            if (store != null && saved.getBoolean("dirty") && !resetDrafts) persist();
+            mount(open(model), false);
+            if (store != null && saved.getBoolean("dirty") && !resetDrafts) persist(-1);
         } else if (store != null) load();
-        else open(null, false);
+        else mount(open(null), false);
     }
 
-    private void open(byte[] model, boolean fromDisk) {
+    private long open(byte[] model) {
         int size = model == null ? 0 : model.length;
         buffer.position(0).limit(CAPACITY);
         if (model != null) buffer.put(model);
-        long result = render(buffer, OPEN, 0, size);
+        return render(buffer, OPEN, viewport, size);
+    }
+
+    private void mount(long result, boolean fromDisk) {
         opened = true;
         if ((int)(result >>> 32) == -1) {
             resetDrafts = true;
@@ -97,10 +105,15 @@ public final class RattleActivity extends Activity {
     }
 
     private void load() {
-        store.load((model, error) -> {
-            if (isDestroyed() || isFinishing()) return;
+        // Exclusive handoff: while opened is false only the worker owns the
+        // buffer. Even if Android destroys us mid-load, release the new model.
+        store.load(this::open, (frame, error) -> {
+            if (isDestroyed() || isFinishing()) {
+                if (error == null) render(buffer, CLOSE, 0, 0);
+                return;
+            }
             if (error != null) loadFailed();
-            else open(model, true);
+            else mount(frame, true);
         });
     }
 
@@ -112,21 +125,30 @@ public final class RattleActivity extends Activity {
 
     private byte[] snapshot(int op) {
         int size = (int)render(buffer, op, 0, 0);
-        if (size <= 0 || size > CAPACITY) throw new IllegalStateException("Rattle snapshot exceeds 64 KiB");
+        buffer.position(0).limit(CAPACITY);
+        return copySnapshot(size);
+    }
+
+    private byte[] copySnapshot(int size) {
+        if (size < 4 || size > buffer.remaining()) throw new IllegalStateException("Invalid Rattle snapshot");
         byte[] model = new byte[size];
-        buffer.position(0).limit(size);
         buffer.get(model);
         return model;
     }
 
-    private void persist() {
+    private void persist(int attachedAt) {
         dirty = true;
         int id = ++saveId;
-        store.save(snapshot(STORE), (ignored, error) -> {
+        byte[] model;
+        if (attachedAt >= 0) {
+            buffer.limit(CAPACITY).position(attachedAt);
+            model = copySnapshot(buffer.getInt());
+        } else model = snapshot(STORE);
+        store.save(model, (ignored, error) -> {
             if (id != saveId || isDestroyed() || isFinishing()) return;
             if (error == null) { dirty = false; return; }
             new AlertDialog.Builder(this).setMessage(R.string.write_failed)
-                .setPositiveButton(R.string.retry, (dialog, which) -> persist())
+                .setPositiveButton(R.string.retry, (dialog, which) -> persist(-1))
                 .setNegativeButton(android.R.string.cancel, null).show();
         });
     }
@@ -164,12 +186,12 @@ public final class RattleActivity extends Activity {
     }
 
     private void dispatch(int operation, int token, int value) {
-        long result = render(buffer, operation, token, value);
+        long result = render(buffer, store == null ? operation : operation | ATTACH_STORE, token, value);
         int flags = (int)(result >>> 32);
         apply((int)result, flags, true);
         if ((flags & PERSIST) != 0) {
             if (store == null) throw new IllegalStateException("Application did not opt into persistence");
-            persist();
+            persist((flags & ATTACHED) != 0 ? (int)result : -1);
         }
     }
 
@@ -189,6 +211,29 @@ public final class RattleActivity extends Activity {
         if (size <= 0 || size > CAPACITY) throw new IllegalStateException("Invalid Rattle event, key or capacity");
         buffer.position(0).limit(size);
         boolean partial = (flags & BODY_ONLY) != 0;
+        if (SceneList.starts(buffer)) {
+            if (partial) throw new IllegalStateException("Scene lists require a full frame");
+            if (scene == null) {
+                scene = new SceneList(this, gutter, (token, checked) -> dispatch(TOGGLE, token, checked ? 1 : 0));
+                FrameLayout root = new FrameLayout(this);
+                root.setFitsSystemWindows(true);
+                root.addView(scene);
+                setContentView(root);
+                nodes.clear();
+                header.clear();
+                column.removeAllViews();
+                back = null;
+                if (Build.VERSION.SDK_INT >= 33) syncBack();
+            }
+            scene.bind(buffer, (flags & TILE_ONLY) != 0);
+            binding = false;
+            return;
+        }
+        if (scene != null) {
+            scene = null;
+            page = 0;
+            setContentView(scroll);
+        }
         int index = partial ? bodyStart : 0;
         if (partial) copyNodes(header, next);
         else back = null;
@@ -204,6 +249,7 @@ public final class RattleActivity extends Activity {
                 metrics = null;
             }
             if (kind == 0) break;
+            if (kind > LINK) throw new IllegalStateException("Cannot mix native widgets and a scene list");
             int key = buffer.getInt();
             int arg = buffer.getInt();
             int length = buffer.getShort() & 65535;

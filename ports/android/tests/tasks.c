@@ -35,8 +35,14 @@ static int exercise(void) {
     CHECK(!shows("New task")); // Body-only invalidation leaves the mounted field and its token live.
     uint32_t check = token_for(100);
     CHECK(check && !send_event(TOGGLE, check, 2));
-    CHECK(SAVED(send_event(TOGGLE, check, 1)) && token_for(2) && token_for(3));
+    uint64_t batch = send_event(TOGGLE | 256, check, 1);
+    CHECK(SAVED(batch) && (batch >> 59 & 1) && token_for(2) && token_for(3));
     uint32_t hide = token_for(2);
+    unsigned attached = word(session + frame);
+    uint8_t stored[256];
+    CHECK(attached >= 4 && attached <= sizeof(stored));
+    memcpy(stored, session + frame + 4, attached);
+    CHECK(send_event(STORE, 0, 0) == attached && !memcmp(stored, session, attached));
     CHECK(!send_event(TOGGLE, check, 0));
     CHECK(send_event(PRESS, hide, 0) && !token_for(100) && !token_for(3));
     CHECK(send_event(SAVE, 0, 0));
@@ -75,6 +81,14 @@ static int exercise(void) {
     // Reopen into the selected project without session-only navigation or search.
     CHECK(send_event(OPEN, 0, saved) && shows("Work") && shows("Deliver") && !token_for(6));
     CHECK(!token_for(101) && !shows("Due 2024-02-29"));
+    // Unaligned prefix and suffix lengths around the ARM64 word and SIMD copy boundaries.
+    char block[66];
+    for (unsigned n = 1; n < sizeof(block); n++) {
+        for (unsigned i = 0; i < n; i++) block[i] = 'a' + i % 26;
+        block[n] = 0;
+        CHECK(send_event(OPEN, 0, 0) && submit(token_for(1), block) && shows(block));
+        CHECK(send_event(SAVE, 0, 0) && send_event(OPEN, 0, frame) && shows(block));
+    }
     CHECK(send_event(OPEN, 0, 0) && submit(token_for(1), "Needs tea"));
     // Truncation, trailing bytes, unsupported versions, malformed text and tags.
     for (int i = 0; i < 5; ++i) {

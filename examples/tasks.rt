@@ -146,18 +146,22 @@ impl App {
 
     fn list(&self, ui: &mut Screen<Message>) {
         let searching = self.page == Page::Search;
-        let query = if searching { self.query.trim().to_lowercase() } else { String::new() };
-        // Partition only indices. The model and its owned strings stay in place.
-        let mut slots = [0usize; MAX_TASKS];
+        let raw = if searching { self.query.trim() } else { "" };
+        let folded = if raw.bytes().all(|c| c.is_ascii() && !c.is_ascii_uppercase()) {
+            None
+        } else { Some(raw.to_lowercase()) };
+        let query = if let Some(text) = &folded { text.as_str() } else { raw };
+        // There are at most 256 slots, so the partition fits in 256 bytes.
+        let mut slots = [0u8; MAX_TASKS];
         let mut open = 0;
         let mut done = 0;
         for slot in &self.tasks {
             let Some(task) = slot else { continue; };
             if searching {
-                if !query.is_empty() && !task.folded.as_str().contains(query.as_str()) { continue; }
+                if !query.is_empty() && !task.folded.as_str().contains(query) { continue; }
             } else if task.project != self.selected { continue; }
-            if task.done { done += 1; slots[MAX_TASKS - done] = task.slot; }
-            else { slots[open] = task.slot; open += 1; }
+            if task.done { done += 1; slots[MAX_TASKS - done] = task.slot as u8; }
+            else { slots[open] = task.slot as u8; open += 1; }
         }
         let total = open + done;
         if total == 0 {
@@ -175,7 +179,7 @@ impl App {
             if open != 0 && (i == start || i == open) {
                 ui.heading(if i < open { "To do" } else { "Completed" });
             }
-            let slot = if i < open { slots[i] } else { slots[MAX_TASKS - 1 - (i - open)] };
+            let slot = (if i < open { slots[i] } else { slots[MAX_TASKS - 1 - (i - open)] }) as usize;
             let task = self.tasks[slot].as_ref().unwrap();
             ui.component(task);
             if searching { ui.text(self.projects[task.project].as_str()); }

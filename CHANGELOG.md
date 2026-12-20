@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add a Rattle layout tree and Android Canvas list with recycled views, accessible toggles and spring feedback. `examples/rounds.rt` shows a 96-stop inspection route.
+- Batch disk snapshots with UI events and move disk-backed startup off the UI thread. The ARM64 port can keep more locals in registers and uses 16-byte SIMD copies.
+
 - Android applications can own `Vec` and `String`, navigate between screens, refresh just the body, and save private data asynchronously. Today adds projects, live search, task editing and due dates.
 - The APK builder runs Rattle's MIR optimizer by default. Use `--no-optimize` for comparison. Rebuild the experimental cross-linker with `./ports/arm64/setup.sh` before building APKs.
 - [Build Android test APKs](docs/platforms.md#android-apps-experimental) for the warehouse, checklist and counter. Rattle UI supports typed models and messages, reusable components, keyed native controls and versioned instance state on the shared `arm64-v8a` host.

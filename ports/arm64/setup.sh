@@ -31,6 +31,7 @@ fi
 mkdir "$work/src" "$work/gen"
 tar --no-same-owner -xf "$tarball" -C "$work/src"
 patch --batch --fuzz=0 --quiet -d "$work/src" -p1 < ports/arm64/vtable.patch
+patch --batch --fuzz=0 --quiet -d "$work/src" -p1 < ports/arm64/codegen.patch
 # Keep the emitter's internal buffers private. Add our output mode only in this build.
 backend=$work/src/rattle/compiler/backend/arm64/src
 cp ports/arm64/src/scalar.rt "$backend/"

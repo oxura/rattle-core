@@ -18,7 +18,8 @@ final class LocalStore {
 
     LocalStore(File directory) { file = new File(directory, "rattle.data"); }
 
-    interface Result { void complete(byte[] data, IOException failure); }
+    interface Open { long render(byte[] model); }
+    interface Result { void complete(long frame, IOException failure); }
 
     private static int checksum(byte[] bytes) {
         CRC32 crc = new CRC32();
@@ -26,23 +27,25 @@ final class LocalStore {
         return (int)crc.getValue();
     }
 
-    void load(Result result) {
+    private byte[] read() throws IOException {
+        if (!file.exists()) return null;
+        try (DataInputStream in = new DataInputStream(new FileInputStream(file))) {
+            int size = in.readInt(), crc = in.readInt();
+            if (size < 4 || size > RattleActivity.CAPACITY) throw new IOException("Invalid snapshot size");
+            byte[] bytes = new byte[size];
+            in.readFully(bytes);
+            if (in.read() != -1 || checksum(bytes) != crc) throw new IOException("Invalid snapshot checksum");
+            return bytes;
+        }
+    }
+
+    void load(Open open, Result result) {
         IO.execute(() -> {
             try {
-                if (!file.exists()) {
-                    main.post(() -> result.complete(null, null));
-                    return;
-                }
-                try (DataInputStream in = new DataInputStream(new FileInputStream(file))) {
-                    int size = in.readInt(), crc = in.readInt();
-                    if (size < 4 || size > RattleActivity.CAPACITY) throw new IOException("Invalid snapshot size");
-                    byte[] bytes = new byte[size];
-                    in.readFully(bytes);
-                    if (in.read() != -1 || checksum(bytes) != crc) throw new IOException("Invalid snapshot checksum");
-                    main.post(() -> result.complete(bytes, null));
-                }
+                long frame = open.render(read());
+                main.post(() -> result.complete(frame, null));
             } catch (IOException error) {
-                main.post(() -> result.complete(null, error));
+                main.post(() -> result.complete(0, error));
             }
         });
     }
@@ -59,10 +62,10 @@ final class LocalStore {
                     stream.getFD().sync();
                 }
                 Os.rename(tmp.getPath(), file.getPath());
-                main.post(() -> result.complete(null, null));
+                main.post(() -> result.complete(0, null));
             } catch (IOException | ErrnoException error) {
                 tmp.delete();
-                main.post(() -> result.complete(null, new IOException("Cannot save state", error)));
+                main.post(() -> result.complete(0, new IOException("Cannot save state", error)));
             }
         });
     }

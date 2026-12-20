@@ -41,10 +41,7 @@ impl<'a> Writer<'a> {
     }
 
     pub fn word(&mut self, value: u32) {
-        self.byte(value as u8);
-        self.byte((value >> 8) as u8);
-        self.byte((value >> 16) as u8);
-        self.byte((value >> 24) as u8);
+        self.append(&value.to_le_bytes());
     }
 
     pub(crate) fn append(&mut self, data: &[u8]) {
