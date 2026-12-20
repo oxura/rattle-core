@@ -1,0 +1,1 @@
+../../../third_party/lean4/kernel/translate/kernel.rs
