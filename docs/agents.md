@@ -7,25 +7,25 @@ The CLI and MCP expose the same nine operations. They read **saved files**, not 
 From a checkout, try the [warehouse project](./warehouse.md):
 
 ```sh
-./dev.py --workspace examples/warehouse diagnostics
-./dev.py --workspace examples/warehouse search --params '{"query":"dispatch","kind":"function"}'
+./lsp/dev.py --workspace examples/warehouse diagnostics
+./lsp/dev.py --workspace examples/warehouse search --params '{"query":"dispatch","kind":"function"}'
 printf '%s\n' '{"target":"dispatch","sites":true}' |
-  ./dev.py --workspace examples/warehouse inspect --params -
+  ./lsp/dev.py --workspace examples/warehouse inspect --params -
 ```
 
-Use `rattle-lsp` in place of `./dev.py` with an installed launcher. All operations require `--workspace`; see [project selection](./lsp.md#choose-the-project) for `--target`. `--params` takes one JSON object, defaults to `{}`, or reads up to 1 MiB from stdin with `-`. Unknown and duplicate arguments are errors.
+Use `rattle-lsp` in place of `./lsp/dev.py` with an installed launcher. All operations require `--workspace`; see [project selection](./lsp.md#choose-the-project) for `--target`. `--params` takes one JSON object, defaults to `{}`, or reads up to 1 MiB from stdin with `-`. Unknown and duplicate arguments are errors.
 
 Read the JSON result on stdout. An invalid tool request returns `error` and a nonzero exit code. A successful call can report compiler errors, a blocked plan or a failed proof. **Check the result, not just the exit code.**
 
 ## MCP over stdio
 
-Start `./dev.py --workspace examples/warehouse mcp` without `--stdio` (that flag selects LSP). For a harness using `mcpServers`, with the checkout as its working directory:
+Start `./lsp/dev.py --workspace examples/warehouse mcp` without `--stdio` (that flag selects LSP). For a harness using `mcpServers`, with the checkout as its working directory:
 
 ```json
 {
   "mcpServers": {
     "rattle": {
-      "command": "./dev.py",
+      "command": "./lsp/dev.py",
       "args": ["--workspace", "examples/warehouse", "mcp"]
     }
   }
@@ -50,10 +50,10 @@ Read `result.structuredContent` or parse the JSON in `result.content[0].text`. C
 ## Find declarations and callers
 
 ```sh
-./dev.py --workspace examples/warehouse search --params '{"related":"dispatch","relation":"calls"}'
-./dev.py --workspace examples/warehouse inspect --params '{"target":"dispatch"}'
-./dev.py --workspace examples/warehouse context --params '{"target":"dispatch","intent":"implement"}'
-./dev.py --workspace examples/warehouse impact --params '{"target":"dispatch","depth":2}'
+./lsp/dev.py --workspace examples/warehouse search --params '{"related":"dispatch","relation":"calls"}'
+./lsp/dev.py --workspace examples/warehouse inspect --params '{"target":"dispatch"}'
+./lsp/dev.py --workspace examples/warehouse context --params '{"target":"dispatch","intent":"implement"}'
+./lsp/dev.py --workspace examples/warehouse impact --params '{"target":"dispatch","depth":2}'
 ```
 
 **`search`** matches `query` against names and paths, ignoring ASCII case. Exact matches come first. Combine these filters:
@@ -89,7 +89,7 @@ python3 - <<'PY'
 import json, subprocess
 
 def call(tool, **params):
-    cmd = ["./dev.py", "--workspace", "examples/warehouse", tool, "--params", "-"]
+    cmd = ["./lsp/dev.py", "--workspace", "examples/warehouse", tool, "--params", "-"]
     return json.loads(subprocess.check_output(cmd, input=json.dumps(params), text=True))
 
 info = call("inspect", target="dispatch", sites=True)

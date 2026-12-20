@@ -9,7 +9,7 @@ Give a fresh agent access to **only** the warehouse project, not this walkthroug
 ```sh
 case_dir=$(mktemp -d)
 (cd examples/warehouse && cp -R BUILD.bazel src proofs "$case_dir/")
-./dev.py mcp --workspace "$case_dir"
+./lsp/dev.py mcp --workspace "$case_dir"
 ```
 
 Use this task, without naming the faulty function or the expression:
@@ -32,7 +32,7 @@ With the optional [proof tools](verification.md) installed, run:
 python3 examples/warehouse/demo.py --verify
 ```
 
-The [script](../examples/warehouse/demo.py) uses Python's standard library and talks to `./dev.py` over MCP. Use `--server` to choose another trusted launcher, for example `--server rattle-lsp` if it is on your `PATH`. The script replays a known diagnosis. It makes no LLM calls and does not ask the server to invent a fix. It resolves the edit site on each run, checks the proposed change and replays the plan without writing it. A failed check exits nonzero.
+The [script](../examples/warehouse/demo.py) uses Python's standard library and talks to `./lsp/dev.py` over MCP. Use `--server` to choose another trusted launcher, for example `--server rattle-lsp` if it is on your `PATH`. The script replays a known diagnosis. It makes no LLM calls and does not ask the server to invent a fix. It resolves the edit site on each run, checks the proposed change and replays the plan without writing it. A failed check exits nonzero.
 
 ## Follow the stock
 
@@ -62,7 +62,7 @@ These Bash commands use the [JSON CLI](agents.md) for the same operations. Enter
 
 ```bash
 warehouse() {
-    ./dev.py --workspace examples/warehouse "$1" --params - | python3 -m json.tool --no-ensure-ascii
+    ./lsp/dev.py --workspace examples/warehouse "$1" --params - | python3 -m json.tool --no-ensure-ascii
 }
 warehouse diagnostics <<<'{}'
 read -rp 'snapshot: ' snapshot

@@ -37,19 +37,25 @@ jobs:
           fi
       - name: Build with the pinned Rattle toolchain
         run: |
-          ./setup.sh
-          ./dev.py build
-      - name: Check the server and exercise both protocols
+          ./lsp/setup.sh
+          ./lsp/dev.py build
+      - name: Check the server and upstream projects
         run: |
-          ./dev.py diagnostics --workspace . | python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["total"] == 0, r'
+          for workspace in lsp language/rattle/examples/{exprc,zlib/common}; do
+            echo "Checking $workspace"
+            ./lsp/dev.py diagnostics --workspace "$workspace" |
+              python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["status"] == "checked" and r["total"] == 0, r'
+          done
+      - name: Exercise the editor and agent protocols
+        run: |
           for suite in stdio project intellisense agents changes client; do
             echo "Running $suite"
-            python3 "tests/$suite.py" ./dev.py
+            python3 "lsp/tests/$suite.py" ./lsp/dev.py
           done
           python3 examples/warehouse/demo.py
       - name: Package and install the base server without proof inputs
         run: |
-          bash tools/package.sh
+          bash lsp/tools/package.sh
           (cd dist && sha256sum --check SHA256SUMS)
           export RATTLE_LSP_PREFIX="$RUNNER_TEMP/clean install"
           bash dist/install.sh dist/rattle-lsp-*-linux-x86_64.tar.gz
@@ -57,12 +63,19 @@ jobs:
           mv "$RATTLE_LSP_PREFIX" "$RUNNER_TEMP/relocated"
           server="$RUNNER_TEMP/relocated/bin/rattle-lsp"
           "$server" --version
-          python3 tests/stdio.py "$server"
+          python3 lsp/tests/stdio.py "$server"
           python3 examples/warehouse/demo.py --server "$server"
+      - name: Rebuild the standard library from the checkout
+        run: |
+          sdk="$PWD/lsp/.toolchain/rattle"
+          mv "$sdk" "$RUNNER_TEMP/pinned-sdk"
+          bin="$RUNNER_TEMP/pinned-sdk/bin"
+          ./lsp/setup.sh --local "$bin/rattle" "$bin/antt"
+          diff -qr "$RUNNER_TEMP/pinned-sdk/lib" "$sdk/lib"
       - name: Check real proof stages, negative cases and the warehouse repair
         if: github.event_name != 'pull_request'
         run: |
-          ./setup-proof.sh
-          python3 tests/verification.py ./dev.py
-          python3 tests/edit.py ./dev.py
+          ./lsp/setup-proof.sh
+          python3 lsp/tests/verification.py ./lsp/dev.py
+          python3 lsp/tests/edit.py ./lsp/dev.py
           python3 examples/warehouse/demo.py --verify

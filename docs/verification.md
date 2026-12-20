@@ -5,8 +5,8 @@ A clean compiler check doesn't establish a postcondition. In the [warehouse exam
 Use `proof` to investigate obligations and `verify` to request a formal result. Both run locally with the [optional proof environment](./installation.md). Neither writes the workspace, builds an executable or runs the program.
 
 ```sh
-./dev.py --workspace examples/warehouse proof --params '{"target":"dispatch"}'
-./dev.py --workspace examples/warehouse verify --params '{"unit":"warehouse"}'
+./lsp/dev.py --workspace examples/warehouse proof --params '{"target":"dispatch"}'
+./lsp/dev.py --workspace examples/warehouse verify --params '{"unit":"warehouse"}'
 ```
 
 ## Read the result
@@ -45,7 +45,7 @@ python3 - <<'PY'
 import json, subprocess
 
 def call(tool, **params):
-    cmd = ["./dev.py", "--workspace", "examples/warehouse", tool, "--params", "-"]
+    cmd = ["./lsp/dev.py", "--workspace", "examples/warehouse", tool, "--params", "-"]
     return json.loads(subprocess.check_output(cmd, input=json.dumps(params), text=True))
 
 info = call("inspect", target="dispatch", sites=True)

@@ -50,6 +50,8 @@ The original leaves two postconditions open. The replacement gets a `mir_verdict
 
 ## How it fits together
 
+The [server](lsp/) builds against the [Rattle compiler](language/rattle/) in this repository. The source tree also includes [AnTT](language/antt/) and the [x86 model](language/x86-model/). The standalone server package does not include these source trees.
+
 ```mermaid
 flowchart LR
   E[Editor · LSP] --> P[Rattle compiler sessions]

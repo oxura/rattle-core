@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The checkout now contains the pinned Rattle, AnTT and x86 model sources in `language/`. Run server development commands from `lsp/`. The installed `rattle-lsp` command and protocols are unchanged.
+- [Build the SDK locally](docs/installation.md#build-the-sdk-locally) from the bundled standard library and trusted Rattle and AnTT executables.
+
 ## 0.1.0
 
 First public release, targeting [Rattle 3237c14](https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56) on x86-64 Linux with AVX2.

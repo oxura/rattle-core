@@ -13,10 +13,12 @@ Keep semantic decisions in Rattle. Prefer upstream compiler facts over spelling 
 From the repository root, rebuild and run the affected suites. The base integration checks use no proof cache:
 
 ```sh
-./dev.py build
-./dev.py diagnostics --workspace .
+./lsp/dev.py build
+for project in lsp language/rattle/examples/{exprc,zlib/common}; do
+  ./lsp/dev.py diagnostics --workspace "$project"
+done
 for suite in stdio project intellisense agents changes client; do
-  python3 "tests/$suite.py" ./dev.py || exit 1
+  python3 "lsp/tests/$suite.py" ./lsp/dev.py || exit 1
 done
 python3 examples/warehouse/demo.py
 ```
@@ -24,13 +26,15 @@ python3 examples/warehouse/demo.py
 For changes to verification, edit plans or proof inputs, also run:
 
 ```sh
-./setup-proof.sh
-python3 tests/verification.py ./dev.py
-python3 tests/edit.py ./dev.py
+./lsp/setup-proof.sh
+python3 lsp/tests/verification.py ./lsp/dev.py
+python3 lsp/tests/edit.py ./lsp/dev.py
 python3 examples/warehouse/demo.py --verify
 ```
 
-`tests/proof_pair.sh` exercises the compiler outside the server against two bodies and an unchanged contract. It prepares a separate temporary proof environment. These checks use real upstream executables, not simulated verdicts.
+`lsp/tests/proof_pair.sh` exercises the compiler outside the server against two bodies and an unchanged contract. It prepares a separate temporary proof environment. These checks use real upstream executables, not simulated verdicts.
+
+Keep the [imported tree](language/) separate from server changes. Preserve its symlinks, file modes, byte content and license notices when importing a revision. Make local compiler changes in separate commits and follow the [upstream build instructions](language/rattle/README.md#building-from-source). A different compiler or SDK requires a new compatibility review before it can be used for proofs.
 
 Use a focused regression case for a user-visible bug. Include negative cases, commands and results in the pull request. Update affected examples and public documentation. Do not submit toolchain files, caches, generated binaries, proof inputs or private logs.
 

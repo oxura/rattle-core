@@ -1,3 +1,5 @@
+/lsp/.toolchain/
+/lsp/build/
 /.toolchain/
 /build/
 /dist/

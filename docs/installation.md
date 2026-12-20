@@ -27,31 +27,47 @@ The base archive includes the server, launcher, proof host, upstream notices and
 
 ## Build from source
 
-Use a trusted checkout on **Linux x86-64 with AVX2**, a recent kernel with user namespaces, `memfd_create` and `pidfd_open`, Python 3.11 or later (standard library only), bubblewrap, Bash, curl, Git, GNU tar, gzip and GNU coreutils. These commands target Ubuntu 24.04:
+Use a trusted checkout on **Linux x86-64 with AVX2**, a recent kernel with user namespaces, `memfd_create` and `pidfd_open`, Python 3.11 or later (standard library only), bubblewrap, Bash, curl, Git, GNU tar, gzip and GNU coreutils. Use a case-sensitive Linux filesystem with symlinks. The `language/` tree contains names such as `con.rs` and literal asterisks that Windows-backed filesystems can reject. On WSL, clone inside the Linux filesystem.
+
+These commands target Ubuntu 24.04:
 
 ```sh
 sudo apt-get update
 sudo apt-get install -y git curl ca-certificates python3 bubblewrap
 git clone https://github.com/oxura/rattle-lsp.git
 cd rattle-lsp
-./setup.sh
-./dev.py build
-./dev.py diagnostics --workspace .
+./lsp/setup.sh
+./lsp/dev.py build
+./lsp/dev.py diagnostics --workspace lsp
 ```
 
 Setup checks the CPU, Python and sandbox before downloading. **Ubuntu 24.04 can deny bubblewrap access to user namespaces even after installation.** Test with `bwrap --unshare-all --ro-bind / / -- /bin/true`. A loopback or namespace permission error requires an administrator-approved policy or another host. Restricted containers often lack this capability too.
 
 The [CI job](../.github/workflows/ci.yml) loads a temporary AppArmor profile for `/usr/bin/bwrap` only on a disposable runner that needs it. That grants the capability to anyone running that executable, not just this project. Do not copy this policy onto a shared host without review. Neither setup script changes host policy. Do not run the server as root or turn off sandboxing.
 
-Run the launcher, **not** `build/rattle-lsp` directly. The latter expects paths and a project descriptor supplied by the launcher. For example:
+Run the launcher, **not** `lsp/build/rattle-lsp` directly. The latter expects paths and a project descriptor supplied by the launcher. For example:
 
 ```sh
-./dev.py --stdio --workspace examples/warehouse
+./lsp/dev.py --stdio --workspace examples/warehouse
 ```
 
 This waits for an LSP client. Use `diagnostics` instead for an immediate JSON result. See [LSP](lsp.md), [CLI and MCP](agents.md) and [project selection](architecture.md).
 
-Build inputs live in `.toolchain/`, outputs in `build/`. Use a clean checkout for a release or a toolchain change. Repeating `./dev.py build` in a trusted checkout can reuse compiler interfaces. No Bazel, Rust, AnTT installation or Python packages are needed. Building rattle-lsp uses the **unproved** upstream build mode.
+The server links compiler crates from `language/rattle/`. The default setup downloads the pinned SDK and AnTT executable to `lsp/.toolchain/`, not another source tree. `./lsp/dev.py build` writes to `lsp/build/` and can reuse compiler interfaces. No Bazel, Rust, separate AnTT installation or Python packages are needed for this path. Building rattle-lsp uses the **unproved** upstream build mode.
+
+## Build the SDK locally
+
+In a **clean checkout**, use trusted Rattle and AnTT executables from the same revision instead of the downloads. To obtain them without a prebuilt Rattle compiler, follow the [upstream bootstrap](../language/rattle/README.md#building-from-source). It requires rustup, network access, substantial memory and several hours. From the repository root:
+
+```sh
+(cd language/antt && rustup target add x86_64-unknown-linux-musl)
+(cd language/rattle && ./bootstrap.sh)
+./lsp/setup.sh --local language/rattle/build/rattle language/rattle/build/cargo/release/antt
+./lsp/dev.py build
+./lsp/dev.py diagnostics --workspace lsp
+```
+
+The `--local` step itself works offline. It builds the seven standard library crates from `language/rattle/library/` in a sandbox, using upstream dependency order and optimized objects. It refuses to replace an existing SDK. This does not bootstrap the compiler again or prove the libraries. The proof host still requires the pinned compiler and proof environment. A different compiler build is not automatically trusted for verification.
 
 ## Optional proof inputs
 
@@ -59,16 +75,16 @@ Only install these for [formal checks](verification.md). Budget several GiB of a
 
 For the **installed release**, run `rattle-lsp setup-proof`. This downloads the SDK, upstream source archive and checked libraries to temporary storage, verifies them and stores the compiler alongside the checked inputs. It does not change your installation. The standalone `antt` executable is not required for this path.
 
-For a **source build**, reuse its SDK:
+For a **source build**, reuse its SDK and the logic sources under `language/`. Setup still needs the pinned checked libraries:
 
 ```sh
-./setup-proof.sh
+./lsp/setup-proof.sh
 python3 examples/warehouse/demo.py --verify
 ```
 
 The default location is `${XDG_CACHE_HOME:-$HOME/.cache}/rattle-lsp/proof-3237c14`. Set `RATTLE_PROOF_DIR` to a private absolute path for **both** setup and subsequent invocations to override it. A repeat setup validates the existing tree. A missing or mismatched environment is not a successful proof. Start a new server after changing the installation.
 
-With the build toolchain already installed, `./setup-proof.sh source.tar.gz checked.tar.gz` accepts local archives. The first is the pinned source archive (`.toolchain/source.tar.gz` after setup); the second is the `checked.tar.gz` asset below. The same hashes apply offline.
+With the build toolchain already installed, `./lsp/setup-proof.sh /path/to/checked.tar.gz` prepares a checkout offline. To use the exact upstream source archive instead of the in-tree logic, pass `source.tar.gz` before `checked.tar.gz`. The same hashes apply offline.
 
 ## Supply chain
 
@@ -76,17 +92,17 @@ All components target [anthropics/rattle at 3237c1496bb7566637d2bacf51c67d8c984d
 
 | Input | Purpose | Source |
 | --- | --- | --- |
-| `source.tar.gz` | Original compiler crates, AnTT library and proof logic | [Pinned GitHub archive](https://codeload.github.com/anthropics/rattle/tar.gz/3237c1496bb7566637d2bacf51c67d8c984d4e56) |
+| `source.tar.gz` | Logic sources for the installed server's optional proof setup | [Pinned GitHub archive](https://codeload.github.com/anthropics/rattle/tar.gz/3237c1496bb7566637d2bacf51c67d8c984d4e56) |
 | `sdk.tar.gz` | Compiler, compiled standard library and notices | [oh-meh, 3237c14-1](https://github.com/oh-meh/rattle-unofficial-build/releases/tag/3237c14-1) |
 | `antt.tar.gz` | AnTT for ABI table generation during a source build | [suryarajendhran, rattle-3237c1496](https://github.com/suryarajendhran/rattle-builds/releases/tag/rattle-3237c1496) |
 | `checked.tar.gz` | Optional checked Linux logic and standard library proofs | [Same release](https://github.com/suryarajendhran/rattle-builds/releases/tag/rattle-3237c1496) |
 
-[Input pins](../tools/inputs.sh) and [setup](../setup.sh) check SHA-256 **before extraction**. A digest identifies bytes; it does not authenticate a builder or establish soundness. A regenerated archive, even for the same Git revision, can fail this check. Investigate the source rather than replacing the hash. For an independent bootstrap, see [upstream instructions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source).
+[Input pins](../lsp/tools/inputs.sh) and [setup](../lsp/setup.sh) check SHA-256 **before extraction**. A digest identifies bytes; it does not authenticate a builder or establish soundness. A regenerated archive, even for the same Git revision, can fail this check. Investigate the source rather than replacing the hash.
 
 ## Rebuild the release
 
-Start from the matching tag in a fresh directory. Run `./setup.sh`, `./dev.py build` and `bash tools/package.sh`. The three outputs go to `dist/`. Packaging reads the interfaces and notices directly from the checksum-pinned SDK and normalizes archive order, timestamps, ownership, permissions and the gzip header. Compare `SHA256SUMS` across independent builds. This procedure does not reproduce the third-party compiler bootstrap.
+From a fresh checkout, run `./lsp/setup.sh`, `./lsp/dev.py build` and `bash lsp/tools/package.sh`. For the original v0.1.0 layout, follow the [tagged instructions](https://github.com/oxura/rattle-lsp/blob/v0.1.0/docs/installation.md). The three outputs go to `dist/`. Packaging reads interfaces and notices directly from the checksum-pinned SDK archive, not a local SDK, and normalizes archive order, timestamps, ownership, permissions and the gzip header. Compare `SHA256SUMS` across independent builds. This procedure does not reproduce the third-party compiler bootstrap.
 
 ## Redistribution
 
-rattle-lsp is [Apache-2.0](../LICENSE). See [NOTICE](../NOTICE) for upstream attribution, including the license of the adapted proof fixture in `tests/verification.py`. The upstream [Rattle notice](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/NOTICE) and [AnTT notice](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/antt/NOTICE.md) identify third-party licenses. Keep the relevant license texts and notices with linked binaries and SDK files. The SDK archive contains `rattle/notices/`; do not redistribute a bare build executable without its notices.
+rattle-lsp is [Apache-2.0](../LICENSE). See [NOTICE](../NOTICE) for upstream attribution, including the license of the adapted proof fixture in `lsp/tests/verification.py`. The [upstream notice](../language/NOTICE) lists component notices for Rattle, AnTT and the x86 model. Keep the relevant license texts and notices with linked binaries and SDK files. The SDK archive contains `rattle/notices/`; do not redistribute a bare build executable without its notices.

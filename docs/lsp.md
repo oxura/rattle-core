@@ -3,10 +3,10 @@
 After [installation](./installation.md), point your editor's LSP client at the launcher. From a checkout, this starts a server for the [warehouse example](./warehouse.md):
 
 ```sh
-./dev.py --workspace examples/warehouse --stdio
+./lsp/dev.py --workspace examples/warehouse --stdio
 ```
 
-Use the absolute path to `dev.py` as the command and pass `--workspace`, the absolute project directory and `--stdio` as separate arguments if the editor starts elsewhere. The installed command is `rattle-lsp` with the same flags. Stdio is the default. The process waits for LSP messages, not shell commands. See [remote use](platforms.md#use-the-same-protocol-over-ssh) for file URI constraints.
+Use the absolute path to `lsp/dev.py` as the command and pass `--workspace`, the absolute project directory and `--stdio` as separate arguments if the editor starts elsewhere. The installed command is `rattle-lsp` with the same flags. Stdio is the default. The process waits for LSP messages, not shell commands. See [remote use](platforms.md#use-the-same-protocol-over-ssh) for file URI constraints.
 
 Associate `*.rt` with the `rattle` language ID. The compiler can also load `.rs` modules in a Rattle project. Don't associate all Rust files with this server. It doesn't provide language services for `.antt` proof scripts or `BUILD.bazel`.
 

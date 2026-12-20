@@ -8,15 +8,15 @@ umask 022
 verify "$sdk_sha" .toolchain/sdk.tar.gz
 read -r _ version _ < <(./dev.py --version)
 name=rattle-lsp-$version-linux-x86_64
-mkdir -p dist
-stage=$(mktemp -d dist/.package.XXXXXXXX)
+mkdir -p ../dist
+stage=$(mktemp -d ../dist/.package.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 pkg=$stage/$name
 install -Dm755 build/rattle-lsp "$pkg/build/rattle-lsp"
 install -m755 dev.py "$pkg/rattle-lsp"
 install -m755 setup-proof.sh "$pkg/"
 install -Dm644 tools/inputs.sh "$pkg/tools/inputs.sh"
-install -m644 proof_host.py LICENSE NOTICE "$pkg/"
+install -m644 proof_host.py ../LICENSE ../NOTICE "$pkg/"
 
 # Take the interfaces from the verified SDK, not an editable build tree.
 # Keep layout data for constant evaluation and the original notice bundle.
@@ -29,5 +29,5 @@ tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
 sum=$(sha256sum < "$stage/$name.tar.gz")
 sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/${sum%% *}/g" tools/install.sh.in > "$stage/install.sh"
 (cd "$stage" && sha256sum "$name.tar.gz" install.sh > SHA256SUMS)
-mv "$stage/$name.tar.gz" "$stage/install.sh" "$stage/SHA256SUMS" dist/
-cat dist/SHA256SUMS
+mv "$stage/$name.tar.gz" "$stage/install.sh" "$stage/SHA256SUMS" ../dist/
+cat ../dist/SHA256SUMS
