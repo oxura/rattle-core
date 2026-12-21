@@ -21,6 +21,9 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Calendar;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
 
 /** Android owns native controls, drafts and frame scheduling, never application data. */
 public final class RattleActivity extends Activity {
@@ -28,7 +31,7 @@ public final class RattleActivity extends Activity {
     private static native long render(ByteBuffer session, long operation, int token, int value);
 
     private static final int OPEN = 0, PRESS = 1, TOGGLE = 2, SUBMIT = 3, SAVE = 4,
-        CLOSE = 5, CONFIG = 6, STORE = 7, CHANGE = 8, PICK = 9;
+        CLOSE = 5, CONFIG = 6, STORE = 7, CHANGE = 8, PICK = 9, LIST_ROWS = 15;
     private static final int BODY_ONLY = 1 << 24, QUIET = 1 << 25, PERSIST = 1 << 26;
     private static final int ATTACH_STORE = 1 << 8, ATTACHED = 1 << 27, PATCH = 1 << 28;
     private static final int TITLE = 1, HEADING = 2, TEXT = 3, ERROR = 4, METRIC = 5,
@@ -50,6 +53,13 @@ public final class RattleActivity extends Activity {
     private Node back;
     private LocalStore store;
     private Object backCallback;
+    private boolean worker;
+    private FutureTask<Long> pending;
+    private static final class Model {
+        static final java.util.concurrent.Executor worker =
+            Executors.newSingleThreadExecutor(r -> new Thread(r, "RattleModel"));
+    }
+    private boolean opening;
 
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
 
@@ -63,6 +73,7 @@ public final class RattleActivity extends Activity {
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES) viewport |= Integer.MIN_VALUE;
         stackMetrics = config.fontScale > 1.3f || config.screenWidthDp < 320;
         long options = render(buffer, CONFIG, 0, 0);
+        worker = (options & 4) != 0;
         // Scene-only windows already have an EGL renderer. Don't start another one for the decor.
         if ((options & 2) == 0) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
         if ((options & 1) != 0) store = new LocalStore(getFilesDir());
@@ -72,7 +83,36 @@ public final class RattleActivity extends Activity {
             mount(open(model), false);
             if (store != null && saved.getBoolean("dirty") && !resetDrafts) persist(-1);
         } else if (store != null) load();
+        else if (worker) background(OPEN, viewport, 0);
         else mount(open(null), false);
+    }
+
+    // Exactly one owner of the session and scratch. Completion also runs
+    // synchronously before save/close, without waiting for a UI callback.
+    private void background(int op, int token, int value) {
+        if (scene != null) scene.busy(true);
+        opening = op == OPEN;
+        FutureTask<Long> task = new FutureTask<>(() -> render(buffer, op, token, value)) {
+            @Override protected void done() {
+                runOnUiThread(() -> { if (pending == this) finishPending(); });
+            }
+        };
+        pending = task;
+        Model.worker.execute(task);
+    }
+
+    private void finishPending() {
+        if (pending == null) return;
+        long result;
+        try { result = pending.get(); }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        } catch (ExecutionException e) { throw new IllegalStateException(e.getCause()); }
+        pending = null;
+        if (scene != null) scene.busy(false);
+        if (opening) mount(result, false);
+        else complete(result);
     }
 
     private long open(byte[] model) {
@@ -135,6 +175,8 @@ public final class RattleActivity extends Activity {
     }
 
     private void persist(int attachedAt) {
+        // A retry from the write-error dialog may race a new press.
+        finishPending();
         dirty = true;
         int id = ++saveId;
         byte[] model;
@@ -162,6 +204,7 @@ public final class RattleActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        finishPending();
         if (opened) render(buffer, CLOSE, 0, 0);
         opened = false;
         super.onDestroy();
@@ -175,6 +218,7 @@ public final class RattleActivity extends Activity {
     }
 
     @Override protected void onSaveInstanceState(Bundle saved) {
+        finishPending();
         super.onSaveInstanceState(saved);
         if (opened) {
             saved.putByteArray("model", snapshot(SAVE));
@@ -194,12 +238,22 @@ public final class RattleActivity extends Activity {
     }
 
     private void dispatch(int operation, int token, int value) {
-        long result = render(buffer, store == null ? operation : operation | ATTACH_STORE, token, value);
+        if (pending != null) return;
+        int op = store == null ? operation : operation | ATTACH_STORE;
+        if (worker && operation == PRESS) background(op, token, value);
+        else complete(render(buffer, op, token, value));
+    }
+
+    private void complete(long result) {
         int flags = (int)(result >>> 32);
+        // Binding a virtual list may request rows and overwrite the scratch.
+        if ((flags & PERSIST) != 0 && (flags & ATTACHED) != 0) {
+            persist((int)result);
+        }
         apply((int)result, flags, true);
-        if ((flags & PERSIST) != 0) {
+        if ((flags & PERSIST) != 0 && (flags & ATTACHED) == 0) {
             if (store == null) throw new IllegalStateException("Application did not opt into persistence");
-            persist((flags & ATTACHED) != 0 ? (int)result : -1);
+            persist(-1);
         }
     }
 
@@ -223,6 +277,12 @@ public final class RattleActivity extends Activity {
             if (partial) throw new IllegalStateException("Scene lists require a full frame");
             if (scene == null) {
                 scene = new SceneList(this, gutter, new SceneList.Host() {
+                    public ByteBuffer labels(int start, int count) {
+                        if (!opened || pending != null) throw new IllegalStateException("List is not available");
+                        int bytes = (int)render(buffer, LIST_ROWS, start, count);
+                        if (bytes <= 0 || bytes > CAPACITY) throw new IllegalStateException("Invalid list window");
+                        return buffer.position(0).limit(bytes);
+                    }
                     public long pointer(int op, int x, int y, int time, int slop) {
                         buffer.limit(CAPACITY).putInt(0, x).putInt(4, y);
                         return render(buffer, op, time, slop);

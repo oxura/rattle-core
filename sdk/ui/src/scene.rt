@@ -202,6 +202,13 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.contents(height.max(48), root);
     }
 
+    /// A terminal run of passive rows, populated by Application::list_row
+    /// as the viewport moves. Use one per full page, without a bar or overlay.
+    pub fn text_list(&mut self, count: usize, height: u32) {
+        assert!(count <= 0x00ff_ffff && height > 0 && height <= 65535);
+        self.widget(48, count as u32, height, "");
+    }
+
     /// A passive list item. Every item must have a distinct nonzero key.
     pub fn panel(&mut self, key: u32, height: u32, root: &Element) {
         assert!(key > 0 && key <= 0x00ff_ffff);

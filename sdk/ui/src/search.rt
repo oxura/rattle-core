@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Literal, case-sensitive search over ordered UTF-8 rows. Offsets always
+//! come from completed strings. A match may never cross a row boundary.
+#![dialect(Rust)]
+use std::simd::prelude::*;
+
+// One slot per possible byte pair. Allocate posting lists only for pairs
+// present in the data. Slot zero is the shared empty list.
+struct Pairs {
+    slots: Vec<u32>,
+    lists: Vec<Vec<u32>>,
+}
+
+fn pair(bytes: &[u8], i: usize) -> usize {
+    (bytes[i-1] as usize) * 256 + bytes[i] as usize
+}
+
+impl Pairs {
+    fn new() -> Self {
+        let mut slots = Vec::with_capacity(65536);
+        for _ in 0..65536 { slots.push(0); }
+        let mut lists = Vec::new();
+        lists.push(Vec::new());
+        Self { slots, lists }
+    }
+
+    fn append(&mut self, row: u32, value: &str) {
+        let bytes = value.as_bytes();
+        for i in 1..bytes.len() {
+            let key = pair(bytes, i);
+            if self.slots[key] == 0 {
+                self.slots[key] = self.lists.len() as u32;
+                self.lists.push(Vec::new());
+            }
+            let list = &mut self.lists[self.slots[key] as usize];
+            if list.last() != Some(&row) { list.push(row); }
+        }
+    }
+
+    fn candidates(&self, bytes: &[u8]) -> &[u32] {
+        let mut best = &self.lists[self.slots[pair(bytes, 1)] as usize];
+        for i in 2..bytes.len() {
+            let list = &self.lists[self.slots[pair(bytes, i)] as usize];
+            if list.len() < best.len() { best = list; }
+        }
+        best
+    }
+}
+
+pub struct TextList {
+    text: String,
+    ends: Vec<usize>,
+    query: String,
+    hits: Vec<u32>,
+    pairs: Option<Pairs>,
+}
+
+impl TextList {
+    pub fn with_capacity(rows: usize, bytes: usize) -> Self {
+        Self { text: String::with_capacity(bytes), ends: Vec::with_capacity(rows),
+               query: String::new(), hits: Vec::new(), pairs: None }
+    }
+
+    /// Trade additional storage and one pass over the labels for faster
+    /// repeated substring queries. No queries are run or cached here.
+    pub fn index_pairs(&mut self) {
+        if self.pairs.is_some() { return; }
+        let mut index = Pairs::new();
+        for i in 0..self.ends.len() { index.append(i as u32, self.row(i)); }
+        self.pairs = Some(index);
+    }
+
+    pub fn push(&mut self, value: &str) {
+        core::assert!(self.ends.len() < u32::MAX as usize);
+        let row = self.ends.len() as u32;
+        if let Some(index) = &mut self.pairs { index.append(row, value); }
+        if !self.query.is_empty() && !self.direct() && value.contains(self.query.as_str()) { self.hits.push(row); }
+        self.text.push_str(value);
+        self.ends.push(self.text.len());
+    }
+
+    // A two-byte query is the posting list itself: don't allocate, copy
+    // or rescan it. Appending updates the view through Pairs::append.
+    fn direct(&self) -> bool { self.query.len() == 2 && self.pairs.is_some() }
+
+    fn matches(&self) -> &[u32] {
+        if self.query.len() == 2 && let Some(index) = &self.pairs {
+            index.candidates(self.query.as_bytes())
+        } else { &self.hits }
+    }
+
+    pub fn len(&self) -> usize {
+        if self.query.is_empty() { self.ends.len() } else { self.matches().len() }
+    }
+
+    fn row(&self, i: usize) -> &str {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.text.as_str()[start..self.ends[i]]
+    }
+
+    pub fn get(&self, i: usize) -> Option<&str> {
+        if self.query.is_empty() {
+            if i >= self.ends.len() { return None; }
+            Some(self.row(i))
+        } else { Some(self.row(*self.matches().get(i)? as usize)) }
+    }
+
+    // One or two UTF-8 bytes: the two endpoint masks are an exact byte
+    // match. Load only full windows, including the shifted last lane.
+    // For longer strings leave worst-case search to the library's Two-Way.
+    fn scan_short(&mut self, needle: &[u8]) {
+        let bytes = self.text.as_bytes();
+        let last = needle.len() - 1;
+        let first_byte = u8x32::splat(needle[0]);
+        let last_byte = u8x32::splat(needle[last]);
+        let mut at = 0;
+        let mut i = 0;
+        let mut skip = 0;
+        while at + 32 + last <= bytes.len() {
+            let block = u8x32::from_slice(&bytes[at..]);
+            let mut candidates = block.simd_eq(first_byte).to_bitmask();
+            if last != 0 {
+                let shifted = u8x32::from_slice(&bytes[at+last..]);
+                candidates &= shifted.simd_eq(last_byte).to_bitmask();
+            }
+            while candidates != 0 {
+                let pos = at + candidates.trailing_zeros() as usize;
+                candidates &= candidates - 1;
+                if pos < skip { continue; }
+                while self.ends[i] <= pos { i += 1; }
+                // A repeated occurrence can be skipped, and a match
+                // crossing this boundary cannot be followed by a valid
+                // occurrence starting earlier than the next row.
+                skip = self.ends[i];
+                if pos + last < skip { self.hits.push(i as u32); }
+                i += 1;
+            }
+            at += 32;
+        }
+        at = at.max(skip);
+        while at + last < bytes.len() {
+            if bytes[at] == needle[0] && bytes[at + last] == needle[last] {
+                while self.ends[i] <= at { i += 1; }
+                if at + last < self.ends[i] { self.hits.push(i as u32); }
+                at = self.ends[i];
+                i += 1;
+            } else { at += 1; }
+        }
+    }
+
+    /// Return false for an unchanged query. Preserve duplicates and row order.
+    pub fn filter(&mut self, query: &str) -> bool {
+        if self.query.as_str() == query { return false; }
+        let narrow = !self.query.is_empty() && !self.direct() && query.starts_with(self.query.as_str());
+        let candidates = if query.len() > 2 && let Some(pairs) = &self.pairs {
+            Some(pairs.candidates(query.as_bytes()))
+        } else { None };
+        if query.len() == 2 && self.pairs.is_some() {
+            self.hits.clear();
+        } else if let Some(ids) = candidates && (!narrow || ids.len() < self.hits.len()) {
+            self.hits.clear();
+            for &id in ids {
+                if self.row(id as usize).contains(query) { self.hits.push(id); }
+            }
+        } else if narrow {
+            let mut keep = 0;
+            for index in 0..self.hits.len() {
+                let row = self.hits[index];
+                if self.row(row as usize).contains(query) {
+                    self.hits[keep] = row;
+                    keep += 1;
+                }
+            }
+            self.hits.truncate(keep);
+        } else {
+            self.hits.clear();
+            if matches!(query.len(), 1 | 2) {
+                self.scan_short(query.as_bytes());
+            } else if !query.is_empty() {
+                // Restart on the next row, not after the match: a match that
+                // straddles two rows can overlap a valid one in the second.
+                let mut start = 0;
+                let mut i = 0;
+                while let Some(offset) = self.text.as_str()[start..].find(query) {
+                    let found = start + offset;
+                    while self.ends[i] <= found { i += 1; }
+                    start = self.ends[i];
+                    if query.len() <= start - found { self.hits.push(i as u32); }
+                    i += 1;
+                }
+            }
+        }
+        self.query.clear();
+        self.query.push_str(query);
+        true
+    }
+}

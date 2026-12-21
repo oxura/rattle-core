@@ -12,7 +12,9 @@ final class SceneFrame {
     static final int BODY = 17, PANEL = 23, TILE = 24, SIZE = 25, TITLE = 26, ACTION = 29,
         TRACK = 30, FILL = 31, SURFACE = 32, BUTTON = 33, BACK = 34, PAGE = 35,
         INVERSE_TITLE = 36, INVERSE_NOTE = 38, PAINT = 39, AMOUNT = 40, CAPTION = 41,
-        SLIDER = 42, SWITCH = 43, TAB = 44, NAV = 45, SHEET = 46, DIALOG = 47;
+        SLIDER = 42, SWITCH = 43, TAB = 44, NAV = 45, SHEET = 46, DIALOG = 47, LIST = 48;
+    private static final int LIST_KEY = 0x01000000;
+    private final int headerRows, listTop, firstRow, rowDp, rowPx, total;
     final int page, back, background, layer, end, bar, padding;
     final SceneFrame below;
     final Item[] rows;
@@ -22,12 +24,20 @@ final class SceneFrame {
     static boolean starts(ByteBuffer b) {
         int kind = b.get(0) & 127;
         return kind == PAGE || kind == PANEL || kind == TILE || kind == BUTTON || kind == BACK
-            || kind >= SLIDER && kind <= NAV;
+            || kind >= SLIDER && kind <= NAV || kind == LIST;
     }
 
     static final class Part {
         final int kind, x, y, w, h, from, to, radius, shadow;
         final String text;
+
+        Part(String label, int height) {
+            kind = TITLE + 1;
+            text = label;
+            w = 1;
+            h = height;
+            x = y = from = to = radius = shadow = 0;
+        }
 
         Part(ByteBuffer data, int kind) {
             this.kind = kind;
@@ -66,6 +76,18 @@ final class SceneFrame {
         private final byte[] source;
         private final int start, count, stop;
         private volatile Part[] decoded;
+
+        Item(int index, int dp, String text) {
+            key = LIST_KEY + index;
+            kind = PANEL;
+            label = text;
+            height = dp;
+            columns = width = 1;
+            token = column = value = max = start = stop = count = 0;
+            checked = false;
+            source = null;
+            decoded = new Part[]{new Part(text, dp)};
+        }
 
         Item(ByteBuffer data, int flags) {
             kind = flags & 127;
@@ -154,6 +176,9 @@ final class SceneFrame {
         background = header ? data.getInt(data.position()+1) : patch ? previous.background : 0;
         page = header ? data.getInt(data.position()+5) : patch ? previous.page : 0;
         if (header) data.position(data.position() + 11);
+        if (patch && previous.rowPx != 0)
+            throw new IllegalStateException("Rebind the list after a model update");
+        int entries = 0, dp = 0;
         int pop = patch ? previous.back : -1, dock = patch ? previous.end : -1;
         keys = patch ? previous.keys : new SparseIntArray();
         ArrayList<Item> list = patch ? null : new ArrayList<>();
@@ -165,6 +190,17 @@ final class SceneFrame {
             data.get();
             int kind = bits & 127;
             if (kind == BODY) { data.position(data.position() + 10); continue; }
+            if (kind == LIST) {
+                entries = data.getInt();
+                dp = data.getInt();
+                int bytes = data.getShort();
+                // Screen::start_body emits this delimiter even for an empty body.
+                if (data.get(data.position()) == BODY) data.position(data.position() + 11);
+                if (patch || base != null || dock >= 0 || bytes != 0 || data.get(data.position()) != 0
+                        || entries < 0 || entries >= LIST_KEY || dp <= 0 || dp > 65535)
+                    throw new IllegalStateException("Expected a terminal text list on a full page");
+                break;
+            }
             if (kind != PANEL && kind != TILE && kind != BUTTON && kind != BACK && !(kind >= SLIDER && kind <= NAV))
                 throw new IllegalStateException("Cannot mix widgets and scene items");
             Item item = new Item(data, bits);
@@ -213,9 +249,76 @@ final class SceneFrame {
                 i = next;
             }
         }
+        headerRows = end;
+        listTop = tops[end];
+        firstRow = 0;
+        total = entries;
+        rowDp = dp;
+        rowPx = dp == 0 ? 0 : Math.max(1, Math.round(dp * density));
+        if ((long)listTop + (long)rowPx * total > Integer.MAX_VALUE - 65536)
+            throw new IllegalStateException("List exceeds Android scroll range");
     }
 
-    int bottom(int i) { return tops[i - rows[i].column + rows[i].columns]; }
+    int extent() { return listTop + total * rowPx; }
+
+    int bottom(int i) {
+        int next = i - rows[i].column + rows[i].columns;
+        return next == headerRows ? listTop : tops[next];
+    }
+
+    int anchor(int key) {
+        if (rowPx != 0 && key >= LIST_KEY && key - LIST_KEY < total)
+            return listTop + (key - LIST_KEY) * rowPx;
+        int i = keys.get(key, -1);
+        return i < 0 ? -1 : tops[i];
+    }
+
+    SceneFrame window(SceneList.Host host, int scroll, int height) {
+        if (total == 0 || height <= 0) return this;
+        int first = Math.max(0, (scroll - listTop) / rowPx);
+        int stop = (int)Math.min(total, ((long)scroll + height - listTop + rowPx - 1) / rowPx);
+        if (stop <= first || first >= firstRow && stop <= firstRow + end - headerRows) return this;
+        return new SceneFrame(this, host, Math.max(0, first - 8), Math.min(total, stop + 8));
+    }
+
+    // Share the immutable header and overlapping rows. Only request missing
+    // contiguous runs; the UI thread may recycle the scratch after each run.
+    private SceneFrame(SceneFrame old, SceneList.Host host, int first, int stop) {
+        page = old.page; back = old.back; background = old.background; padding = old.padding;
+        layer = PAGE; below = null; bar = 0;
+        headerRows = old.headerRows; listTop = old.listTop; firstRow = first;
+        total = old.total; rowPx = old.rowPx; rowDp = old.rowDp;
+        end = headerRows + stop - first;
+        rows = new Item[end];
+        tops = new int[end + 1];
+        keys = new SparseIntArray(end);
+        System.arraycopy(old.rows, 0, rows, 0, headerRows);
+        System.arraycopy(old.tops, 0, tops, 0, headerRows);
+        for (int i = 0; i < headerRows; i++) keys.put(rows[i].key, i);
+        int oldStop = old.firstRow + old.end - headerRows;
+        for (int index = first; index < stop; ) {
+            int out = headerRows + index - first;
+            if (index >= old.firstRow && index < oldStop) {
+                rows[out] = old.rows[headerRows + index - old.firstRow];
+                index++;
+                continue;
+            }
+            int to = Math.min(index + 64, index < old.firstRow ? Math.min(stop, old.firstRow) : stop);
+            ByteBuffer labels = host.labels(index, to - index);
+            while (index < to) {
+                int n = labels.getInt();
+                if (n < 0 || n > labels.remaining()) throw new IllegalStateException("Invalid list label");
+                String text = StandardCharsets.UTF_8.decode(labels.slice().limit(n)).toString();
+                labels.position(labels.position() + n);
+                rows[out++] = new Item(index++, rowDp, text);
+            }
+        }
+        for (int i = headerRows; i < end; i++) {
+            keys.append(rows[i].key, i);
+            tops[i] = listTop + (first + i - headerRows) * rowPx;
+        }
+        tops[end] = listTop + stop * rowPx;
+    }
     int handle() { return layer == SHEET ? padding : 0; }
 
     int origin(int height) {

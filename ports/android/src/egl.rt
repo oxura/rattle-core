@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Only the owning render thread calls EGL. The NDK bridge owns the window reference.
+
+type Handle = *mut u8;
+const NONE: i32 = 0x3038;
+
+#[repr(C)]
+pub struct Window {
+    native: Handle,
+    display: Handle,
+    context: Handle,
+    surface: Handle,
+}
+
+unsafe extern "C" {
+    fn eglGetDisplay(native: Handle) -> Handle;
+    fn eglInitialize(display: Handle, major: *mut i32, minor: *mut i32) -> u32;
+    fn eglChooseConfig(display: Handle, attrs: *const i32, config: *mut Handle, limit: i32, count: *mut i32) -> u32;
+    fn eglCreateContext(display: Handle, config: Handle, shared: Handle, attrs: *const i32) -> Handle;
+    fn eglCreateWindowSurface(display: Handle, config: Handle, window: Handle, attrs: *const i32) -> Handle;
+    fn eglMakeCurrent(display: Handle, draw: Handle, read: Handle, context: Handle) -> u32;
+    fn eglSwapBuffers(display: Handle, surface: Handle) -> u32;
+    fn eglGetError() -> i32;
+    fn eglDestroySurface(display: Handle, surface: Handle) -> u32;
+    fn eglDestroyContext(display: Handle, context: Handle) -> u32;
+    fn eglTerminate(display: Handle) -> u32;
+    fn eglReleaseThread() -> u32;
+}
+
+impl Window {
+    pub unsafe fn open(&mut self) -> bool {
+        let nil = core::ptr::null_mut();
+        unsafe {
+            let d = eglGetDisplay(nil);
+            if d.is_null() || eglInitialize(d, core::ptr::null_mut(), core::ptr::null_mut()) == 0 { return false; }
+            self.display = d;
+            // EGL_WINDOW_BIT, EGL_OPENGL_ES3_BIT, RGB888. No depth buffer.
+            let attrs = [0x3033, 4, 0x3040, 0x40, 0x3024, 8, 0x3023, 8, 0x3022, 8, NONE];
+            let mut config = nil;
+            let mut count = 0;
+            if eglChooseConfig(d, attrs.as_ptr(), &mut config, 1, &mut count) == 0 || count != 1 { return false; }
+            self.context = eglCreateContext(d, config, nil, [0x3098, 3, NONE].as_ptr());
+            if self.context.is_null() { return false; }
+            self.surface = eglCreateWindowSurface(d, config, self.native, core::ptr::null());
+            !self.surface.is_null() && eglMakeCurrent(d, self.surface, self.surface, self.context) != 0
+        }
+    }
+
+    pub unsafe fn present(&self) -> u64 {
+        unsafe {
+            if eglSwapBuffers(self.display, self.surface) != 0 { 1 } else { eglGetError() as u64 }
+        }
+    }
+
+    pub unsafe fn close(&mut self) {
+        let d = self.display;
+        let nil = core::ptr::null_mut();
+        unsafe {
+            if !d.is_null() {
+                if !self.surface.is_null() {
+                    eglMakeCurrent(d, nil, nil, nil);
+                    eglDestroySurface(d, self.surface);
+                }
+                if !self.context.is_null() { eglDestroyContext(d, self.context); }
+                eglTerminate(d);
+            }
+            eglReleaseThread();
+        }
+    }
+}

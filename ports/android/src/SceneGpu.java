@@ -24,14 +24,23 @@ import static org.oxura.rattle.SceneFrame.*;
 
 /** GL-thread only. No Android widget or Canvas is used for scene composition. */
 final class SceneGpu {
-    private static final int STRIDE = 40, BATCH = 128;
+    private static final int STRIDE = 44, BATCH = 128;
+    private static final int DEVICE = 0, ROW = 1, RECT = 2, SHADOW = 3, BAR = 4,
+        ICON = 5, TEXT_LEFT = 6, FOCUS = 9, DIVIDER = 10;
     private static final int INIT = 0, DRAW = 1, PAGE_PASS = 2, FILTER = 3, TEXTURE = 4;
+    private static final int TARGET = 5, CLEAR = 6, CLIP = 7, UNCLIP = 8;
     private static final int[] SIZES = {30, 18, 14, 16, 40, 12};
     private final Context context;
     private final float dp;
     private final int ink, muted, accent, background, gutter;
-    private static native void submit(ByteBuffer data, int op, int object, int bytes);
-    private final ByteBuffer batch = ByteBuffer.allocateDirect(BATCH * STRIDE).order(ByteOrder.nativeOrder());
+    static native long open(android.view.Surface surface);
+    static native void close(long window);
+    private static native int submit(ByteBuffer data, int bytes, long window);
+    private final ByteBuffer batch = ByteBuffer.allocateDirect(BATCH * STRIDE + 512).order(ByteOrder.nativeOrder());
+    private int instances;
+    private Item row;
+    private float content, rowTop, zoom;
+    private boolean needBasis;
     private int width, height, program, viewport, shift, vbo, atlas, atlasWidth, atlasHeight, atlasLimit;
     private int blur, step, fbo, lowWidth, lowHeight;
     private final int[] layers = new int[2];
@@ -108,16 +117,31 @@ final class SceneGpu {
         return id;
     }
 
-    // Pass commands and instance data use the same scratch. Flush before
-    // changing the source texture or switching passes.
-    private void send(int op, int object) {
-        submit(batch, op, object, batch.position());
+    // Seal a draw when state changes, but keep recording until the frame
+    // ends, the arena fills or the host must overwrite a texture in use.
+    int present(long window) {
+        seal();
+        int status = submit(batch, batch.position(), window);
         batch.clear();
+        return status;
+    }
+
+    private void seal() {
+        if (instances == 0) return;
+        batch.putInt(instances - 4, batch.position() - instances);
+        instances = 0;
+        needBasis = true;
+    }
+
+    private void command(int op, int object, int bytes) {
+        seal();
+        if (batch.remaining() < 12 + bytes) present(0);
+        batch.putInt(op).putInt(object).putInt(bytes);
     }
 
     private void texture(int name, int format, int w, int h) {
+        command(TEXTURE, name, 12);
         batch.putInt(format).putInt(w).putInt(h);
-        send(TEXTURE, name);
     }
 
     void create() {
@@ -127,11 +151,10 @@ final class SceneGpu {
         int[] id = new int[1];
         glGenBuffers(1, id, 0);
         vbo = id[0];
-        submit(batch, INIT, vbo, batch.capacity());
+        command(INIT, vbo, 4);
+        batch.putInt(background);
         glGenTextures(1, id, 0);
         atlas = id[0];
-        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-        glClearColor(Color.red(background)/255f, Color.green(background)/255f, Color.blue(background)/255f, 1);
     }
 
     void resize(int w, int h) {
@@ -147,6 +170,7 @@ final class SceneGpu {
         atlasLimit = Math.min(limit[0], Math.max(512, Math.round(sp(30) * 8)));
         atlasHeight = Math.min(atlasLimit, Math.max(128, Math.round(sp(40) * 2)));
         texture(atlas, GL_R8, atlasWidth, atlasHeight);
+        present(0);
         clearAtlas();
     }
 
@@ -191,11 +215,11 @@ final class SceneGpu {
         int stride = (w + 5) & ~3, rows = h + 2;
         if (nextX + stride > atlasWidth) { nextY += line; line = nextX = 0; }
         if (nextY + rows > atlasHeight) {
-            flush();
             if (atlasHeight < atlasLimit) {
                 atlasHeight = Math.min(atlasLimit, Math.max(rows, atlasHeight * 2));
                 texture(atlas, GL_R8, atlasWidth, atlasHeight);
             }
+            present(0);
             clearAtlas();
         }
         if (canvas == null) canvas = new Canvas();
@@ -212,6 +236,7 @@ final class SceneGpu {
         pixels.clear();
         scratch.copyPixelsToBuffer(pixels);
         pixels.flip();
+        glBindTexture(GL_TEXTURE_2D, atlas);
         glTexSubImage2D(GL_TEXTURE_2D, 0, nextX, nextY, stride, rows, GL_RED, GL_UNSIGNED_BYTE, pixels);
         Mask mask = new Mask();
         mask.x = nextX + 1; mask.y = nextY + 1; mask.width = w; mask.height = h;
@@ -220,74 +245,82 @@ final class SceneGpu {
         return mask;
     }
 
-    private void flush() {
-        if (batch.position() != 0) send(DRAW, vbo);
+    private void device(float x, float y, float w, float h, int color, float radius) {
+        primitive(DEVICE, x, y, w, h, color, color, radius, 0, null);
     }
 
-    private void quad(float x, float y, float w, float h, int a, int b, float radius, float softness, Mask m) {
-        if (!batch.hasRemaining()) flush();
-        batch.putFloat(x).putFloat(y).putFloat(w).putFloat(h);
+    private void primitive(int kind, float x, float y, float w, float h, int a, int b,
+                           float radius, float shadow, Mask m) {
+        // A split (including an atlas reset) must replay the row transform.
+        int bytes = (kind != DEVICE && needBasis ? 2 : 1) * STRIDE;
+        if (batch.remaining() < bytes + 12 || instances != 0 && batch.position() - instances + bytes > STRIDE * BATCH)
+            present(0);
+        if (instances == 0) {
+            command(DRAW, vbo, 0);
+            instances = batch.position();
+        }
+        if (kind != DEVICE && needBasis) {
+            batch.putInt(ROW).putFloat(gutter).putFloat(rowTop).putFloat(content).putFloat(dp);
+            batch.putFloat(row.column).putFloat(zoom).putFloat(row.width).putFloat(row.height).putLong(0);
+            needBasis = false;
+        }
+        batch.putInt(kind).putFloat(x).putFloat(y).putFloat(w).putFloat(h);
         if (m == null) batch.putLong(0);
         else batch.putShort((short)m.x).putShort((short)m.y).putShort((short)m.width).putShort((short)m.height);
-        batch.putInt(a).putInt(b).putFloat(radius).putFloat(softness);
+        batch.putInt(a).putInt(b).putFloat(radius).putFloat(shadow);
     }
 
     private void page(SceneFrame frame, int scroll, int focus, int pressed, float scale, float offset, int drag) {
+        command(PAGE_PASS, program, 24);
         batch.putInt(viewport).putInt(width).putInt(height).putInt(shift).putFloat(offset).putInt(atlas);
-        send(PAGE_PASS, program);
         int bg = frame.background == 0 ? background : frame.background;
         int origin = frame.origin(height) + drag, view = frame.viewport(height);
         if (frame.below != null) {
             float inset = frame.layer == SHEET ? 0 : gutter / 2f;
             int dim = Math.round(126 * Math.max(0, 1 - (float)drag / Math.max(1, view))) << 24 | 0x05121c;
-            quad(0, 0, width, height, dim, dim, 0, 0, null);
-            quad(inset, origin, width - 2*inset, view + (inset == 0 ? 24*dp : 0), bg, bg, 24*dp, 0, null);
+            device(0, 0, width, height, dim, 0);
+            device(inset, origin, width - 2*inset, view + (inset == 0 ? 24*dp : 0), bg, 24*dp);
             if (frame.layer == SHEET)
-                quad(width/2f - 19*dp, origin + 10*dp, 38*dp, 4*dp, muted, muted, 2*dp, 0, null);
-            flush();
-            glEnable(GL_SCISSOR_TEST);
-            glScissor(0, height - origin - view, width, Math.max(0, view - frame.handle()));
-        } else if (offset != 0 || bg != background) quad(0, 0, width, height, bg, bg, 0, 0, null);
+                device(width/2f - 19*dp, origin + 10*dp, 38*dp, 4*dp, muted, 2*dp);
+            command(CLIP, width, 16);
+            batch.putInt(height).putInt(origin).putInt(view).putInt(frame.handle());
+        } else if (offset != 0 || bg != background) device(0, 0, width, height, bg, 0);
         for (int i = frame.first(scroll); i < frame.rows.length; i++) {
             if (i < frame.end && frame.tops[i] >= scroll + view) {
                 i = frame.end;
                 if (i == frame.rows.length) break;
             }
             if (i == frame.end) {
-                quad(0, view, width, frame.bar, bg, bg, 0, 0, null);
-                int rule = (ink & 0xffffff) | 0x28000000;
-                quad(0, view, width, 1, rule, rule, 0, 0, null);
+                device(0, view, width, frame.bar, bg, 0);
+                device(0, view, width, 1, (ink & 0xffffff) | 0x28000000, 0);
             }
-            Item row = frame.rows[i];
-            float content = (width - 2f * gutter) / row.columns;
+            row = frame.rows[i];
+            content = (width - 2f * gutter) / row.columns;
             if (content <= 0 || row.width == 0) continue;
-            float zoom = row.key == pressed ? scale : 1;
-            float left = gutter + (row.column + (1 - zoom) / 2) * content;
-            float top = (i < frame.end ? origin + frame.tops[i] - scroll : view) + (1 - zoom) * row.height * dp / 2;
-            float dx = content * zoom / row.width, dy = dp * zoom;
+            zoom = row.key == pressed ? scale : 1;
+            rowTop = i < frame.end ? origin + frame.tops[i] - scroll : view;
+            needBasis = true;
             if (row.key == focus || zoom != 1) {
                 int tint = (accent & 0xffffff) | (row.key == focus ? 0x35000000 : 0x21000000);
-                quad(left - 6*dp, top, content * zoom + 12*dp, row.height*dy, tint, tint, 12*dp, 0, null);
+                primitive(FOCUS, 0, 0, row.width, row.height, tint, tint, 0, 0, null);
             }
             if (row.kind == TILE) {
                 int divider = (ink & 0xffffff) | 0x20000000;
-                quad(left, top + row.height*dy - 1, content * zoom, 1, divider, divider, 0, 0, null);
+                primitive(DIVIDER, 0, 0, row.width, row.height, divider, divider, 0, 0, null);
             }
             boolean inverse = false;
             for (Part p : row.parts()) {
-                float x = left + p.x * dx, y = top + p.y * dy, w = p.w * dx, h = p.h * dy;
                 if (p.kind == SURFACE) {
-                    if (p.shadow > 0) quad(x, y + p.shadow*dy*.6f, w, h, 0x35061723, 0x35061723,
-                        p.radius*dy, Math.min(32, p.shadow)*dy, null);
-                    quad(x, y, w, h, p.from, p.to, p.radius * dy, 0, null);
+                    if (p.shadow > 0) primitive(SHADOW, p.x, p.y, p.w, p.h, 0x35061723, 0x35061723,
+                        p.radius, p.shadow, null);
+                    primitive(RECT, p.x, p.y, p.w, p.h, p.from, p.to, p.radius, 0, null);
                 } else if (p.kind == TRACK || p.kind == FILL) {
                     int c = p.kind == TRACK ? (inverse ? 0x52ffffff : (ink & 0xffffff) | 0x26000000)
                                             : (inverse ? 0xff86ebc9 : accent);
-                    quad(x, y, w, h, c, c, h/2, 0, null);
+                    primitive(BAR, p.x, p.y, p.w, p.h, c, c, 0, 0, null);
                 } else if (p.kind == PAINT && (p.to & 0x10000) != 0) {
-                    float side = Math.min(Math.min(w, h), 32 * dy);
-                    quad(x + (w-side)/2, y + (h-side)/2, side, side, p.from, p.from, 0, 0, icon(p.to & 255));
-                } else if (p.text != null && w > 0) {
+                    primitive(ICON, p.x, p.y, p.w, p.h, p.from, p.from, 0, 0, icon(p.to & 255));
+                } else if (p.text != null && p.w > 0) {
                     inverse = p.kind >= INVERSE_TITLE && p.kind <= INVERSE_NOTE;
                     int style = p.kind == PAINT ? p.to & 255 : p.kind >= AMOUNT ? 7 + p.kind - AMOUNT
                         : p.kind - (inverse ? INVERSE_TITLE : TITLE);
@@ -295,29 +328,23 @@ final class SceneGpu {
                     else if (style >= 4) style -= 4;
                     int c = p.kind == PAINT ? p.from : inverse ? Color.WHITE : style == 2 ? muted : style == 3 ? accent : ink;
                     Mask m = mask(p.text, style, Math.max(1, Math.round(p.w * content / row.width)));
-                    float mw = m.width * zoom, mh = m.height * zoom;
                     int align = p.kind == PAINT ? p.to >> 8 : p.kind == ACTION && row.kind != BACK ? 2 : 0;
-                    if (align == 1) x += (w - mw) / 2;
-                    else if (align == 2) x += w - mw;
-                    quad(x, y + (h - mh)/2, mw, mh, c, c, 0, 0, m);
+                    primitive(TEXT_LEFT + align, p.x, p.y, p.w, p.h, c, c, 0, 0, m);
                 }
             }
         }
-        flush();
-        if (frame.below != null) glDisable(GL_SCISSOR_TEST);
+        if (frame.below != null) command(UNCLIP, 0, 0);
     }
 
     private void target(int layer) {
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, layers[layer], 0);
-        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-            throw new IllegalStateException("Incomplete transition framebuffer");
-        glViewport(0, 0, lowWidth, lowHeight);
+        command(TARGET, layer < 0 ? 0 : fbo, 12);
+        if (layer < 0) batch.putInt(0).putInt(width).putInt(height);
+        else batch.putInt(layers[layer]).putInt(lowWidth).putInt(lowHeight);
     }
 
-    private void filter(int layer, float x, float y) {
-        batch.putInt(layers[layer]).putInt(step).putFloat(x).putFloat(y);
-        send(FILTER, blur);
+    private void filter(int layer, boolean horizontal) {
+        command(FILTER, blur, 16);
+        batch.putInt(layers[layer]).putInt(step).putInt(horizontal ? 1 : 0).putInt(horizontal ? lowWidth : lowHeight);
     }
 
     private void capture() {
@@ -334,11 +361,10 @@ final class SceneGpu {
             for (int name : layers) texture(name, GL_RGBA8, lowWidth, lowHeight);
         }
         target(0);
-        glClear(GL_COLOR_BUFFER_BIT);
+        command(CLEAR, 0, 0);
         page(last, lastScroll, 0, 0, 1, 0, 0);
         target(1);
-        filter(0, 1f / lowWidth, 0);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        filter(0, true);
     }
 
     boolean draw(SceneFrame frame, int scroll, int focus, int pressed, float scale, boolean animate,
@@ -357,16 +383,16 @@ final class SceneGpu {
             capture();
             started = System.nanoTime();
         }
-        glViewport(0, 0, width, height);
+        target(-1);
         float offset = 0;
         if (started != 0 && exiting == null) {
             float t = (System.nanoTime() - started) / (reverse ? 185000000f : 235000000f);
             if (t < 1) {
-                filter(1, 0, 1f / lowHeight);
+                filter(1, false);
                 offset = (reverse ? -1 : 1) * width * (1-t)*(1-t)*(1-t);
             } else started = 0;
         }
-        if (offset == 0) glClear(GL_COLOR_BUFFER_BIT);
+        if (offset == 0) command(CLEAR, 0, 0);
         if (frame.below != null) page(frame.below, under, 0, 0, 1, 0, 0);
         page(frame, scroll, focus, pressed, scale, offset, drag);
         if (exiting != null) {

@@ -97,6 +97,37 @@
  
          self.bind(l_bytes);
          self.cbz(count, l_done);
+@@ -566,12 +593,29 @@
+     }
+ 
+     /// Compare `count` bytes at `a` and `b`, result in `X0`: `<0` (-1), `0`, or `>0` (1) (i32/i64).
+-    /// Clobbers `a`, `b`, `count`, X9, X14.
++    /// Clobbers `a`, `b`, `count`, X9, X14, V30 and V31.
+     pub fn emit_memcmp(&mut self, a: u32, b: u32, count: u32) {
+         let l_loop = self.new_label();
+         let l_diff = self.new_label();
+         let l_done = self.new_label();
+ 
++        // Skip equal blocks. Locate the first unequal byte in memory
++        // order with the original scalar loop, also used for the tail.
++        let blocks = self.new_label();
++        self.bind(blocks);
++        self.emit(cmp_imm(count, 16));
++        self.b_cond(Cond::Lo, l_loop);
++        self.emit(0x3dc0_001e | (a << 5)); // LDR Q30, [a]
++        self.emit(0x3dc0_001f | (b << 5)); // LDR Q31, [b]
++        self.emit(0x6e3f_1fde); // EOR V30.16B, V30.16B, V31.16B
++        self.emit(0x6e30_abde); // UMAXV B30, V30.16B
++        self.emit(0x0e01_3fc9); // UMOV W9, V30.B[0]
++        self.cbnz(X9, l_loop);
++        self.emit(add_imm(a, a, 16));
++        self.emit(add_imm(b, b, 16));
++        self.emit(sub_imm(count, count, 16));
++        self.b(blocks);
++
+         self.bind(l_loop);
+         self.cbz(count, l_done);
+         self.emit(ldr_uoff(Width::B8, X9, a, 0));
 --- a/rattle/compiler/backend/arm64/src/buf/promote.rt
 +++ b/rattle/compiler/backend/arm64/src/buf/promote.rt
 @@ -1,5 +1,6 @@
@@ -348,7 +379,87 @@
                              }
                          }
                      }
-@@ -1709,15 +1714,9 @@
+@@ -1665,6 +1670,52 @@
+         Ok(())
+     }
+ 
++    // Only full 128-bit groups of byte lanes. Never widen an access into
++    // padding, a different local or the tail of the caller's slice.
++    fn byte_vector(&self, op: Operand, count: u64) -> Option<u64> {
++        let Operand::Copy(l) = op else { return None; };
++        let h = self.home(l);
++        if h.size != count { return None; }
++        if let View::Simd(lane, n) = self.types.view(h.ty) && n == count
++            && matches!(self.types.view(lane), View::Scalar(Ty::Int(IntTy::I8 | IntTy::U8))) {
++            return Some(h.depth);
++        }
++        None
++    }
++
++    fn byte_lanes(&mut self, h: Home, inner: &Rvalue<'_>, mask: bool) -> Result<bool, String> {
++        match inner {
++            Rvalue::Operand(op) if !mask => {
++                let ty = self.operand_ty(*op)?;
++                if !matches!(self.types.view(ty), View::Scalar(Ty::Int(IntTy::I8 | IntTy::U8))) {
++                    return Ok(false);
++                }
++                self.load_word(*op, X0);
++                self.b.emit(0x4e01_0c1e); // DUP V30.16B, W0
++                self.b.sub_const(X10, FP, h.depth);
++                for i in 0..h.size / 16 {
++                    self.b.emit(0x3d80_015e | ((i as u32) << 10));
++                }
++            }
++            Rvalue::Binary(BinaryOp::Eq, _, a, b) if mask => {
++                let Some(left) = self.byte_vector(*a, h.size) else { return Ok(false); };
++                let Some(right) = self.byte_vector(*b, h.size) else { return Ok(false); };
++                self.b.sub_const(X10, FP, left);
++                self.b.sub_const(X11, FP, right);
++                self.b.sub_const(X12, FP, h.depth);
++                for i in 0..h.size / 16 {
++                    let off = (i as u32) << 10;
++                    self.b.emit(0x3dc0_015e | off); // LDR Q30, [X10, #off]
++                    self.b.emit(0x3dc0_017f | off); // LDR Q31, [X11, #off]
++                    self.b.emit(0x6e3f_8fde); // CMEQ V30.16B, V30.16B, V31.16B
++                    self.b.emit(0x3d80_019e | off); // STR Q30, [X12, #off]
++                }
++            }
++            _ => return Ok(false),
++        }
++        Ok(true)
++    }
++
+     #[partial]
+     fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), String> {
+         let h = self.home(to);
+@@ -1699,6 +1750,26 @@
+                 let mty = self.operand_ty(*mask_op)?;
+                 if let View::Simd(lane_ty, count) = self.types.view(mty) {
+                     let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
++                    if matches!(count, 16 | 32 | 64) && let Some(depth) = self.byte_vector(*mask_op, count) {
++                        self.b.sub_const(X10, FP, depth);
++                        for i in 0..count / 16 {
++                            self.b.emit(0x3dc0_015e | ((i as u32) << 10));
++                            // Shift each sign into bit 0, then concatenate pairs
++                            // of fields at successively wider lane sizes.
++                            self.b.emit(0x6f09_07de); // USHR .16B, #7
++                            self.b.emit(0x6f19_17de); // USRA .8H, #7
++                            self.b.emit(0x6f32_17de); // USRA .4S, #14
++                            self.b.emit(0x6f64_17de); // USRA .2D, #28
++                            self.b.emit(0x6e03_47de); // INS B[1], B[8]
++                            if i == 0 { self.b.emit(0x0e02_3fc0); } // UMOV W0, H[0]
++                            else {
++                                self.b.emit(0x0e02_3fc9);
++                                self.b.emit(orr_reg(X0, X0, X9) | ((i as u32) << 14));
++                            }
++                        }
++                        self.store_word(to, X0);
++                        return Ok(());
++                    }
+                     let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
+                     let sign_shift = if is_bool {
+                         0
+@@ -1709,15 +1780,9 @@
                      let mut i: u64 = 0;
                      while i < count {
                          self.load_lane(*mask_op, i, X9)?;
@@ -367,7 +478,19 @@
                          i = i.wrapping_add(1);
                      }
                      self.store_word(to, X0);
-@@ -2184,9 +2183,7 @@
+@@ -1743,6 +1808,11 @@
+             VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
+                 let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
+                 if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
++                    if matches!(count, 16 | 32 | 64) && h.size == count
++                        && matches!(self.types.view(lane_ty), View::Scalar(Ty::Int(IntTy::I8 | IntTy::U8)))
++                        && self.byte_lanes(h, inner, all_ones)? {
++                        return Ok(());
++                    }
+                     let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
+                     let lw = Width::from_bytes(lsz);
+                     let mut i: u64 = 0;
+@@ -2184,9 +2254,7 @@
              }
              Mask::SetBits(op) => {
                  self.load_word(op, X0);

@@ -13,6 +13,7 @@ pub mod host;
 pub use state::{Reader, Text, Writer};
 pub use screen::Screen;
 pub use navigation::{Changes, Navigator};
+pub use text_list::TextList;
 
 /// The model lives in place between events. Only save/restore crosses a process boundary.
 pub trait Application: Drop {
@@ -31,6 +32,10 @@ pub trait Application: Drop {
     fn persistent() -> bool { false }
     /// The entire application uses a single GPU surface, never native widgets.
     fn scene_only() -> bool { false }
+    /// Run cold initialization and scene press transactions on a serial worker.
+    fn scene_worker() -> bool { false }
+    /// Borrow one label from the current view's fixed-height text list.
+    fn list_row(&self, _index: usize) -> Option<&str> { None }
     fn store(&self, out: &mut Writer) { self.save(out); }
 }
 

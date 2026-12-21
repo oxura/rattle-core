@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #![dialect(Rust)]
 use std::simd::prelude::*;
-use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use ui::{Application, Event, Reader, Reply, Screen, TextList, Writer};
 
 unsafe extern "C" {
     fn seven(p: *mut u8, b: i8, c: u16, d: i32, e: u64, f: usize, g: u64) -> *mut u8;
@@ -10,6 +10,57 @@ unsafe extern "C" {
            j: f64, k: f32, l: f32, m: f64, n: f32, o: i64, p: i64) -> f64;
     fn last(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, p: *mut u8) -> u64;
     fn scale(factor: f32, value: f32) -> f32;
+}
+
+// Empty/duplicate rows, a false match across the boundary, a real match
+// starting inside that false match, narrowing, appends and backspacing.
+fn search(indexed: bool) -> bool {
+    let mut rows = TextList::with_capacity(0, 0);
+    for s in ["", "ab", "", "aba", "ababa", "a", "aba", "ёж"] { rows.push(s); }
+    if indexed { rows.index_pairs(); }
+    if !rows.filter("aba") || rows.len() != 3 || rows.get(1) != Some("ababa") { return false; }
+    if !rows.filter("abab") || rows.len() != 1 || rows.filter("abab") { return false; }
+    rows.push("abab");
+    rows.push("a");
+    if rows.len() != 2 || rows.get(1) != Some("abab") || rows.get(2).is_some() { return false; }
+    rows.filter("ab");
+    if rows.len() != 5 { return false; }
+    rows.push("ababab");
+    if rows.len() != 6 || rows.get(5) != Some("ababab") { return false; }
+    rows.filter("ababab");
+    if rows.len() != 1 || rows.get(0) != Some("ababab") { return false; }
+    rows.filter("abaaba");
+    if rows.len() != 0 { return false; }
+    rows.filter("ж");
+    if rows.len() != 1 || rows.get(0) != Some("ёж") { return false; }
+    rows.filter("");
+    rows.len() == 11 && rows.get(0) == Some("") && rows.get(9) == Some("a")
+}
+
+fn windows() -> bool {
+    let mut labels = TextList::with_capacity(5, 100);
+    labels.push("0123456789012345678901234567890xyxy");
+    labels.push("0123456789012345678901234567x");
+    labels.push("");
+    labels.push("y");
+    labels.push("tail xy");
+    labels.filter("xy");
+    if labels.len() != 2 || labels.get(1) != Some("tail xy") { return false; }
+    labels.filter("x");
+    labels.len() == 3 && labels.get(2) == Some("tail xy")
+}
+
+fn comparisons(mark: u8) -> bool {
+    let mut a = [0u8; 67];
+    let b = [0u8; 67];
+    for i in 1..=64 {
+        a[i] = mark;
+        let part = &a[1..65];
+        let actual = u8x64::from_slice(part).simd_eq(u8x64::splat(mark)).to_bitmask();
+        if actual != (1u64 << (i - 1)) || a[..i] != b[..i] || a[..i+1] <= b[..i+1] { return false; }
+        a[i] = 0;
+    }
+    a[1..] == b[1..]
 }
 
 pub struct App { bits: u64, pointer_ok: bool, selected: [u8; 64] }
@@ -25,7 +76,8 @@ impl Application for App {
         let wide = unsafe { mix(0.5, 0x100000001, -0.25, -4, 5.5, 6, 7.25, -8, 9.5,
                                 10.25, 11.5, 12.5, -13.25, 14.5, 15, -16) };
         let small = unsafe { scale(0.5, -4.5) };
-        let pointer_ok = p == result && byte == 42 && spill == 0x10000002a && wide == 19.75 && small == -2.25;
+        let pointer_ok = p == result && byte == 42 && spill == 0x10000002a && wide == 19.75 && small == -2.25
+            && comparisons(byte) && windows() && search(false) && search(true);
         let bits = unsafe { eight(1, 2, -3, 4, 5, 6, -0x100000002, 0x80000000000000a5) };
         // A live value with both the bottom and the top lane set.
         let mask = Mask::<i8, 64>::from_bitmask(bits);

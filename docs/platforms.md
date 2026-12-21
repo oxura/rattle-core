@@ -79,7 +79,7 @@ The [frontend adapter](../ports/arm64/src/frontend.rt) uses upstream's argument 
 
 ## Android apps (experimental)
 
-Application code lives in Rattle, including the screen, messages and state transitions. The [counter](../examples/counter.rt), [task manager](../examples/tasks.rt), [gate inspections](../examples/rounds.rt) and [warehouse](../examples/warehouse-android/src/lib.rt) share the same [UI library](../sdk/ui/src/lib.rt) and Android host. Java handles lifecycle, native widgets, accessibility, keyboard, file I/O, frame scheduling and EGL integration. An event and its optional disk snapshot share one JNI call when they fit in the same buffer. Larger snapshots use a separate request.
+Application code lives in Rattle, including the screen, messages and state transitions. The [counter](../examples/counter.rt), [task manager](../examples/tasks.rt), [gate inspections](../examples/rounds.rt) and [warehouse](../examples/warehouse-android/src/lib.rt) share the same [UI library](../sdk/ui/src/lib.rt) and Android host. Java handles lifecycle, native widgets, accessibility, keyboard and file I/O. An event and its optional disk snapshot share one JNI call when they fit in the same buffer. Larger snapshots use a separate request.
 
 On the [ARM64 build host](#experimental-arm64-builds), install JDK 17 or newer with `javac` and `keytool`. Set `ANDROID_HOME` (default `$HOME/Android/Sdk`) with SDK platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Run `./ports/arm64/setup.sh` after updating the emitter. No Gradle project or Android Studio is required.
 
@@ -126,7 +126,13 @@ The optional probe links the app and its C sources against static Bionic under Q
 
 Use `Reply::RENDER` for structural changes. For presses, toggles and slider updates, `Reply::PATCH` calls `view` with the original message in `ui.changed_control()`. Emit the initiating key exactly once and only its dependent rows, keeping their keys and kinds. Omit page and overlay boundaries. Each emitted action gets a new token; unrelated rows retain their bindings and layout. A sheet patch cannot change its background. Rebuild the full scene to change grouped tabs or navigation. Don't mix scene commands with ordinary widgets or body-only updates. The full display list must fit in 64 KiB with up to 128 actions.
 
-Scene lists require **OpenGL ES 3.0**. A single `GLSurfaceView` owns the EGL context and surface. The [Android host](../ports/android/src/SceneGpu.java) prepares visible rectangles, text masks, shaders and transitions. The [Rattle renderer](../ports/android/src/gpu.rt) configures textures, vertex attributes, blending, page and blur passes, and issues instanced draws through GLESv3. Each 40-byte instance contains float geometry, pixel coordinates in the mask atlas, two packed colors and two effect parameters. Android shapes text on demand into a growing single-channel atlas. Text is tinted, including emoji. This is not Vulkan. The ordinary widget path does not create a scene GL context.
+Scenes require **OpenGL ES 3.0**. A dedicated render thread runs the [Rattle EGL driver](../ports/android/src/egl.rt) for the lifetime of each `SurfaceView` surface. Native `AChoreographer` callbacks pace animations; input can wake the renderer directly. The [Android host](../ports/android/src/SceneGpu.java) shapes text, loads shaders and records visible primitives and transitions. [Rattle](../ports/android/src/geometry.rt) transforms rows, aligns masks and packs 40-byte instances in place. The [renderer](../ports/android/src/gpu.rt) consumes a bounded command stream for render targets, clipping, textures, blending, blur and instanced draws. A warm frame that fits in the buffer needs one submission including swap. Atlas recycling or a full buffer requires additional submissions. Text is tinted, including emoji. The ordinary widget path creates no scene GL context.
+
+For a large read-only list, end a full page with `ui.text_list(count, height_dp)` and implement `Application::list_row(index)` for the current ordering. Don't combine it with a navigation bar, overlay or `PATCH`. Only visible rows and a small prefetch window are materialized. Up to 64 length-prefixed UTF-8 labels per request must fit in 64 KiB. The full height in pixels must fit Android's signed scroll coordinates. Home, End and Page Up/Down work without traversing intervening rows.
+
+[TextList](../sdk/ui/src/search.rt) stores UTF-8 labels contiguously. Literal, case-sensitive searches preserve row order and duplicates. Extending a query can reuse previous hits. Call `index_pairs()` to trade memory (256 KiB plus posting lists) and a pass over the data for faster repeated searches. For queries of at least two bytes, the shortest posting list supplies candidates. Longer queries still require a full match inside each candidate. Appending a label updates both the index and the current result.
+
+In a `scene_only` app, opt into `scene_worker()` for background cold initialization and press events. Input is suspended during a transaction. Save and close wait for it to finish. Model restoration from an Android instance-state bundle and visible row lookup are synchronous: keep them cheap.
 
 Scenes request the highest supported same-resolution mode up to 120 Hz without lowering an already higher mode. Android controls the actual rate. Frames are requested on demand, not on a fixed timer. Sliders track the pointer from touch-down and restore the original value on cancellation or vertical scrolling. Treat changes as a preview; commit irreversible work separately.
 
@@ -154,6 +160,7 @@ Run the native objects under QEMU with `qemu-aarch64-static` installed:
 ./ports/android/apk.py examples/tasks.rt --probe ports/android/tests/tasks.c
 ./ports/android/apk.py examples/rounds.rt --probe ports/android/tests/rounds.c
 ./ports/android/apk.py examples/pocket.rt --probe ports/android/tests/pocket.c
+./ports/android/apk.py ports/android/bench/catalog.rt --probe ports/android/tests/catalog.c
 ./ports/android/apk.py examples/warehouse-android --probe ports/android/tests/warehouse.c
 ```
 
@@ -166,7 +173,8 @@ On Android, add two tasks, mark one complete, hide completed tasks, type a draft
 The optional [benchmarks](../ports/android/bench) use Java Views, Kotlin Views and Kotlin Compose reference apps built with R8 and local debug signing. Neither Gradle nor the reference apps are dependencies of Rattle. Use Gradle 8.11, JDK 17, SDK platforms 35 and 36, and an unlocked disposable API 30 emulator in portrait with the default font scale. Set `ANDROID_SERIAL` to its adb serial.
 
 - **Level** compares all four implementations of a 0–100 slider, percentage and Reset action. Start at 25%, move into the 70s and reset.
-- **Parcels** compares Rattle, Java Views and Compose. Each process builds 50,000 strings (`Parcel 1` through `Parcel 50000`). **Find 42** performs a fresh substring scan, counts all 2,475 matches and retains the first 512 for scrolling. `scan_us` measures the scan and selection, not layout, string creation or the time to display a frame. `scroll_p95_ms` is the 95th percentile of observed presentation intervals during a swipe. The Rattle scene contains 512 passive rows, not 50,000 mounted controls.
+- **Parcels** compares Rattle, Java Views and Compose. Each process builds 50,000 labels (`Parcel 1` through `Parcel 50000`). **Find 42** performs a fresh substring scan with 2,475 matches. The Java and Compose samples retain the first 512 for scrolling. Rattle indexes every result and fetches visible rows on demand. `scan_us` measures selection, not construction, dispatch, layout or presentation. `scroll_p95_ms` is the 95th percentile of observed presentation intervals during a swipe. These are different implementations of a task, not a comparison of equivalent compiler instructions.
+- Run `python3 ports/android/bench/measure.py emulator-5554 --index` separately to measure the Rattle catalog's **Build index**, **Find 42** and **Refine to 420** actions, including PSS before and after construction. The index is optional, discarded on recreation and never built by `--catalog`. Do not compare `lookup_us` with another app's full scan as a language speedup.
 
 ```sh
 bench=ports/android/bench

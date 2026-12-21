@@ -9,6 +9,7 @@ const SAVE: u64 = 4;
 const CLOSE: u64 = 5;
 const CONFIG: u64 = 6;
 const STORE: u64 = 7;
+const LIST_ROWS: u64 = 15;
 const SCRATCH: usize = 65536;
 const SESSION: usize = 16384;
 const MAX_INPUT: usize = 16384;
@@ -51,7 +52,10 @@ unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapsh
 pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, value: u32) -> u64 {
     let attach = op & ATTACH_STORE != 0;
     let op = op & !ATTACH_STORE;
-    if op == CONFIG { return A::persistent() as u64 | ((A::scene_only() as u64) << 1); }
+    if op == CONFIG {
+        return A::persistent() as u64 | ((A::scene_only() as u64) << 1)
+            | (((A::scene_only() && A::scene_worker()) as u64) << 2);
+    }
     if core::mem::size_of::<Session<A>>() >= SESSION { return 0; }
     let ptr = unsafe { buffer.add(SCRATCH) } as *mut Session<A>;
     if !ptr.is_aligned() { return 0; }
@@ -73,6 +77,15 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     }
     if *live == 0 { return 0; }
     let session = unsafe { &mut *ptr };
+    if op == LIST_ROWS {
+        if n == 0 || n > 64 || token > 0x00ff_ffff { return 0; }
+        let mut out = Writer::new(bytes);
+        for i in token as usize..token as usize + n {
+            let Some(label) = session.app.list_row(i) else { return 0; };
+            out.text(label);
+        }
+        return if out.failed { 0 } else { out.used as u64 };
+    }
     if (10..=13).contains(&op) {
         let x = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let y = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);

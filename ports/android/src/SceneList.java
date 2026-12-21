@@ -4,7 +4,7 @@ package org.oxura.rattle;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Rect;
-import android.opengl.GLSurfaceView;
+import android.view.SurfaceView;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Parcelable;
@@ -12,7 +12,6 @@ import android.os.SystemClock;
 import android.util.SparseIntArray;
 import android.view.Display;
 import android.view.Surface;
-import android.view.SurfaceHolder;
 import android.view.Window;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -23,13 +22,14 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityNodeProvider;
 import android.widget.OverScroller;
 import java.nio.ByteBuffer;
-import javax.microedition.khronos.egl.EGLConfig;
-import javax.microedition.khronos.opengles.GL10;
 import static org.oxura.rattle.SceneFrame.*;
 
 /** A single EGL surface. The UI thread owns input and semantics; the GL thread owns GPU resources. */
-final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
+final class SceneList extends SurfaceView {
+    private static native void scheduleFrame(Runnable task);
+
     interface Host {
+        ByteBuffer labels(int start, int count);
         long pointer(int op, int x, int y, int time, int slop);
         void activate(Item item);
         void slide(Item item, int value);
@@ -47,15 +47,16 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     private boolean outside, canPull, pulling;
     private float scale = 1, velocity;
     private long last, lastPull;
-    private boolean tracking, pending;
+    private boolean tracking, pending, paused, busy;
     private final Runnable tick = this::advance;
-    private final Runnable redraw = this::requestRender;
+    private final Runnable requestTick = () -> { redraw = true; schedule(); };
+    private boolean redraw;
     private final Object lock = new Object();
     private SceneFrame published;
     private int offset, selected, active, pull, under;
     private float zoom;
     private boolean animate;
-    private SceneGpu gpu;
+    private final SceneRenderer renderer;
 
     SceneList(Context context, int gutter, Host host) {
         super(context);
@@ -72,15 +73,12 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
         setFocusableInTouchMode(true);
         requestFocus();
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-        setEGLContextClientVersion(3);
-        setEGLConfigChooser(8, 8, 8, 0, 0, 0);
-        setRenderer(this);
-        setRenderMode(RENDERMODE_WHEN_DIRTY);
+        renderer = new SceneRenderer(this, gutter);
+        getHolder().addCallback(renderer);
     }
 
     // Request a supported mode, not a timer. Android may decline for battery or thermal reasons.
-    @Override public void surfaceCreated(SurfaceHolder holder) {
-        super.surfaceCreated(holder);
+    void chooseRate(Surface surface) {
         Display display = getDisplay();
         Display.Mode current = display.getMode(), best = current;
         for (Display.Mode mode : display.getSupportedModes()) {
@@ -91,7 +89,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
         }
         if (best.getRefreshRate() < 89) return;
         if (Build.VERSION.SDK_INT >= 30) {
-            holder.getSurface().setFrameRate(best.getRefreshRate(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+            surface.setFrameRate(best.getRefreshRate(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
         } else if (best != current) {
             Window window = ((android.app.Activity)getContext()).getWindow();
             android.view.WindowManager.LayoutParams params = window.getAttributes();
@@ -100,12 +98,9 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
         }
     }
 
-    @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
-        gpu = new SceneGpu(getContext(), gutter);
-        gpu.create();
-    }
-    @Override public void onSurfaceChanged(GL10 gl, int w, int h) { gpu.resize(w, h); }
-    @Override public void onDrawFrame(GL10 gl) {
+    void nextFrame() { post(requestTick); }
+
+    boolean drawScene(SceneGpu gpu) {
         SceneFrame scene;
         int y, keyboard, pressed, distance, base;
         float factor;
@@ -114,11 +109,21 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
             scene = published; y = offset; keyboard = selected; pressed = active; factor = zoom; motion = animate;
             distance = pull; base = under;
         }
-        if (scene != null && gpu.draw(scene, y, keyboard, pressed, factor, motion, distance, base))
-            postOnAnimation(redraw);
+        return scene != null && gpu.draw(scene, y, keyboard, pressed, factor, motion, distance, base);
+    }
+
+    void busy(boolean value) {
+        busy = value;
+        if (busy) {
+            coast.forceFinished(true);
+            tracking = false;
+            down = press = 0;
+            publish();
+        }
     }
 
     private void publish() {
+        if (!busy) frame = frame.window(host, scroll, getHeight());
         synchronized (lock) {
             published = frame; offset = scroll; selected = focus != 0 ? focus : semantics.focused;
             active = press; zoom = scale;
@@ -126,7 +131,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
             under = frame.below == null ? 0 : positions.get(frame.below.page);
             animate = !tracking && ValueAnimator.areAnimatorsEnabled();
         }
-        requestRender();
+        renderer.request();
     }
 
     void bind(ByteBuffer data, boolean patch) {
@@ -156,7 +161,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     private int limit() {
         if (frame == null) return 0;
         int bottom = frame.below == null ? Math.round(24 * dp) : frame.padding;
-        return Math.max(0, frame.tops[frame.end] + bottom - frame.viewport(getHeight()));
+        return Math.max(0, frame.extent() + bottom - frame.viewport(getHeight()));
     }
 
     @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
@@ -178,10 +183,15 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     @Override protected void onRestoreInstanceState(Parcelable saved) {
         Bundle state = (Bundle)saved;
         super.onRestoreInstanceState(state.getParcelable("super"));
-        int i = frame.keys.get(state.getInt("anchor"), -1);
-        if (i >= 0 && state.getInt("page") == frame.page) {
-            int distance = Math.round(state.getFloat("fraction") * (frame.bottom(i) - frame.tops[i]));
-            scroll = Math.max(0, Math.min(frame.tops[i] + distance, limit()));
+        int y = frame.anchor(state.getInt("anchor"));
+        if (y >= 0 && state.getInt("page") == frame.page) {
+            scroll = Math.min(y, limit());
+            frame = frame.window(host, scroll, getHeight());
+            int i = frame.keys.get(state.getInt("anchor"), -1);
+            if (i >= 0) {
+                int distance = Math.round(state.getFloat("fraction") * (frame.bottom(i) - y));
+                scroll = Math.max(0, Math.min(y + distance, limit()));
+            }
             publish();
         }
     }
@@ -195,11 +205,13 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
 
     private void schedule() {
-        if (!pending) { pending = true; postOnAnimation(tick); }
+        if (!paused && !pending) { pending = true; scheduleFrame(tick); }
     }
 
     private void advance() {
         pending = false;
+        if (paused || !isAttachedToWindow()) return;
+        if (redraw) { redraw = false; renderer.request(); }
         if (coast.computeScrollOffset()) { move(coast.getCurrY()); schedule(); }
         if (drag > 0 && !pulling) {
             long now = SystemClock.uptimeMillis();
@@ -259,7 +271,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     }
 
     @Override public boolean onTouchEvent(MotionEvent e) {
-        if (frame == null) return false;
+        if (frame == null || busy) return false;
         int action = e.getActionMasked();
         int time = (int)e.getEventTime();
         int x = Math.round(e.getX()), y = Math.round(e.getY());
@@ -289,7 +301,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
             // A slider follows the finger before touch slop is crossed. Vertical
             // intent or cancellation must restore the value from ACTION_DOWN.
             if (slider != 0) slideAt(frame.rows[i], x);
-            else if (press != 0) advance();
+            else if (press != 0) schedule();
             else publish();
         } else if (tracking) {
             boolean cancel = action == MotionEvent.ACTION_CANCEL || e.getPointerCount() != 1 || e.getPointerId(0) != pointer;
@@ -337,12 +349,21 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     @Override public boolean onGenericMotionEvent(MotionEvent event) {
         if (event.getActionMasked() != MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(event);
+        if (frame == null || busy) return false;
         move(scroll - Math.round(event.getAxisValue(MotionEvent.AXIS_VSCROLL) * dp * 56));
         return true;
     }
 
     @Override public boolean onKeyDown(int key, KeyEvent event) {
-        if (frame == null) return false;
+        if (frame == null || busy) return false;
+        if (key == KeyEvent.KEYCODE_MOVE_HOME || key == KeyEvent.KEYCODE_MOVE_END
+                || key == KeyEvent.KEYCODE_PAGE_UP || key == KeyEvent.KEYCODE_PAGE_DOWN) {
+            focus = 0;
+            int step = frame.viewport(getHeight());
+            move(key == KeyEvent.KEYCODE_MOVE_HOME ? 0 : key == KeyEvent.KEYCODE_MOVE_END ? limit()
+                : key == KeyEvent.KEYCODE_PAGE_DOWN ? scroll + step : scroll - step);
+            return true;
+        }
         int i = frame.keys.get(focus, -1);
         boolean left = key == KeyEvent.KEYCODE_DPAD_LEFT, right = key == KeyEvent.KEYCODE_DPAD_RIGHT;
         if (i >= 0 && frame.rows[i].kind == SLIDER && (left || right)) {
@@ -373,20 +394,19 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
         else if (frame.bottom(i) > scroll + view) move(frame.bottom(i) - view);
     }
 
-    @Override public void onResume() {
-        super.onResume();
+    void onResume() {
+        paused = false;
+        renderer.pause(false);
         if (frame != null) publish();
     }
 
-    @Override public void onPause() {
-        removeCallbacks(tick);
-        removeCallbacks(redraw);
-        pending = tracking = pulling = false;
+    void onPause() {
+        paused = true;
+        tracking = pulling = false;
         drag = slider = 0;
         coast.forceFinished(true);
         down = press = 0;
-        super.onPause();
-        gpu = null;
+        renderer.pause(true);
     }
 
     @Override public AccessibilityNodeProvider getAccessibilityNodeProvider() { return semantics; }
@@ -488,7 +508,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
         }
 
         @Override public boolean performAction(int key, int action, Bundle args) {
-            if (frame == null) return false;
+            if (frame == null || busy) return false;
             if (key == HOST_VIEW_ID) {
                 if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD) move(scroll + getHeight() * 3/4);
                 else if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) move(scroll - getHeight() * 3/4);

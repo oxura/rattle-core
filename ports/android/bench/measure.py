@@ -39,6 +39,21 @@ def controls():
     return nodes
 
 
+def tap(nodes, label):
+    left, top, right, bottom = nodes[label]
+    shell(f'input tap {(left + right) // 2} {(top + bottom) // 2}')
+    return controls()
+
+
+def elapsed(nodes, label):
+    value, = [int(s.split()[-2]) for s in nodes if re.fullmatch(label + r': \d+ us', s)]
+    return value
+
+
+def pss_kib(pkg):
+    return int(re.search(r'TOTAL PSS:\s+(\d+)', shell(f'dumpsys meminfo {pkg}'))[1])
+
+
 def timings(layer):
     lines = shell(f'dumpsys SurfaceFlinger --latency "{layer}"').splitlines()
     present = [int(row.split()[1]) for row in lines[1:] if row.strip()]
@@ -55,16 +70,27 @@ def measure(component):
     prefix = ('SurfaceView - ' if component.startswith('org.oxura.rattle.') else '') + component + '#'
     layer, = [s for s in shell('dumpsys SurfaceFlinger --list').splitlines() if s.startswith(prefix)]
     period, initial = timings(layer)
-    pss = int(re.search(r'TOTAL PSS:\s+(\d+)', shell(f'dumpsys meminfo {pkg}'))[1])
+    pss = pss_kib(pkg)
     if component in CATALOGS:
         if '50000 parcels' not in nodes or 'Parcel 1' not in nodes:
             raise RuntimeError(nodes)
-        left, top, right, bottom = nodes['Find 42']
-        shell(f'input tap {(left + right) // 2} {(top + bottom) // 2}')
-        result = controls()
+        if args.index:
+            built = tap(nodes, 'Build index')
+            cost = elapsed(built, 'Index build')
+            indexed = pss_kib(pkg)
+            result = tap(built, 'Find 42')
+            if not {'2475 parcels', 'Parcel 42', 'Parcel 142'} <= result.keys():
+                raise RuntimeError(result)
+            refined = tap(result, 'Refine to 420')
+            if not {'200 parcels', 'Parcel 420', 'Parcel 1420'} <= refined.keys():
+                raise RuntimeError(refined)
+            return dict(pss_kib=pss, indexed_pss_kib=indexed, build_us=cost,
+                        lookup_us=elapsed(result, 'Lookup'), refine_us=elapsed(refined, 'Refine'))
+        left, _, right, _ = nodes['Find 42']
+        result = tap(nodes, 'Find 42')
         if not {'2475 parcels', 'Show all', 'Parcel 42', 'Parcel 142'} <= result.keys():
             raise RuntimeError(result)
-        micros, = [int(s.split()[1]) for s in result if re.fullmatch(r'Scan: \d+ us', s)]
+        micros = elapsed(result, 'Scan')
         swipe = (left + right) // 2
         height = int(re.findall(r'\d+x(\d+)', shell('wm size'))[-1])
         shell(f'dumpsys SurfaceFlinger --latency-clear; input swipe {swipe} {height * 4 // 5} '
@@ -99,11 +125,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('serial')
     parser.add_argument('--runs', type=int, default=5)
-    parser.add_argument('--catalog', action='store_true', help='filter 50,000 labels and scroll the first 512 hits')
+    parser.add_argument('--catalog', action='store_true', help='filter 50,000 labels and scroll the results')
+    parser.add_argument('--index', action='store_true', help='measure optional index construction, lookup and refinement separately')
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('--runs must be positive')
-    apps = CATALOGS if args.catalog else APPS
+    apps = CATALOGS[:1] if args.index else CATALOGS if args.catalog else APPS
     samples = {app: [] for app in apps}
     for i in range(args.runs):
         for j in range(len(apps)):

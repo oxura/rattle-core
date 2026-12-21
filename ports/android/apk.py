@@ -65,7 +65,7 @@ def native(work, project, probe, optimize, c_sources=()):
     run(cc, '-shared', '-Wl,-soname,librattle.so,-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
         '-Wl,--build-id=sha1', '-s', *objects, gpu / 'draw.o', PORT / 'gpu.c',
         '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden',
-        '-Wl,--as-needed', '-lGLESv3', '-landroid', '-llog', '-o', lib)
+        '-Wl,--as-needed', '-lGLESv3', '-lEGL', '-landroid', '-llog', '-o', lib)
     if probe:
         test = work / 'probe'
         run(cc, '-O2', '-static', probe, *objects, '-o', test)

@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Compact tagged scene records into 40-byte GPU instances in place. Every
+//! record occupies 44 bytes, so output never reaches the next unread record.
+
+#[repr(C)]
+struct Instance {
+    x: f32, y: f32, w: f32, h: f32,
+    atlas: u32, dimensions: u32,
+    from: u32, to: u32,
+    radius: f32, softness: f32,
+}
+
+struct Row {
+    x: f32, y: f32, dx: f32, dy: f32, zoom: f32,
+}
+
+impl Row {
+    fn place(&self, kind: u32, q: &mut Instance) {
+        q.x = self.x + q.x * self.dx;
+        q.y = self.y + q.y * self.dy;
+        q.w *= self.dx;
+        q.h *= self.dy;
+        q.radius *= self.dy;
+        match kind {
+            3 => { // shadow
+                q.y += q.softness * self.dy * 0.6;
+                q.softness = if q.softness > 32.0 { 32.0 } else { q.softness } * self.dy;
+            }
+            4 => q.radius = q.h / 2.0, // progress track
+            5 => { // centered icon
+                let mut side = 32.0 * self.dy;
+                if q.w < side { side = q.w; }
+                if q.h < side { side = q.h; }
+                q.x += (q.w - side) / 2.0;
+                q.y += (q.h - side) / 2.0;
+                q.w = side;
+                q.h = side;
+            }
+            6..=8 => { // left, centered or right-aligned text mask
+                let w = (q.dimensions & 65535) as f32 * self.zoom;
+                let h = (q.dimensions >> 16) as f32 * self.zoom;
+                if kind == 7 { q.x += (q.w - w) / 2.0; }
+                if kind == 8 { q.x += q.w - w; }
+                q.y += (q.h - h) / 2.0;
+                q.w = w;
+                q.h = h;
+            }
+            9 => { // focus ring
+                let dp = self.dy / self.zoom;
+                q.x -= 6.0 * dp;
+                q.w += 12.0 * dp;
+                q.radius = 12.0 * dp;
+            }
+            10 => { q.y += q.h - 1.0; q.h = 1.0; } // hairline
+            _ => {} // solid or gradient surface
+        }
+    }
+}
+
+pub unsafe fn pack(data: *mut u8, bytes: u32) -> u32 {
+    if bytes == 0 || bytes % 44 != 0 || core::mem::size_of::<Instance>() != 40 { return 0; }
+    let mut row = None;
+    let mut used = 0;
+    let mut at = 0;
+    while at < bytes {
+        unsafe {
+            let p = data.add(at as usize);
+            let kind = *(p as *const u32);
+            at += 44;
+            if kind == 1 {
+                let f = p.add(4) as *const f32;
+                let gutter = *f;
+                let top = *f.add(1);
+                let width = *f.add(2);
+                let dp = *f.add(3);
+                let column = *f.add(4);
+                let zoom = *f.add(5);
+                let w = *f.add(6);
+                let h = *f.add(7);
+                if w <= 0.0 || zoom <= 0.0 { return 0; }
+                row = Some(Row {
+                    x: gutter + (column + (1.0 - zoom) / 2.0) * width,
+                    y: top + (1.0 - zoom) * h * dp / 2.0,
+                    dx: width * zoom / w, dy: dp * zoom, zoom,
+                });
+                continue;
+            }
+            if kind > 10 { return 0; }
+            // Copy the whole input before storing to its overlapping output.
+            let mut q = core::ptr::read(p.add(4) as *const Instance);
+            if kind != 0 {
+                let Some(basis) = &row else { return 0; };
+                basis.place(kind, &mut q);
+            }
+            core::ptr::write(data.add(used as usize) as *mut Instance, q);
+            used += 40;
+        }
+    }
+    used
+}

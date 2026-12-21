@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #![dialect(Rust)]
-use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use std::fmt::Write;
+use ui::{Application, Event, Reader, Reply, Screen, TextList, Writer};
 use ui::scene::{Element::Label, Style};
 use ui::controls::Button;
 
@@ -16,53 +17,91 @@ fn now() -> i64 {
 }
 
 pub struct App {
-    labels: Vec<String>,
-    filtered: bool,
+    labels: TextList,
+    query: u8,
+    indexed: bool,
+    count: usize,
+    micros: i64,
 }
 
 impl Application for App {
     type Message = u8;
     const VERSION: u32 = 1;
     fn scene_only() -> bool { true }
+    fn scene_worker() -> bool { true }
     fn init() -> Self {
-        let mut labels = Vec::with_capacity(50000);
-        for i in 1..=50000u32 { labels.push(format!("Parcel {i}")); }
-        Self { labels, filtered: false }
-    }
-    fn update(&mut self, event: Event<u8>) -> Reply {
-        if let Event::Press(1) = event {
-            self.filtered = !self.filtered;
-            Reply::RENDER
-        } else { Reply::QUIET }
-    }
-    fn view(&self, ui: &mut Screen<u8>) {
-        let start = now();
-        let mut rows = Vec::with_capacity(512);
-        let mut count = 0u32;
-        for (i, label) in self.labels.iter().enumerate() {
-            if self.filtered && !label.as_str().contains("42") { continue; }
-            if count < 512 { rows.push(i); }
-            count += 1;
+        let mut labels = TextList::with_capacity(50000, 600000);
+        let mut label = String::with_capacity(16);
+        for i in 1..=50000u32 {
+            label.clear();
+            // A String writer has no recoverable I/O error.
+            let _ = write!(&mut label, "Parcel {i}");
+            labels.push(label.as_str());
         }
+        Self { count: labels.len(), labels, query: 0, indexed: false, micros: -1 }
+    }
+
+    fn update(&mut self, event: Event<u8>) -> Reply {
+        let start = now();
+        let building = matches!(event, Event::Press(2));
+        match event {
+            Event::Press(1) => {
+                self.query = if self.query == 0 { 1 } else { 0 };
+                self.labels.filter(if self.query == 1 { "42" } else { "" });
+            }
+            Event::Press(2) => {
+                self.labels.index_pairs();
+                self.indexed = true;
+            }
+            Event::Press(3) => {
+                self.labels.filter("420");
+                self.query = 2;
+            }
+            _ => return Reply::QUIET,
+        }
+        // Resolve the result, including the posting-list lookup, before
+        // stopping the clock. The screen uses this count, not a second lookup.
+        self.count = self.labels.len();
         let end = now();
-        let micros = if start < 0 || end < start { -1 } else { (end - start) / 1000 };
+        self.micros = if start < 0 || end < start { -1 } else { (end - start) / 1000 };
+        if self.query == 0 && !building { self.micros = -1; }
+        Reply::RENDER
+    }
+
+    fn view(&self, ui: &mut Screen<u8>) {
+        let count = self.count;
         let theme = ui.theme();
         ui.themed_page(1, theme);
         let title = format!("{count} parcels");
-        let elapsed = format!("Scan: {micros} us");
+        let name = match self.query {
+            0 => "Index build",
+            1 if self.indexed => "Lookup",
+            1 => "Scan",
+            _ => "Refine",
+        };
+        let elapsed = if self.micros >= 0 { format!("{name}: {} us", self.micros) }
+            else if self.indexed { String::from("Indexed") }
+            else { String::from("Parcel directory") };
         ui.panel(1, ui.scaled(56), &Label(Style::Title, &title));
         ui.panel(60000, ui.scaled(32), &Label(Style::Note, &elapsed));
-        ui.action_button(2, 1, theme, Button::Primary, if self.filtered { "Show all" } else { "Find 42" });
-        for &i in &rows {
-            ui.panel(i as u32 + 3, ui.scaled(56), &Label(Style::Body, &self.labels[i]));
+        ui.action_button(2, 1, theme, Button::Primary, if self.query != 0 { "Show all" } else { "Find 42" });
+        if self.query == 0 && !self.indexed {
+            ui.action_button(3, 2, theme, Button::Secondary, "Build index");
+        } else if self.query == 1 {
+            ui.action_button(4, 3, theme, Button::Secondary, "Refine to 420");
         }
+        ui.text_list(count, ui.scaled(56));
     }
-    fn save(&self, out: &mut Writer) { out.byte(self.filtered as u8); }
+    fn list_row(&self, index: usize) -> Option<&str> { self.labels.get(index) }
+    // Persist only the query. The optional index is a disposable acceleration structure.
+    fn save(&self, out: &mut Writer) { out.byte(self.query); }
     fn restore(input: &mut Reader) -> Option<Self> {
-        let filtered = input.byte()?;
-        if filtered > 1 { return None; }
+        let query = input.byte()?;
+        if query > 2 { return None; }
         let mut app = Self::init();
-        app.filtered = filtered == 1;
+        app.query = query;
+        if query != 0 { app.labels.filter(if query == 1 { "42" } else { "420" }); }
+        app.count = app.labels.len();
         Some(app)
     }
 }
