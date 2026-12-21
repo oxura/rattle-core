@@ -47,7 +47,27 @@ fn windows() -> bool {
     labels.filter("xy");
     if labels.len() != 2 || labels.get(1) != Some("tail xy") { return false; }
     labels.filter("x");
-    labels.len() == 3 && labels.get(2) == Some("tail xy")
+    if labels.len() != 3 || labels.get(2) != Some("tail xy") { return false; }
+    // A real pair spanning two full blocks, a false one across rows at
+    // the next boundary, and a UTF-8 character split by the scalar tail.
+    let mut edge = TextList::with_capacity(4, 100);
+    edge.push("0123456789012345678901234567890xy");
+    edge.push("012345678901234567890123456789x");
+    edge.push("y");
+    edge.push("012345678901234567890123456789я");
+    edge.filter("xy");
+    if edge.len() != 1 || edge.get(0) != Some("0123456789012345678901234567890xy") { return false; }
+    edge.filter("я");
+    if edge.len() != 1 || edge.get(0) != Some("012345678901234567890123456789я") { return false; }
+    // The match starts at an end offset shared by two groups of empty
+    // rows. The last byte of the previous block is its only first lane.
+    let mut gap = TextList::with_capacity(18, 64);
+    gap.push("0123456789012345678901234567890");
+    for _ in 0..16 { gap.push(""); }
+    let row = "xy0123456789012345678901234567890";
+    gap.push(row);
+    gap.filter("xy");
+    gap.len() == 1 && gap.get(0) == Some(row)
 }
 
 fn comparisons(mark: u8) -> bool {
@@ -56,7 +76,11 @@ fn comparisons(mark: u8) -> bool {
     for i in 1..=64 {
         a[i] = mark;
         let part = &a[1..65];
-        let actual = u8x64::from_slice(part).simd_eq(u8x64::splat(mark)).to_bitmask();
+        let mask = u8x64::from_slice(part).simd_eq(u8x64::splat(mark));
+        let actual = mask.to_bitmask();
+        // A fused comparison must still materialize a mask used again.
+        let chosen = mask.select(u8x64::splat(7), u8x64::splat(3)).to_array();
+        if chosen[i-1] != 7 || chosen[i%64] != 3 { return false; }
         if actual != (1u64 << (i - 1)) || a[..i] != b[..i] || a[..i+1] <= b[..i+1] { return false; }
         a[i] = 0;
     }

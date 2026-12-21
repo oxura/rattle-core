@@ -5,13 +5,13 @@
 #include <android/choreographer.h>
 #include <android/native_window_jni.h>
 
-extern uint64_t rattle_gpu(uint8_t *, uint64_t, uint32_t, uint32_t);
+extern uint64_t rattle_entry(uint8_t *, uint64_t, uint32_t, uint32_t);
 
 // Four pointer slots, matching egl::Window. Never share a window across threads.
 struct window { ANativeWindow *native; void *display, *context, *surface; };
 
 static void release(struct window *w) {
-    rattle_gpu((uint8_t *)w, 12, 0, 0);
+    rattle_entry((uint8_t *)w, 12, 0, 0);
     ANativeWindow_release(w->native);
     free(w);
 }
@@ -22,7 +22,7 @@ JNIEXPORT jlong JNICALL Java_org_oxura_rattle_SceneGpu_open(JNIEnv *env, jclass 
     if (!w) return 0;
     w->native = ANativeWindow_fromSurface(env, surface);
     if (!w->native) { free(w); return 0; }
-    if (!rattle_gpu((uint8_t *)w, 10, 0, 0)) { release(w); return 0; }
+    if (!rattle_entry((uint8_t *)w, 10, 0, 0)) { release(w); return 0; }
     return (jlong)(uintptr_t)w;
 }
 
@@ -37,12 +37,12 @@ JNIEXPORT jint JNICALL Java_org_oxura_rattle_SceneGpu_submit(
     (void)owner;
     jlong capacity = (*env)->GetDirectBufferCapacity(env, data);
     uint8_t *buffer = (*env)->GetDirectBufferAddress(env, data);
-    if (!buffer || bytes < 0 || bytes > capacity || !rattle_gpu(buffer, 1, 0, bytes)) {
+    if (!buffer || bytes < 0 || bytes > capacity || !rattle_entry(buffer, 1, 0, bytes)) {
         jclass error = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
         if (error) (*env)->ThrowNew(env, error, "Invalid Rattle GPU commands");
         return 0;
     }
-    return window ? (jint)rattle_gpu((uint8_t *)(uintptr_t)window, 11, 0, 0) : 1;
+    return window ? (jint)rattle_entry((uint8_t *)(uintptr_t)window, 11, 0, 0) : 1;
 }
 
 // Scheduled on Android's main Looper. Only the Runnable survives across vsync,

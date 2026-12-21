@@ -8,6 +8,23 @@ import java.util.concurrent.CountDownLatch;
 
 /** One thread per surface lifetime. No synchronous calls back to the UI thread. */
 final class SceneRenderer implements SurfaceHolder.Callback2 {
+    // The loader and the render thread race only to initialize the same
+    // process-wide library. Widgets never reach this class.
+    private static volatile boolean loaded;
+
+    static void preload() {
+        if (!loaded) new Thread(SceneRenderer::load, "RattleLoad").start();
+    }
+
+    private static synchronized void load() {
+        if (!loaded) {
+            System.loadLibrary("scene");
+            loaded = true;
+        }
+    }
+
+    static boolean ready() { return loaded; }
+
     private final SceneList view;
     private final int gutter;
     private Thread worker;
@@ -71,6 +88,7 @@ final class SceneRenderer implements SurfaceHolder.Callback2 {
 
     private void render(Surface surface) {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY);
+        load();
         long window = 0;
         int w = 0, h = 0;
         SceneGpu gpu = null;

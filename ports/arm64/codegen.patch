@@ -8,28 +8,51 @@
  //! Fast single-pass ARM64 instruction buffer with O(1) labels, link-time fixups, and memory helpers.
  
  use crate::arm64::*;
-@@ -95,6 +96,8 @@
+@@ -95,6 +96,11 @@
      after_label: usize,
      // Frame addresses materialized by the emitter may be used indirectly.
      escaped: Vec<u64>,
 +    // Direct accesses beyond SP/FP immediate range: (first instruction, address length, depth).
 +    far: Vec<(usize, usize, u64)>,
++    // Fused compare/pack keeps the intermediate mask in V30. Keep its
++    // backing stores only if another use can observe them.
++    mask_stores: Vec<(usize, u64)>,
      variable_sp: bool,
  }
  
-@@ -109,6 +112,7 @@
+@@ -109,6 +115,8 @@
              frame: 0,
              after_label: 0,
              escaped: Vec::new(),
 +            far: Vec::new(),
++            mask_stores: Vec::new(),
              variable_sp: false,
          }
      }
-@@ -326,6 +330,21 @@
+@@ -326,6 +334,40 @@
                  self.variable_sp = true;
              }
          }
 +        self.subtract(rd, rn, n);
++    }
++
++    // Return the Rn and scaled imm12 fields for a Q load/store. All
++    // callers operate on whole homes of at most 64 bytes.
++    pub fn vector_base(&mut self, temp: u32, depth: u64, spill: bool) -> u32 {
++        let offset = self.frame.wrapping_sub(depth);
++        if offset & 15 == 0 && self.frame <= 32768 && depth <= self.frame {
++            if !spill { self.escaped.push(depth); }
++            return (SP << 5) | (((offset >> 4) as u32) << 10);
++        }
++        self.sub_const(temp, FP, depth);
++        temp << 5
++    }
++
++    pub fn save_mask(&mut self, base: u32, depth: u64, chunk: u32) {
++        if (base >> 5) & 31 == SP {
++            self.mask_stores.push((self.words.len(), depth.wrapping_sub((chunk as u64) << 4)));
++        }
++        self.emit(0x3d80_001e | base.wrapping_add(chunk << 10));
 +    }
 +
 +    fn address_below(&mut self, base: u32, off: i64) {
@@ -47,7 +70,7 @@
          if n == 0 {
              if rd != rn {
                  self.emit(mov_sp(rd, rn));
-@@ -409,7 +428,7 @@
+@@ -409,7 +451,7 @@
              self.add_const(X15, base, off as u64);
              self.emit(ldr_uoff(w, rt, X15, 0));
          } else {
@@ -56,7 +79,7 @@
              self.emit(ldr_uoff(w, rt, X15, 0));
          }
      }
-@@ -430,7 +449,7 @@
+@@ -430,7 +472,7 @@
              self.add_const(X15, base, off as u64);
              self.emit(str_uoff(w, rt, X15, 0));
          } else {
@@ -65,7 +88,7 @@
              self.emit(str_uoff(w, rt, X15, 0));
          }
      }
-@@ -482,13 +501,22 @@
+@@ -482,13 +524,22 @@
          self.emit_memcpy_up(X10, X11, X12);
      }
  
@@ -89,7 +112,7 @@
          self.emit(cmp_imm(count, 8));
          self.b_cond(Cond::Lo, l_bytes);
          self.emit(ldr_uoff(Width::B64, X9, src, 0));
-@@ -496,7 +524,6 @@
+@@ -496,7 +547,6 @@
          self.emit(add_imm(src, src, 8));
          self.emit(add_imm(dst, dst, 8));
          self.emit(sub_imm(count, count, 8));
@@ -97,7 +120,7 @@
  
          self.bind(l_bytes);
          self.cbz(count, l_done);
-@@ -566,12 +593,29 @@
+@@ -566,12 +616,29 @@
      }
  
      /// Compare `count` bytes at `a` and `b`, result in `X0`: `<0` (-1), `0`, or `>0` (1) (i32/i64).
@@ -245,20 +268,34 @@
                  }
              }
          }
-@@ -253,18 +264,23 @@
+@@ -253,18 +264,37 @@
              joined.push((left, b));
          }
          if !joined.is_empty() { incoming.sort_unstable_by_key(|edge| edge.0); }
 -        let used = assign(&mut slots, &joined, &incoming, wide);
++        // A Q store covers two 8-byte slots. Never independently promote
++        // either half, even for a mask which also has scalar consumers.
++        for &(_, depth) in &self.mask_stores {
++            for at in [depth, depth.wrapping_sub(8)] {
++                if let Some(slot) = slots.get_mut(index(at)) { slot.ineligible = true; }
++            }
++        }
 +        let used = assign(&mut slots, &joined, &incoming, wide, spare_ip);
          let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
          let mut out = Vec::with_capacity(self.words.len());
 +        far = 0;
 +        let mut skip_until = 0;
++        let mut masks = self.mask_stores.iter().peekable();
          for (pc, &word) in self.words.iter().enumerate() {
              if pc == entry { preserve(&mut out, used, false); }
              now.push(out.len());
 +            if pc < skip_until { continue; }
++            if let Some(&&(pos, depth)) = masks.peek() && pos == pc {
++                let _ = masks.next();
++                let dead = |at| slots.get(index(at)).is_some_and(|slot|
++                    slot.owner != 0 && slot.reads == 0 && slots.get(slot.owner).is_some_and(|home| !home.escapes));
++                if dead(depth) && dead(depth.wrapping_sub(8)) { continue; }
++            }
              if word == mov_sp(SP, FP) { preserve(&mut out, used, true); }
 -            if let Some((depth, load, width)) = access(word, self.frame) {
 +            if let Some((depth, load, width, extra)) = access(self, pc, word, &mut far) {
@@ -285,7 +322,35 @@
  mod doubles;
  
  use super::{BranchKind, BranchPatch, CodeBuf};
-@@ -150,7 +151,10 @@
+@@ -110,10 +111,26 @@
+         }
+         let mut start = 1usize;
+         let mut doubles = 0usize;
++        let mut below = false;
+         let mut remove = vec![false; self.words.len()];
+         for (pc, word) in self.words.iter_mut().enumerate() {
+             let stamp = pc.wrapping_add(1);
+-            if *targets.get(pc).unwrap_or(&false) { start = stamp; }
++            if *targets.get(pc).unwrap_or(&false) {
++                start = stamp;
++                below = false;
++            }
++            // Only the adjacent CSET may consume this range fact. Require
++            // unsigned CMP (unshifted imm12), not SP or a signed bound.
++            if below && (*word == cset(X0, Cond::Lo) || *word == cset(X0, Cond::Hs)) {
++                *word = movz(X0, (*word == cset(X0, Cond::Lo)) as u32, 0);
++            }
++            below = false;
++            if *word & 0xffc0_001f == cmp_imm(0, 0) {
++                let src = (*word >> 5) & 31;
++                let bits = known_bits(&regs, src, start);
++                let limit = (*word >> 10) & 4095;
++                below = src != SP && bits < 12 && (1u32 << bits) <= limit;
++            }
+             if *word & 0xffff_0000 == 0xd340_0000 {
+                 let width = ((*word >> 10) & 63).wrapping_add(1);
+                 let src = (*word >> 5) & 31;
+@@ -150,7 +167,10 @@
                      }
                      value.set = stamp;
                      value.source = if copy { (*word >> 16) & 31 } else { XZR };
@@ -297,6 +362,30 @@
                  }
              }
          }
+@@ -179,6 +199,15 @@
+                 pc = pc.wrapping_sub(1);
+                 if remove.get(pc).copied().unwrap_or(false) { continue; }
+                 let Some(&word) = self.words.get(pc) else { break; };
++                if word == movz(X0, 0, 0) || word == movz(X0, 1, 0) {
++                    if let Some(flag) = remove.get_mut(pc) { *flag = true; }
++                    if (word == movz(X0, 1, 0)) == nonzero {
++                        patch.kind = BranchKind::B;
++                    } else if let Some(flag) = remove.get_mut(patch.word_idx) {
++                        *flag = true;
++                    }
++                    break;
++                }
+                 if word & 0xffff_0fff == 0x9a9f_07e0 {
+                     let code = (word >> 12) & 15;
+                     patch.kind = BranchKind::Flags(if nonzero { code ^ 1 } else { code });
+@@ -215,6 +244,7 @@
+         while let Some(branch) = self.patches.get(index).copied() {
+             index = index.wrapping_add(1);
+             let pc = branch.word_idx;
++            if remove.get(pc).copied().unwrap_or(false) { continue; }
+             if let Some(shorter) = self.single_branch(branch, index, targets) {
+                 if let Some(flag) = remove.get_mut(pc.wrapping_add(1)) { *flag = true; }
+                 index = index.wrapping_add(1);
 --- a/rattle/compiler/backend/arm64/src/emit.rt
 +++ b/rattle/compiler/backend/arm64/src/emit.rt
 @@ -1,6 +1,7 @@
@@ -307,7 +396,23 @@
  //! Monomorphizing ARM64 MIR function code generator.
  
  use crate::arm64::*;
-@@ -308,6 +309,16 @@
+@@ -29,6 +30,15 @@
+     is_word: bool,
+ }
+ 
++fn unsigned_test(op: BinaryOp) -> Option<Cond> {
++    Some(match op {
++        BinaryOp::Eq => Cond::Eq, BinaryOp::Ne => Cond::Ne,
++        BinaryOp::Lt => Cond::Lo, BinaryOp::Le => Cond::Ls,
++        BinaryOp::Gt => Cond::Hi, BinaryOp::Ge => Cond::Hs,
++        _ => return None,
++    })
++}
++
+ fn neg_off(d: u64) -> i64 {
+     0i64.wrapping_sub(d as i64)
+ }
+@@ -308,6 +318,16 @@
          Ok(())
      }
  
@@ -324,7 +429,7 @@
      /// Compute address of `Place` into `dst_reg`, returning the final concrete `Concrete` type at that place.
      /// Clobbers X9, X11, X12, X15 (not `dst_reg` if `dst_reg` is X0..X7 or X10).
      #[partial]
-@@ -344,10 +355,7 @@
+@@ -344,10 +364,7 @@
                          .layout(elem_ty)
                          .map_err(|_| String::from("arm64: elem layout failed"))?
                          .size();
@@ -336,7 +441,7 @@
                      cur_ty = elem_ty;
                  }
                  Projection::Further(idx_op) => {
-@@ -356,10 +364,7 @@
+@@ -356,10 +373,7 @@
                          .layout(cur_ty)
                          .map_err(|_| String::from("arm64: Further layout failed"))?
                          .size();
@@ -348,7 +453,29 @@
                  }
                  Projection::Unaligned => {}
              }
-@@ -1338,18 +1343,18 @@
+@@ -735,6 +749,21 @@
+             Rvalue::Binary(op, ty, a, b_op) => {
+                 let c = self.resolve_ty(*ty)?;
+                 let st = self.scalar_ty_of(c);
++                // An unsigned immediate never needs a second register.
++                if let Operand::Constant(_, limit) = *b_op && limit < 4096
++                    && matches!(st, Ty::Usize | Ty::Int(IntTy::U64 | IntTy::U32 | IntTy::U16 | IntTy::U8))
++                    && let Some(cond) = unsigned_test(*op) {
++                    self.load_word(*a, X0);
++                    let mut bound = limit as u32;
++                    if let Ty::Int(ity) = st {
++                        mask_int(&mut self.b, X0, X0, ity);
++                        if ity == IntTy::U8 { bound &= 255; }
++                    }
++                    self.b.emit(cmp_imm(X0, bound));
++                    self.b.emit(cset(X0, cond));
++                    self.store_word(to, X0);
++                    return Ok(());
++                }
+                 match st {
+                     Ty::Int(IntTy::U128) => {
+                         self.load_128(*a, X0, X1);
+@@ -1338,18 +1367,18 @@
                                  self.b.sub_const(X11, FP, h.depth);
                                  self.b.add_const(X10, X11, esz);
                                  self.b.load_imm(X12, esz.wrapping_mul(count.wrapping_sub(1)));
@@ -379,7 +506,7 @@
                              }
                          }
                      }
-@@ -1665,6 +1670,52 @@
+@@ -1665,6 +1694,74 @@
          Ok(())
      }
  
@@ -396,6 +523,41 @@
 +        None
 +    }
 +
++    // Narrow sign bits and concatenate pairs at successively wider lane sizes.
++    fn pack_chunk(&mut self, i: u32) {
++        self.b.emit(0x6f09_07de); // USHR .16B, #7
++        self.b.emit(0x6f19_17de); // USRA .8H, #7
++        self.b.emit(0x6f32_17de); // USRA .4S, #14
++        self.b.emit(0x6f64_17de); // USRA .2D, #28
++        self.b.emit(0x6e03_47de); // INS B[1], B[8]
++        if i == 0 { self.b.emit(0x0e02_3fc0); } // UMOV W0, H[0]
++        else {
++            self.b.emit(0x0e02_3fc9);
++            self.b.emit(orr_reg(X0, X0, X9) | (i << 14));
++        }
++    }
++
++    fn compare_bytes(&mut self, h: Home, a: Operand, b: Operand, pack: bool) -> bool {
++        let Some(left) = self.byte_vector(a, h.size) else { return false; };
++        let Some(right) = self.byte_vector(b, h.size) else { return false; };
++        let lhs = self.b.vector_base(X10, left, false);
++        let rhs = self.b.vector_base(X11, right, false);
++        let dst = self.b.vector_base(X12, h.depth, pack);
++        for i in 0..(h.size / 16) as u32 {
++            let off = i << 10;
++            self.b.emit(0x3dc0_001e | lhs.wrapping_add(off));
++            self.b.emit(0x3dc0_001f | rhs.wrapping_add(off));
++            self.b.emit(0x6e3f_8fde); // CMEQ V30.16B, V30.16B, V31.16B
++            if pack {
++                self.b.save_mask(dst, h.depth, i);
++                self.pack_chunk(i);
++            } else {
++                self.b.emit(0x3d80_001e | dst.wrapping_add(off));
++            }
++        }
++        true
++    }
++
 +    fn byte_lanes(&mut self, h: Home, inner: &Rvalue<'_>, mask: bool) -> Result<bool, String> {
 +        match inner {
 +            Rvalue::Operand(op) if !mask => {
@@ -405,25 +567,12 @@
 +                }
 +                self.load_word(*op, X0);
 +                self.b.emit(0x4e01_0c1e); // DUP V30.16B, W0
-+                self.b.sub_const(X10, FP, h.depth);
++                let dst = self.b.vector_base(X10, h.depth, false);
 +                for i in 0..h.size / 16 {
-+                    self.b.emit(0x3d80_015e | ((i as u32) << 10));
++                    self.b.emit(0x3d80_001e | dst.wrapping_add((i as u32) << 10));
 +                }
 +            }
-+            Rvalue::Binary(BinaryOp::Eq, _, a, b) if mask => {
-+                let Some(left) = self.byte_vector(*a, h.size) else { return Ok(false); };
-+                let Some(right) = self.byte_vector(*b, h.size) else { return Ok(false); };
-+                self.b.sub_const(X10, FP, left);
-+                self.b.sub_const(X11, FP, right);
-+                self.b.sub_const(X12, FP, h.depth);
-+                for i in 0..h.size / 16 {
-+                    let off = (i as u32) << 10;
-+                    self.b.emit(0x3dc0_015e | off); // LDR Q30, [X10, #off]
-+                    self.b.emit(0x3dc0_017f | off); // LDR Q31, [X11, #off]
-+                    self.b.emit(0x6e3f_8fde); // CMEQ V30.16B, V30.16B, V31.16B
-+                    self.b.emit(0x3d80_019e | off); // STR Q30, [X12, #off]
-+                }
-+            }
++            Rvalue::Binary(BinaryOp::Eq, _, a, b) if mask => return Ok(self.compare_bytes(h, *a, *b, false)),
 +            _ => return Ok(false),
 +        }
 +        Ok(true)
@@ -432,26 +581,15 @@
      #[partial]
      fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), String> {
          let h = self.home(to);
-@@ -1699,6 +1750,26 @@
+@@ -1699,6 +1796,15 @@
                  let mty = self.operand_ty(*mask_op)?;
                  if let View::Simd(lane_ty, count) = self.types.view(mty) {
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
 +                    if matches!(count, 16 | 32 | 64) && let Some(depth) = self.byte_vector(*mask_op, count) {
-+                        self.b.sub_const(X10, FP, depth);
-+                        for i in 0..count / 16 {
-+                            self.b.emit(0x3dc0_015e | ((i as u32) << 10));
-+                            // Shift each sign into bit 0, then concatenate pairs
-+                            // of fields at successively wider lane sizes.
-+                            self.b.emit(0x6f09_07de); // USHR .16B, #7
-+                            self.b.emit(0x6f19_17de); // USRA .8H, #7
-+                            self.b.emit(0x6f32_17de); // USRA .4S, #14
-+                            self.b.emit(0x6f64_17de); // USRA .2D, #28
-+                            self.b.emit(0x6e03_47de); // INS B[1], B[8]
-+                            if i == 0 { self.b.emit(0x0e02_3fc0); } // UMOV W0, H[0]
-+                            else {
-+                                self.b.emit(0x0e02_3fc9);
-+                                self.b.emit(orr_reg(X0, X0, X9) | ((i as u32) << 14));
-+                            }
++                        let src = self.b.vector_base(X10, depth, false);
++                        for i in 0..(count / 16) as u32 {
++                            self.b.emit(0x3dc0_001e | src.wrapping_add(i << 10));
++                            self.pack_chunk(i);
 +                        }
 +                        self.store_word(to, X0);
 +                        return Ok(());
@@ -459,7 +597,7 @@
                      let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
                      let sign_shift = if is_bool {
                          0
-@@ -1709,15 +1780,9 @@
+@@ -1709,15 +1815,9 @@
                      let mut i: u64 = 0;
                      while i < count {
                          self.load_lane(*mask_op, i, X9)?;
@@ -478,7 +616,7 @@
                          i = i.wrapping_add(1);
                      }
                      self.store_word(to, X0);
-@@ -1743,6 +1808,11 @@
+@@ -1743,6 +1843,11 @@
              VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
                  let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
                  if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
@@ -490,7 +628,7 @@
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
                      let lw = Width::from_bytes(lsz);
                      let mut i: u64 = 0;
-@@ -2184,9 +2254,7 @@
+@@ -2184,9 +2289,7 @@
              }
              Mask::SetBits(op) => {
                  self.load_word(op, X0);
@@ -501,3 +639,34 @@
              }
              Mask::FirstLanes(op) => {
                  self.load_word(op, X0);
+@@ -2200,7 +2303,8 @@
+ 
+     #[partial]
+     fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
+-        for stmt in body.clone() {
++        let mut rest = body.clone();
++        while let Some(stmt) = rest.next() {
+             match stmt {
+                 Statement::Assign(to, rval) => {
+                     self.emit_assign(to, &rval)?;
+@@ -2210,6 +2314,20 @@
+                     self.write_operand_to(op, X10, 0)?;
+                 }
+                 Statement::Vector(to, vop) => {
++                    // Stay within the same MIR body. A label, call or any
++                    // intervening instruction disqualifies this forwarding.
++                    if let VectorOp::AllOnesIf(Rvalue::Binary(BinaryOp::Eq, _, a, b)) = &vop
++                        && let Some(Statement::Vector(out, VectorOp::ToBitmask(Operand::Copy(mask)))) = rest.clone().next()
++                        && mask == to {
++                        let h = self.home(to);
++                        if matches!(h.size, 16 | 32 | 64)
++                            && self.byte_vector(Operand::Copy(to), h.size).is_some()
++                            && self.compare_bytes(h, *a, *b, true) {
++                            self.store_word(out, X0);
++                            let _ = rest.next();
++                            continue;
++                        }
++                    }
+                     self.emit_vector(to, &vop)?;
+                 }
+                 Statement::Bulk(to, bop, args) => {

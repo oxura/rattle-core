@@ -15,6 +15,11 @@ const TEXTURE: u32 = 0x0de1;
 const BLEND: u32 = 0x0be2;
 
 unsafe extern "C" {
+    fn glGenBuffers(n: i32, out: *mut u32);
+    fn glGenTextures(n: i32, out: *mut u32);
+    fn glGenFramebuffers(n: i32, out: *mut u32);
+    fn glDeleteFramebuffers(n: i32, names: *const u32);
+    fn glDeleteTextures(n: i32, names: *const u32);
     fn glBindBuffer(target: u32, buffer: u32);
     fn glBufferData(target: u32, size: isize, data: *const u8, usage: u32);
     fn glEnableVertexAttribArray(index: u32);
@@ -54,17 +59,80 @@ const FBO: u32 = 0x8d40;
 const SCISSOR: u32 = 0x0c11;
 const BATCH: u32 = 128;
 
-unsafe fn command(data: *mut u8, op: u32, object: u32, bytes: u32) -> u64 {
+// Header of the direct command buffer. Owned by a single EGL context.
+// Only the atlas name is needed by the Android text uploader.
+#[repr(C)]
+struct Resources {
+    atlas: u32,
+    vbo: u32,
+    fbo: u32,
+    layers: [u32; 2],
+    width: u32,
+    height: u32,
+}
+
+unsafe fn texture(name: u32, w: u32, h: u32, mask: bool) {
+    unsafe {
+        glBindTexture(TEXTURE, name);
+        glTexParameteri(TEXTURE, 0x2801, 0x2601); // min/mag linear
+        glTexParameteri(TEXTURE, 0x2800, 0x2601);
+        glTexParameteri(TEXTURE, 0x2802, 0x812f); // clamp S/T to edge
+        glTexParameteri(TEXTURE, 0x2803, 0x812f);
+        glTexImage2D(TEXTURE, 0, if mask { 0x8229 } else { 0x8058 }, w as i32, h as i32,
+                     0, if mask { 0x1903 } else { 0x1908 }, BYTE, core::ptr::null());
+    }
+}
+
+impl Resources {
+    unsafe fn release_blur(&mut self) {
+        if self.fbo == 0 { return; }
+        unsafe {
+            glDeleteFramebuffers(1, &self.fbo);
+            glDeleteTextures(2, self.layers.as_ptr());
+        }
+        self.fbo = 0;
+    }
+
+    unsafe fn target(&mut self, layer: u32, w: u32, h: u32) -> bool {
+        unsafe {
+            if layer == 0 {
+                glBindFramebuffer(FBO, 0);
+                glViewport(0, 0, w as i32, h as i32);
+                return true;
+            }
+            let width = (w / 4).max(1);
+            let height = (h / 4).max(1);
+            if self.fbo == 0 || self.width != width || self.height != height {
+                if layer != 1 { return false; }
+                self.release_blur();
+                glGenFramebuffers(1, &mut self.fbo);
+                glGenTextures(2, self.layers.as_mut_ptr());
+                self.width = width;
+                self.height = height;
+                texture(self.layers[0], width, height, false);
+                texture(self.layers[1], width, height, false);
+            }
+            glBindFramebuffer(FBO, self.fbo);
+            glFramebufferTexture2D(FBO, 0x8ce0, TEXTURE, self.layers[(layer - 1) as usize], 0);
+            glViewport(0, 0, width as i32, height as i32);
+            glCheckFramebufferStatus(FBO) == 0x8cd5
+        }
+    }
+}
+
+unsafe fn command(res: &mut Resources, data: *mut u8, op: u32, object: u32, bytes: u32) -> u64 {
     let p = data as *const u32;
     if !p.is_aligned() { return 0; }
     unsafe {
         match op {
-            0 if bytes == 4 => {
+            0 if bytes == 4 && res.vbo == 0 => {
+                glGenBuffers(1, &mut res.vbo);
+                glGenTextures(1, &mut res.atlas);
                 let bg = *p;
                 glBlendFunc(1, 0x0303); // premultiplied alpha
                 glClearColor(((bg >> 16) & 255) as f32 / 255.0, ((bg >> 8) & 255) as f32 / 255.0,
                              (bg & 255) as f32 / 255.0, 1.0);
-                glBindBuffer(BUFFER, object);
+                glBindBuffer(BUFFER, res.vbo);
                 glBufferData(BUFFER, (BATCH * STRIDE) as isize, core::ptr::null(), STREAM);
                 attribute(0, 4, FLOAT, 0);
                 attribute(1, 4, SHORT, 16);
@@ -75,46 +143,36 @@ unsafe fn command(data: *mut u8, op: u32, object: u32, bytes: u32) -> u64 {
             1 if bytes <= BATCH * 44 => {
                 let used = geometry::pack(data, bytes);
                 if used == 0 { return 0; }
-                glBindBuffer(BUFFER, object);
+                glBindBuffer(BUFFER, res.vbo);
                 glBufferSubData(BUFFER, 0, used as isize, data);
                 glDrawArraysInstanced(STRIP, 0, 4, (used / STRIDE) as i32);
             }
-            2 if bytes == 24 => {
+            2 if bytes == 20 => {
                 glUseProgram(object);
                 glUniform2f(*p as i32, *p.add(1) as f32, *p.add(2) as f32);
                 glUniform1f(*p.add(3) as i32, f32::from_bits(*p.add(4)));
-                glBindTexture(TEXTURE, *p.add(5));
+                glBindTexture(TEXTURE, res.atlas);
                 glEnable(BLEND);
             }
-            3 if bytes == 16 => {
+            3 if bytes == 8 && res.fbo != 0 => {
+                let pass = *p.add(1);
+                if pass > 1 { return 0; }
                 glDisable(BLEND);
                 glUseProgram(object);
-                glBindTexture(TEXTURE, *p);
-                let horizontal = *p.add(2) != 0;
-                let step = 1.0 / (*p.add(3)).max(1) as f32;
-                glUniform2f(*p.add(1) as i32, if horizontal { step } else { 0.0 },
-                            if horizontal { 0.0 } else { step });
+                glBindTexture(TEXTURE, res.layers[pass as usize]);
+                if pass == 0 { glUniform2f(*p as i32, 1.0 / res.width as f32, 0.0); }
+                else { glUniform2f(*p as i32, 0.0, 1.0 / res.height as f32); }
                 glDrawArrays(STRIP, 0, 4);
             }
-            4 if bytes == 12 => {
-                glBindTexture(TEXTURE, object);
-                glTexParameteri(TEXTURE, 0x2801, 0x2601); // min/mag linear
-                glTexParameteri(TEXTURE, 0x2800, 0x2601);
-                glTexParameteri(TEXTURE, 0x2802, 0x812f); // clamp S/T to edge
-                glTexParameteri(TEXTURE, 0x2803, 0x812f);
-                let format = if *p == 0x8229 { 0x1903 } else { 0x1908 }; // R8 or RGBA8
-                glTexImage2D(TEXTURE, 0, *p as i32, *p.add(1) as i32, *p.add(2) as i32,
-                    0, format, BYTE, core::ptr::null());
+            4 if bytes == 8 => texture(res.atlas, *p, *p.add(1), true),
+            5 if bytes == 8 && object <= 2 => {
+                if !res.target(object, *p, *p.add(1)) { return 0; }
             }
-            5 if bytes == 12 => {
-                glBindFramebuffer(FBO, object);
-                if object != 0 {
-                    glFramebufferTexture2D(FBO, 0x8ce0, TEXTURE, *p, 0);
-                    if glCheckFramebufferStatus(FBO) != 0x8cd5 { return 0; }
-                }
-                glViewport(0, 0, *p.add(1) as i32, *p.add(2) as i32);
+            6 if bytes == 0 => {
+                // Only a clear of the window ends (or cancels) a transition.
+                if object != 0 { res.release_blur(); }
+                glClear(0x4000);
             }
-            6 if bytes == 0 => glClear(0x4000),
             7 if bytes == 16 => {
                 glEnable(SCISSOR);
                 let view = *p.add(2) as i32;
@@ -128,9 +186,15 @@ unsafe fn command(data: *mut u8, op: u32, object: u32, bytes: u32) -> u64 {
     1
 }
 
-/// Commands are [opcode, object, payload bytes] followed by aligned words.
+/// Resources, then [opcode, object, payload bytes] and aligned words per command.
 /// The caller owns the direct buffer for the duration of this call only.
 unsafe fn submit(mut data: *mut u8, mut bytes: u32) -> u64 {
+    let header_size = core::mem::size_of::<Resources>();
+    let resources = data as *mut Resources;
+    if bytes < header_size as u32 || !resources.is_aligned() { return 0; }
+    let res = unsafe { &mut *resources };
+    data = unsafe { data.add(header_size) };
+    bytes -= header_size as u32;
     while bytes != 0 {
         if bytes < 12 { return 0; }
         unsafe {
@@ -139,7 +203,7 @@ unsafe fn submit(mut data: *mut u8, mut bytes: u32) -> u64 {
             bytes -= 12;
             if size > bytes || size % 4 != 0 { return 0; }
             data = data.add(12);
-            if command(data, *header, *header.add(1), size) == 0 { return 0; }
+            if command(res, data, *header, *header.add(1), size) == 0 { return 0; }
             data = data.add(size as usize);
             bytes -= size;
         }

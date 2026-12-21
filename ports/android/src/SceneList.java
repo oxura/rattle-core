@@ -205,7 +205,13 @@ final class SceneList extends SurfaceView {
     }
 
     private void schedule() {
-        if (!paused && !pending) { pending = true; scheduleFrame(tick); }
+        if (!paused && !pending) {
+            pending = true;
+            // Initial overlays may request a tick before the window exists.
+            // Never block the input thread on the dynamic loader.
+            if (SceneRenderer.ready()) scheduleFrame(tick);
+            else postOnAnimation(tick);
+        }
     }
 
     private void advance() {

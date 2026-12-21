@@ -54,25 +54,26 @@ def native(work, project, probe, optimize, c_sources=()):
         obj = work / f'extension{i}.o'
         run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden', '-c', source, '-o', obj)
         objects.append(obj)
-    # Keep context-bound GLES imports out of the static Bionic application probe.
+    # Loading the model must not pull in EGL, GLES or the native window
+    # stack for widget applications. Each DSO has its own hidden entry.
     gpu = work / 'gpu'
     gpu.mkdir()
     units = [(dev.Target('', 'scene_gpu'), '/src/ports/android/src/gpu.rt', [dev.CORE])]
     draw = arm64.build(ROOT, units, target, gpu).rename(gpu / 'draw.s')
     run(cc, '-c', draw, '-o', gpu / 'draw.o')
-    run(NDK / 'llvm-objcopy', '--redefine-sym', 'rattle_entry=rattle_gpu', gpu / 'draw.o')
-    lib = work / 'librattle.so'
-    run(cc, '-shared', '-Wl,-soname,librattle.so,-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
-        '-Wl,--build-id=sha1', '-s', *objects, gpu / 'draw.o', PORT / 'gpu.c',
-        '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden',
-        '-Wl,--as-needed', '-lGLESv3', '-lEGL', '-landroid', '-llog', '-o', lib)
+    libs = work / 'librattle.so', work / 'libscene.so'
+    for lib, inputs in zip(libs, (objects, (gpu / 'draw.o', PORT / 'gpu.c'))):
+        run(cc, '-shared', f'-Wl,-soname,{lib.name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
+            '-Wl,--build-id=sha1', '-s', *inputs,
+            '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden',
+            '-Wl,--as-needed', '-lGLESv3', '-lEGL', '-landroid', '-llog', '-o', lib)
     if probe:
         test = work / 'probe'
         run(cc, '-O2', '-static', probe, *objects, '-o', test)
         subprocess.run(arm64.dev.SANDBOX + ['--ro-bind', shutil.which('qemu-aarch64-static'), '/qemu',
                        '--ro-bind', test, '/test', '/qemu', '-cpu', 'cortex-a53', '/test'], check=True, timeout=20)
         print(f'Passed: {probe} with the APK native objects')
-    return lib
+    return libs
 
 
 def runtime_dex(work, resources):
@@ -112,7 +113,7 @@ def runtime_dex(work, resources):
     return data
 
 
-def package(work, lib, name, package_id):
+def package(work, libs, name, package_id):
     res, gen = work / 'resources.zip', work / 'gen'
     gen.mkdir()
     unsigned, aligned = work / 'unsigned.apk', work / 'aligned.apk'
@@ -127,7 +128,8 @@ def package(work, lib, name, package_id):
         for notice in ('LICENSE', 'NOTICE'):
             archive.writestr(ZipInfo('assets/' + notice), (ROOT / notice).read_bytes(), ZIP_DEFLATED)
         archive.writestr(ZipInfo('classes.dex'), dex)
-        archive.writestr(ZipInfo('lib/arm64-v8a/librattle.so'), lib.read_bytes())
+        for lib in libs:
+            archive.writestr(ZipInfo(f'lib/arm64-v8a/{lib.name}'), lib.read_bytes())
     run(TOOLS / 'zipalign', '-P', '16', '4', unsigned, aligned)
 
     # A throwaway developer identity, never the user's Android or release keystore.
@@ -180,8 +182,8 @@ if __name__ == '__main__':
         with (OUT / '.lock').open('w') as lock, TemporaryDirectory(dir=OUT) as folder:
             fcntl.flock(lock, fcntl.LOCK_EX)
             stage = Path(folder)
-            lib = native(stage, project, args.probe, args.optimize, [p.resolve() for p in args.c_source])
-            package(stage, lib, name, 'org.oxura.rattle.' + name)
+            libs = native(stage, project, args.probe, args.optimize, [p.resolve() for p in args.c_source])
+            package(stage, libs, name, 'org.oxura.rattle.' + name)
     except subprocess.CalledProcessError as error:
         sys.exit(f'Android build failed at {Path(error.cmd[0]).name} (exit {error.returncode})')
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:
