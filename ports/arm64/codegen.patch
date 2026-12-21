@@ -299,7 +299,7 @@
  use crate::arm64::*;
  use super::CodeBuf;
  
-+// Keep this list shared with the floating point pass's liveness boundary.
++// Keep this list shared with the copy pass's liveness boundary.
 +const LOCAL: [u32; 5] = [X17, X8, X6, X7, X16];
 +pub(super) fn local_mask() -> u32 {
 +    LOCAL.iter().fold(0, |mask, &reg| mask | (1u32 << reg))
@@ -515,15 +515,81 @@
 @@ -1,7 +1,8 @@
  // SPDX-License-Identifier: Apache-2.0
  
-+// Modified by rattle-lsp contributors: drop overwritten immediate computations.
++// Modified by rattle-lsp contributors: drop overwritten computations and coalesce scratch results.
  // Copy propagation inside straight-line stretches. Unknown encodings and
 -// branch targets end a stretch. Only a register-to-register MOV can be erased.
 +// branch targets end a stretch.
  mod doubles;
  
  use super::{BranchKind, BranchPatch, CodeBuf};
-@@ -100,7 +101,8 @@
+@@ -45,6 +46,11 @@
+     }
+ }
  
++// Never erase a load, an SP write or a flag-setting operation.
++fn discardable(w: u32, usage: u32) -> bool {
++    usage & COPY != 0 || w & 0xff80_0000 == movz(0, 0, 0) || w & 0x3f80_0000 == 0x1100_0000
++}
++
+ #[derive(Clone, Copy)]
+ struct Value {
+     set: usize,
+@@ -98,9 +104,62 @@
+     (w & !(31u32 << shift)) | (r << shift)
+ }
+ 
++// Find the preceding surviving instruction, without crossing a jump target.
++#[partial]
++fn previous(mut pc: usize, targets: &[bool], remove: &[bool]) -> Option<usize> {
++    while pc != 0 && !*targets.get(pc)? {
++        pc = pc.wrapping_sub(1);
++        if !*remove.get(pc)? { return Some(pc); }
++    }
++    None
++}
++
++// Fold ADD into [base, #offset] or [base, index, LSL #scale]. The memory
++// instruction must consume the address exactly once, never as store data.
++fn address(add: u32, memory: u32, live: u32) -> Option<u32> {
++    let temp = (memory >> 5) & 31;
++    if temp == SP || add & 31 != temp || memory & 31 == temp || live & (1u32 << temp) != 0 {
++        return None;
++    }
++    let size = memory >> 30;
++    let base = add & (31 << 5);
++    let offset = (add >> 10) & 4095;
++    if add & 0xffc0_0000 == add_imm(0, 0, 0) && (offset >> size) << size == offset {
++        return Some((memory & !(31 << 5)) | base | ((offset >> size) << 10));
++    }
++    // In ADD (shifted register) Rn=31 is ZR; the memory base would be SP.
++    if add & 0xffe0_0000 == add_reg(0, 0, 0) && base != (XZR << 5) {
++        let shift = offset & 63;
++        if shift == 0 || shift == size {
++            let scale = if shift == 0 { 0 } else { 1 << 12 };
++            // Integer LDR/STR (register offset), option 011 = 64-bit index.
++            return Some((memory & 0xc040_001f) | 0x3820_6800 | (add & (31 << 16)) | scale | base);
++        }
++    }
++    None
++}
++
++// Test/Flags come only from MIR branches; NZCV is dead at both successors.
++fn zero_test(kind: BranchKind, word: u32) -> Option<(u32, bool)> {
++    match kind {
++        BranchKind::Test(nz) if word & 0xffe0_ffff == mov_reg(X0, 0) => Some(((word >> 16) & 31, nz)),
++        BranchKind::Flags(code) => {
++            let src = (word >> 5) & 31;
++            if src == SP { return None; }
++            if word == cmp_imm(src, 0) && (code == Cond::Eq.code() || code == Cond::Ne.code()) {
++                Some((src, code == Cond::Ne.code()))
++            } else if word == cmp_imm(src, 1) && (code == Cond::Lo.code() || code == Cond::Hs.code()) {
++                Some((src, code == Cond::Hs.code()))
++            } else { None }
++        }
++        _ => None,
++    }
++}
++
  impl CodeBuf {
      #[partial]
 -    pub fn simplify_copies(&mut self) {
@@ -532,7 +598,7 @@
          let mut regs = [Value { set: 0, source: XZR, discardable: false, bits: 64 }; 32];
          let mut targets = vec![false; self.words.len()];
          for label in &self.labels {
-@@ -110,10 +112,37 @@
+@@ -110,10 +169,37 @@
          }
          let mut start = 1usize;
          let mut doubles = 0usize;
@@ -571,7 +637,7 @@
              if *word & 0xffff_0000 == 0xd340_0000 {
                  let width = ((*word >> 10) & 63).wrapping_add(1);
                  let src = (*word >> 5) & 31;
-@@ -138,7 +167,12 @@
+@@ -138,7 +224,12 @@
              }
              if use_of & LEFT != 0 { *word = operand(*word, 5, &mut regs, start); }
              if use_of & RIGHT != 0 { *word = operand(*word, 16, &mut regs, start); }
@@ -585,35 +651,135 @@
              if rd != XZR && use_of & DEST != 0 {
                  let bits = result_bits(*word, &regs, start);
                  if let Some(value) = regs.get_mut(rd as usize) {
-@@ -150,7 +184,10 @@
+@@ -150,12 +241,13 @@
                      }
                      value.set = stamp;
                      value.source = if copy { (*word >> 16) & 31 } else { XZR };
 -                    value.discardable = copy;
-+                    // MOVZ and non-flag-setting ADD/SUB immediate have no
-+                    // other effects. In particular never remove a load or SP write.
-+                    value.discardable = copy || *word & 0xff80_0000 == 0xd280_0000
-+                        || *word & 0x3f80_0000 == 0x1100_0000;
++                    value.discardable = discardable(*word, use_of);
                  }
              }
          }
-@@ -179,6 +216,15 @@
-                 pc = pc.wrapping_sub(1);
-                 if remove.get(pc).copied().unwrap_or(false) { continue; }
-                 let Some(&word) = self.words.get(pc) else { break; };
-+                if word == movz(X0, 0, 0) || word == movz(X0, 1, 0) {
-+                    if let Some(flag) = remove.get_mut(pc) { *flag = true; }
-+                    if (word == movz(X0, 1, 0)) == nonzero {
-+                        patch.kind = BranchKind::B;
-+                    } else if let Some(flag) = remove.get_mut(patch.word_idx) {
-+                        *flag = true;
-+                    }
-+                    break;
+         self.fold_tests(&targets, &mut remove);
+         self.fold_branches(&targets, &mut remove);
++        if doubles < 2 { self.remove_dead(&targets, &mut remove, &mut []); }
+         let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
+         let mut out = Vec::with_capacity(self.words.len());
+         for (pc, &word) in self.words.iter().enumerate() {
+@@ -168,23 +260,102 @@
+         if doubles >= 2 { self.keep_doubles(); }
+     }
+ 
++    // A MIR conditional passes only homes to its successors. Preserve every
++    // promoted register, including caller-saved ones. Other edges, calls and
++    // unknown encodings are barriers: assume all GPRs live there.
++    #[partial]
++    fn remove_dead(&mut self, targets: &[bool], remove: &mut [bool], transfers: &mut [u32]) {
++        let preserved = (u32::MAX << 18) | super::promote::local_mask();
++        let mut live = u32::MAX;
++        let mut branches = self.patches.iter_mut().rev().peekable();
++        for i in (0..self.words.len()).rev() {
++            let Some(mut w) = self.words.get(i).copied() else { continue; };
++            let mut usage = fields(w);
++            if branches.peek().is_some_and(|br| br.word_idx == i) && let Some(branch) = branches.next() {
++                if let Some(prev) = previous(i, targets, remove)
++                    && let Some(&op) = self.words.get(prev)
++                    && let Some((src, nz)) = zero_test(branch.kind, op) {
++                    branch.kind = if nz { BranchKind::Cbnz(src) } else { BranchKind::Cbz(src) };
++                    if let Some(flag) = remove.get_mut(prev) { *flag = true; }
++                    live = preserved | (1u32 << src);
++                } else {
++                    live = match branch.kind {
++                        BranchKind::Test(_) => preserved | (1 << X0),
++                        BranchKind::Flags(_) => preserved,
++                        _ => u32::MAX,
++                    };
 +                }
-                 if word & 0xffff_0fff == 0x9a9f_07e0 {
-                     let code = (word >> 12) & 15;
-                     patch.kind = BranchKind::Flags(if nonzero { code ^ 1 } else { code });
-@@ -215,6 +261,7 @@
++            } else if w & 0xff80_0000 == movk(0, 0, 0) {
++                // MOVK reads its own destination, including the MOVZ of a relocation.
++                live |= 1u32 << (w & 31);
++            } else if usage == 0 {
++                live = u32::MAX;
++            }
++            let rd = w & 31;
++            let bit = 1u32 << rd;
++            if let Some(dest) = transfers.get_mut(i) && *dest != 0 && live & bit == 0 {
++                // LDR/LDUR of an eight-byte value directly into a D register.
++                w = (w & !31u32) | 0x0400_0000 | *dest;
++                if let Some(word) = self.words.get_mut(i) { *word = w; }
++                *dest = 0;
++            }
++            if !remove.get(i).copied().unwrap_or(true) {
++                if w & 0x3fbf_fc00 == 0x3900_0000
++                    && let Some(prev) = previous(i, targets, remove)
++                    && let Some(&add) = self.words.get(prev)
++                    && let Some(fused) = address(add, w, live) {
++                    if let Some(flag) = remove.get_mut(prev) { *flag = true; }
++                    if let Some(word) = self.words.get_mut(i) { *word = fused; }
++                    w = fused;
++                    if w & 0x0020_0000 != 0 { usage |= RIGHT; }
++                }
++                let erasable = discardable(w, usage) || w & 0xffff_fc00 == 0x9e66_0000;
++                if rd != XZR && ((erasable && live & bit == 0)
++                    || (usage & COPY != 0 && Self::coalesce(&mut self.words, i, w, live, targets, remove))) {
++                    if let Some(flag) = remove.get_mut(i) { *flag = true; }
++                } else {
++                    if rd != XZR && usage & DEST != 0 { live &= !bit; }
++                    if usage & LEFT != 0 { live |= 1u32 << ((w >> 5) & 31); }
++                    if usage & RIGHT != 0 { live |= 1u32 << ((w >> 16) & 31); }
++                    if usage & DATA != 0 { live |= bit; }
++                }
++            }
++            if targets.get(i).copied().unwrap_or(true) { live = u32::MAX; }
++        }
++    }
++
++    // If the scratch result dies at MOV, write the producer's Rd directly.
++    // Only decoded instructions with a single GPR output can be redirected.
++    #[partial]
++    fn coalesce(words: &mut [u32], pc: usize, word: u32, live: u32, targets: &[bool], remove: &[bool]) -> bool {
++        let src = (word >> 16) & 31;
++        if src == XZR || live & (1u32 << src) != 0 { return false; }
++        let Some(prev) = previous(pc, targets, remove) else { return false; };
++        let Some(op) = words.get_mut(prev) else { return false; };
++        if *op & 31 != src || fields(*op) & DEST == 0 { return false; }
++        *op = (*op & !31u32) | (word & 31);
++        true
++    }
++
+     /// CSET encodes the inverse condition. When the next instruction consumes
+     /// the result in X0, branch on the flags without materializing a boolean.
+     #[partial]
+     fn fold_tests(&mut self, targets: &[bool], remove: &mut [bool]) {
+         for patch in &mut self.patches {
+             let BranchKind::Test(nonzero) = patch.kind else { continue; };
+-            let mut pc = patch.word_idx;
+-            while pc != 0 && !targets.get(pc).copied().unwrap_or(true) {
+-                pc = pc.wrapping_sub(1);
+-                if remove.get(pc).copied().unwrap_or(false) { continue; }
+-                let Some(&word) = self.words.get(pc) else { break; };
+-                if word & 0xffff_0fff == 0x9a9f_07e0 {
+-                    let code = (word >> 12) & 15;
+-                    patch.kind = BranchKind::Flags(if nonzero { code ^ 1 } else { code });
+-                    if let Some(flag) = remove.get_mut(pc) { *flag = true; }
++            let Some(pc) = previous(patch.word_idx, targets, remove) else { continue; };
++            let Some(&word) = self.words.get(pc) else { continue; };
++            if word == movz(X0, 0, 0) || word == movz(X0, 1, 0) {
++                if let Some(flag) = remove.get_mut(pc) { *flag = true; }
++                if (word == movz(X0, 1, 0)) == nonzero {
++                    patch.kind = BranchKind::B;
++                } else if let Some(flag) = remove.get_mut(patch.word_idx) {
++                    *flag = true;
+                 }
+-                break;
++            } else if word & 0xffff_0fff == 0x9a9f_07e0 {
++                let code = (word >> 12) & 15;
++                patch.kind = BranchKind::Flags(if nonzero { code ^ 1 } else { code });
++                if let Some(flag) = remove.get_mut(pc) { *flag = true; }
+             }
+         }
+     }
+@@ -215,6 +386,7 @@
          while let Some(branch) = self.patches.get(index).copied() {
              index = index.wrapping_add(1);
              let pc = branch.word_idx;
@@ -623,23 +789,87 @@
                  index = index.wrapping_add(1);
 --- a/rattle/compiler/backend/arm64/src/buf/copies/doubles.rt
 +++ b/rattle/compiler/backend/arm64/src/buf/copies/doubles.rt
-@@ -32,13 +32,13 @@
-     tests: &[u8],
- ) {
-     let mut live = u32::MAX;
-+    // Modified by rattle-lsp contributors: promoted homes can
-+    // cross a branch in caller-saved registers too.
-+    let preserved = (u32::MAX << 18) | super::super::promote::local_mask();
-     for (i, instruction) in words.iter_mut().enumerate().rev() {
-         let w = *instruction;
-         let usage = fields(w);
-         if usage == 0 {
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+-use super::{BranchKind, COPY, DATA, DEST, LEFT, RIGHT, CodeBuf, fields};
++// Modified by rattle-lsp contributors: share GPR liveness with the integer pass.
++use super::{COPY, DEST, CodeBuf, fields};
+ use crate::arm64::*;
+ 
+ /// The scalar emitter uses D0 and D1 as scratch, returning a value in X0.
+@@ -23,52 +24,6 @@
+     Some(((a >> 5) & 31, (b >> 5) & 31, op))
+ }
+ 
+-#[partial]
+-fn remove_dead(
+-    words: &mut [u32],
+-    targets: &[bool],
+-    remove: &mut [bool],
+-    transfers: &mut [u32],
+-    tests: &[u8],
+-) {
+-    let mut live = u32::MAX;
+-    for (i, instruction) in words.iter_mut().enumerate().rev() {
+-        let w = *instruction;
+-        let usage = fields(w);
+-        if usage == 0 {
 -            // MIR conditional successors only receive stack slots and
 -            // preserved registers. X0 is needed for a register test only.
 -            let preserved = u32::MAX << 18;
-             live = match tests.get(i).copied() {
-                 Some(1) => preserved | (1 << X0),
-                 Some(2) => preserved,
+-            live = match tests.get(i).copied() {
+-                Some(1) => preserved | (1 << X0),
+-                Some(2) => preserved,
+-                _ => u32::MAX,
+-            };
+-        }
+-        let rd = w & 31;
+-        let bit = 1u32 << rd;
+-        if let Some(dest) = transfers.get_mut(i) {
+-            if *dest != 0 && live & bit == 0 {
+-                // LDR/LDUR of an eight-byte value directly into a D register.
+-                *instruction = (w & !31u32) | 0x0400_0000 | *dest;
+-                *dest = 0;
+-            }
+-        }
+-        let erasable = usage & COPY != 0 || w & 0xffff_fc00 == 0x9e66_0000;
+-        if !remove.get(i).copied().unwrap_or(true) {
+-            if erasable && rd != XZR && live & bit == 0 {
+-                if let Some(flag) = remove.get_mut(i) { *flag = true; }
+-            } else {
+-                if rd != XZR && usage & DEST != 0 { live &= !bit; }
+-                if usage & LEFT != 0 { live |= 1u32 << ((w >> 5) & 31); }
+-                if usage & RIGHT != 0 { live |= 1u32 << ((w >> 16) & 31); }
+-                if usage & DATA != 0 { live |= bit; }
+-            }
+-        }
+-        if targets.get(i).copied().unwrap_or(true) { live = u32::MAX; }
+-    }
+-}
+-
+ impl CodeBuf {
+     #[partial]
+     pub(super) fn keep_doubles(&mut self) {
+@@ -136,17 +91,7 @@
+         }
+         // Loads whose integer value is dead become floating-point loads.
+         // If the integer value is still live, preserve it and copy the bits.
+-        let mut tests = vec![0u8; self.words.len()];
+-        for patch in &self.patches {
+-            if let Some(kind) = tests.get_mut(patch.word_idx) {
+-                *kind = match patch.kind {
+-                    BranchKind::Test(_) => 1,
+-                    BranchKind::Flags(_) => 2,
+-                    _ => 0,
+-                };
+-            }
+-        }
+-        remove_dead(&mut self.words, &targets, &mut remove, &mut transfers, &tests);
++        self.remove_dead(&targets, &mut remove, &mut transfers);
+         let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
+         let mut out = Vec::with_capacity(self.words.len());
+         for (pc, &word) in self.words.iter().enumerate() {
 --- a/rattle/compiler/backend/arm64/src/emit.rt
 +++ b/rattle/compiler/backend/arm64/src/emit.rt
 @@ -1,6 +1,7 @@
@@ -988,7 +1218,22 @@
                      self.emit_vector(to, &vop)?;
                  }
                  Statement::Bulk(to, bop, args) => {
-@@ -2675,8 +2837,8 @@
+@@ -2421,8 +2583,12 @@
+                                     self.b.b_cond(Cond::Eq, albl);
+                                     self.b.bind(skip);
+                                 } else {
+-                                    self.b.load_imm(X9, key as u64);
+-                                    self.b.emit(cmp_reg(X0, X9));
++                                    if key < 4096 {
++                                        self.b.emit(cmp_imm(X0, key as u32));
++                                    } else {
++                                        self.b.load_imm(X9, key as u64);
++                                        self.b.emit(cmp_reg(X0, X9));
++                                    }
+                                     self.b.b_cond(Cond::Eq, albl);
+                                 }
+                             }
+@@ -2675,8 +2841,8 @@
  
      ctx.emit_body(&func.body, cursor)?;
      let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();

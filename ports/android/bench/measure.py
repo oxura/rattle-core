@@ -50,8 +50,8 @@ def tap(nodes, label):
     return controls()
 
 
-def elapsed(nodes, label):
-    value, = [int(s.split()[-2]) for s in nodes if re.fullmatch(label + r': \d+ us', s)]
+def elapsed(nodes, label, unit='us'):
+    value, = [int(s.split()[-2]) for s in nodes if re.fullmatch(label + r': \d+ ' + unit, s)]
     return value
 
 
@@ -140,7 +140,7 @@ def measure(component):
             if not {'200 parcels', 'Parcel 420', 'Parcel 1420'} <= refined.keys():
                 raise RuntimeError(refined)
             return dict(pss_kib=pss, indexed_pss_kib=indexed, build_us=cost,
-                        lookup_us=elapsed(result, 'Lookup'), refine_us=elapsed(refined, 'Refine'))
+                        lookup_us=elapsed(result, 'Lookup', 'ns') / 1000, refine_us=elapsed(refined, 'Refine'))
         left, _, right, _ = nodes['Find 42']
         result = tap(nodes, 'Find 42')
         if not {'2475 parcels', 'Show all', 'Parcel 42', 'Parcel 142'} <= result.keys():
@@ -208,7 +208,19 @@ if __name__ == '__main__':
     emulated = args.serial.startswith('emulator-') or any(device[p] == '1' for p in props[3:5])
     if args.require_arm64 and (emulated or device[props[2]] != 'arm64-v8a' or device[props[5]] not in ('', '0')):
         parser.error(f'expected an ARM64 test device without native translation, got {device}')
-    print(json.dumps({'device': device, 'emulator_detected': emulated,
+    # A native bridge may be installed even when this process runs directly.
+    # Check PackageManager's selection, not the device's supported ABI list.
+    abis = {}
+    for app in apps:
+        package = app.split('/')[0]
+        if package.startswith('org.oxura.rattle.'):
+            match = re.search(r'\bprimaryCpuAbi=(\S+)', shell(f'dumpsys package {package}'))
+            if not match or match[1] not in ('arm64-v8a', 'x86_64'):
+                parser.error(f'could not identify the installed ABI of {package}')
+            abis[package] = match[1]
+    if len(set(abis.values())) != 1 or (args.require_arm64 and 'arm64-v8a' not in abis.values()):
+        parser.error(f'expected matching Rattle APK architectures, got {abis}')
+    print(json.dumps({'device': device, 'emulator_detected': emulated, 'rattle_abis': abis,
                       'size': shell('wm size').strip(), 'density': shell('wm density').strip()}), flush=True)
     samples = {app: [] for app in apps}
     for i in range(args.runs):

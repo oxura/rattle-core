@@ -11,11 +11,17 @@ from tempfile import TemporaryDirectory
 from pathlib import Path
 from zipfile import ZipFile
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import apk
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('serial')
 parser.add_argument('--llvm', action='store_true', help='install the LLVM variants instead')
+parser.add_argument('--abi', choices=apk.TRIPLES, default=apk.ARM)
 parser.add_argument('--native-text', action='store_true', help='install the API 29+ text variants')
 args = parser.parse_args()
+if args.abi == apk.X64 and not args.llvm:
+    parser.error('--abi x86_64 requires --llvm')
 if not re.fullmatch(r'emulator-\d+', args.serial):
     parser.error('use a disposable emulator')
 adb = ['adb', '-s', args.serial]
@@ -33,12 +39,15 @@ def launch(package):
 
 def start(name):
     package = 'org.oxura.rattle.scene.' + name
-    suffix = '-native-llvm' if args.llvm else '-native'
-    apk = output / (name + suffix + ('-text.apk' if args.native_text else '.apk'))
-    with ZipFile(apk) as archive:
+    suffix = apk.apk_suffix(args.abi, True, args.llvm, args.native_text)
+    path = output / (name + suffix + '.apk')
+    with ZipFile(path) as archive:
+        archive.getinfo(f'lib/{args.abi}/librattle.so')
         if any(path.endswith('.dex') for path in archive.namelist()):
             raise AssertionError('unexpected DEX in NativeActivity package')
-    subprocess.run([*adb, 'install', '--no-incremental', '-r', apk], check=True, timeout=30)
+    subprocess.run([*adb, 'install', '--no-incremental', '-r', path], check=True, timeout=30)
+    if 'primaryCpuAbi=' + args.abi not in shell(f'dumpsys package {package}'):
+        raise AssertionError(f'Android did not select {args.abi} for {package}')
     shell(f'am force-stop {package}')
     launch(package)
     return package
@@ -101,21 +110,20 @@ def list_position():
 
 
 if args.native_text:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    import apk
     with TemporaryDirectory() as scratch:
         folder = Path(scratch)
         apk.OUT = folder
         name = 'text' + secrets.token_hex(6)
         app = 'org.oxura.rattle.test.' + name
         lib = folder / 'librattle.so'
-        apk.run(apk.TEXT_CC, '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared',
+        apk.run(apk.clang(args.abi, 29), '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared',
                 '-Wl,-z,defs,-z,max-page-size=16384', f'-DTEST_TAG="{name}"', '-I', apk.PORT, '-I',
                 apk.NDK_ROOT / 'sources/android/native_app_glue', apk.PORT / 'tests/text.c',
-                *apk.TEXT_FLAGS, '-lz', '-landroid', '-llog', '-o', lib)
+                *apk.text_flags(args.abi), '-lz', '-landroid', '-llog', '-o', lib)
         (folder / 'debug.p12').symlink_to(output / 'debug.p12')
-        apk.package(folder, [lib], name, app, activity=True, native_text=True)
-        apk.run(*adb, 'install', '--no-incremental', folder / f'{name}-native-text.apk')
+        apk.package(folder, [lib], name, app, activity=True, native_text=True, abi=args.abi)
+        suffix = apk.apk_suffix(args.abi, True, False, True)
+        apk.run(*adb, 'install', '--no-incremental', folder / f'{name}{suffix}.apk')
         try:
             # The probe finishes before drawing a window. Wait for its
             # unique completion record, not ActivityManager's first frame.

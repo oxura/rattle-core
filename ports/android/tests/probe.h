@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The APK's AArch64 objects, linked with the NDK's static libc for QEMU.
+// The APK's model objects linked with static Bionic, independent of the Android UI.
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -32,7 +32,7 @@ static uint64_t trace_event(uint8_t *data, uint64_t op, uint32_t token, uint32_t
             unsigned end = i + 11 + len;
             if (end > n) __builtin_trap();
             unsigned prefix = len;
-            if (len >= 6 && !memcmp(data+end-3, " us", 3)) {
+            if (len >= 6 && (!memcmp(data+end-3, " us", 3) || !memcmp(data+end-3, " ns", 3))) {
                 unsigned j = end - 3;
                 while (j > i+11 && data[j-1] >= '0' && data[j-1] <= '9') --j;
                 if (j >= i+13 && j < end-3 && !memcmp(data+j-2, ": ", 2)) prefix = j - (i+11);
@@ -40,6 +40,7 @@ static uint64_t trace_event(uint8_t *data, uint64_t op, uint32_t token, uint32_t
             fwrite(data+i, 1, 9, stdout);
             fwrite(&prefix, sizeof prefix, 1, stdout);
             fwrite(data+i+11, 1, prefix, stdout);
+            if (prefix < len) fwrite(data+end-3, 1, 3, stdout);
             i = end;
         }
         return result;

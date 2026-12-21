@@ -10,7 +10,7 @@ unsafe extern "C" {
 
 fn now() -> i64 {
     let mut ts = [0i64; 2];
-    // CLOCK_MONOTONIC, arm64 Bionic timespec.
+    // CLOCK_MONOTONIC, 64-bit Bionic timespec.
     if unsafe { clock_gettime(1, ts.as_mut_ptr()) } != 0 { return -1; }
     ts[0] * 1000000000 + ts[1]
 }
@@ -20,7 +20,7 @@ pub struct App {
     query: u8,
     indexed: bool,
     count: usize,
-    micros: i64,
+    nanos: i64,
 }
 
 impl Application for App {
@@ -34,7 +34,7 @@ impl Application for App {
             let label = Text::<12>::number("Parcel ", i, "").unwrap();
             labels.push(label.as_str());
         }
-        Self { count: labels.len(), labels, query: 0, indexed: false, micros: -1 }
+        Self { count: labels.len(), labels, query: 0, indexed: false, nanos: -1 }
     }
 
     fn update(&mut self, event: Event<u8>) -> Reply {
@@ -59,8 +59,7 @@ impl Application for App {
         // stopping the clock. The screen uses this count, not a second lookup.
         self.count = self.labels.len();
         let end = now();
-        self.micros = if start < 0 || end < start { -1 } else { (end - start) / 1000 };
-        if self.query == 0 && !building { self.micros = -1; }
+        self.nanos = if start < 0 || end < start || self.query == 0 && !building { -1 } else { end - start };
         Reply::RENDER
     }
 
@@ -75,7 +74,9 @@ impl Application for App {
             1 => "Scan",
             _ => "Refine",
         };
-        let elapsed = if self.micros >= 0 { format!("{name}: {} us", self.micros) }
+        // An indexed pair lookup can take less than one microsecond.
+        let elapsed = if self.nanos >= 0 && self.indexed && self.query == 1 { format!("{name}: {} ns", self.nanos) }
+            else if self.nanos >= 0 { format!("{name}: {} us", self.nanos / 1000) }
             else if self.indexed { String::from("Indexed") }
             else { String::from("Parcel directory") };
         ui.panel(1, ui.scaled(56), &Label(Style::Title, &title));

@@ -24,6 +24,11 @@ double mix(float a, uint64_t b, double c, int32_t d, float e, uint32_t f, double
 
 float scale(float factor, float value) { return factor * value; }
 
+// SysV extends narrow C arguments according to their declared signedness.
+int16_t narrow(int8_t a, uint8_t b, int16_t c, uint16_t d) {
+    return (a == -86 && b == 212 && c == -30042 && d == 60042) ? -31111 : 0;
+}
+
 uint64_t last(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e,
               uint64_t f, uint64_t g, uint64_t h, const uint8_t *p) {
     if (a != 1 || b != 2 || c != 3 || d != 4 || e != 5 || f != 6 || g != 7 || h != 8) return 0;

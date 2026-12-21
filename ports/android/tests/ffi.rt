@@ -10,6 +10,7 @@ unsafe extern "C" {
            j: f64, k: f32, l: f32, m: f64, n: f32, o: i64, p: i64) -> f64;
     fn last(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, p: *mut u8) -> u64;
     fn scale(factor: f32, value: f32) -> f32;
+    fn narrow(a: i8, b: u8, c: i16, d: u16) -> i16;
 }
 
 // Empty/duplicate rows, a false match across the boundary, a real match
@@ -133,6 +134,12 @@ fn transfers(mark: u8) -> bool {
 }
 
 fn comparisons(mark: u8) -> bool {
+    core::hint::spin_loop();
+    let table = u8x16::from_array([0, 1, 2, 3, mark, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    let order = u8x16::from_array([15, 4, 16, 17, 0, 14, 130, 128, 255, 9, 10, 11, 12, 1, 2, mark]);
+    if table.swizzle_dyn(order).to_array() != [15, mark, 0, 0, 0, 14, 0, 0, 0, 9, 10, 11, 12, 1, 2, 0] {
+        return false;
+    }
     let mut a = [0u8; 67];
     let b = [0u8; 67];
     for i in 1..=64 {
@@ -175,8 +182,9 @@ impl Application for App {
         let wide = unsafe { mix(0.5, 0x100000001, -0.25, -4, 5.5, 6, 7.25, -8, 9.5,
                                 10.25, 11.5, 12.5, -13.25, 14.5, 15, -16) };
         let small = unsafe { scale(0.5, -4.5) };
+        let signed = unsafe { narrow((byte as i16 - 128) as i8, byte + 170, -30000 - byte as i16, 60000 + byte as u16) };
         let pointer_ok = p == result && byte == 42 && spill == 0x10000002a && wide == 19.75 && small == -2.25
-            && labels(byte as u32) && immediates(byte) && transfers(byte) && comparisons(byte)
+            && signed == -31111 && labels(byte as u32) && immediates(byte) && transfers(byte) && comparisons(byte)
             && windows() && postings() && search(false) && search(true);
         let bits = unsafe { eight(1, 2, -3, 4, 5, 6, -0x100000002, 0x80000000000000a5) };
         // A live value with both the bottom and the top lane set.

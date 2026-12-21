@@ -2,6 +2,9 @@
 // No platform services: both native and LLVM backends can run this exact MIR.
 use inventory::{Stock, try_post};
 
+#[derive(Clone, Copy)]
+struct Row { word: u32, inverse: u32 }
+
 fn main() -> u8 {
     // A repeat can read the previous element in 16-byte chunks only
     // when the initial element already contains that many bytes.
@@ -18,6 +21,15 @@ fn main() -> u8 {
     for i in 0..11 {
         for j in 0..17 { if odd[i][j] != j as u8 + 1 { return 6; } }
     }
+    // The index scales by eight bytes but each store is only four bytes.
+    // Folding that shift into STR W would silently use the wrong stride.
+    let mut rows = [Row { word: 0, inverse: 0 }; 4];
+    for i in 0..4 {
+        let word = 0x1234_5670 + i as u32;
+        rows[i].word = word;
+        rows[i].inverse = !word;
+    }
+    if rows[1].word != 0x1234_5671 || rows[3].inverse != !0x1234_5673u32 { return 7; }
     let stock = Stock { free: 4, held: 8, sent: 10 };
     let after = try_post(stock, 3);
     if after.free != 4 || after.held != 5 || after.sent != 13 { return 1; }

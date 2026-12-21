@@ -1,12 +1,20 @@
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -27,17 +27,20 @@
+@@ -7,6 +7,7 @@
+ mod types;
+ 
+ use mir::*;
++use emit::Target;
+ use std::result::Result;
+ use std::collections::{BTreeMap, HashMap, HashSet};
+ use std::path::{Path, PathBuf};
+@@ -27,17 +28,20 @@
  
  /// Translates the program whose `main` is in that crate. If `output` is a folder, it is split among files there.
  /// Gives what it couldn't translate, which aborts or fails if it runs, or doesn't link.
 -fn ir(crate_name: &str, output: &Path, paths: &[PathBuf]) -> Result<Vec<String>, String> {
 +// Modified by rattle-lsp contributors: an opt-in Android library entry.
-+fn ir(crate_name: &str, output: &Path, paths: &[PathBuf], android: bool) -> Result<Vec<String>, String> {
++fn ir(crate_name: &str, output: &Path, paths: &[PathBuf], target: Target) -> Result<Vec<String>, String> {
      let mut crates: Vec<file::Bodies> = Vec::new();
      for path in paths {
          let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -15,62 +23,78 @@
      let program = types::Program::new(&crates);
 -    let main = ItemId::root(crate_name).child("main");
 -    if !program.functions.contains_key(&main) { return Err(format!("the crate {crate_name} has no `main`")); }
-+    let entry = if android { "rattle_entry" } else { "main" };
++    let entry = if target == Target::Darwin { "main" } else { "rattle_entry" };
 +    let main = ItemId::root(crate_name).child(entry);
 +    if !program.functions.contains_key(&main) { return Err(format!("the crate {crate_name} has no `{entry}`")); }
      let is_split = output.is_dir();
 -    let unit = emit::Unit::new(&program, is_split);
 +    let mut unit = emit::Unit::new(&program, is_split);
-+    unit.android = android;
++    unit.target = target;
      let modules = unit.compile(main, if is_split { 8 << 20 } else { usize::MAX });
      for (index, text) in modules.iter().enumerate() {
          let path = if is_split { output.join(format!("{index:03}.ll")) } else { output.into() };
-@@ -98,7 +101,7 @@
+@@ -98,7 +102,7 @@
      let mut files: Vec<PathBuf> = LIBRARY.split(',').map(|c| lib.join(format!("{c}.bodies"))).collect();
      files.push(bodies);
      let text = if keeps { PathBuf::from(format!("{}.ll", output.display())) } else { temporary.join("program.ll") };
 -    for problem in ir(&name, &text, &files)? { eprintln!("warning: {problem}"); }
-+    for problem in ir(&name, &text, &files, false)? { eprintln!("warning: {problem}"); }
++    for problem in ir(&name, &text, &files, Target::Darwin)? { eprintln!("warning: {problem}"); }
      run(std::process::Command::new("clang").args([level, "-Wno-override-module", "-mmacosx-version-min=14.4", "-Wl,-dead_strip", "-o"]).arg(&output).arg(&text).arg(lib.join("runtime.o")))?;
      if !runs { return Ok(0); }
      use std::os::unix::process::ExitStatusExt;
-@@ -122,9 +125,9 @@
+@@ -122,9 +126,15 @@
              Err(message) => { if !message.is_empty() { eprintln!("{}", message.trim_end()); } std::process::exit(1) }
          }
      }
 -    if args.get(1).map(String::as_str) == Some("ir") {
-+    if args.len() >= 5 && matches!(args[1].as_str(), "ir" | "android-ir") {
++    let target = match args.get(1).map(String::as_str) {
++        Some("ir") => Some(Target::Darwin),
++        Some("android-ir") => Some(Target::AndroidArm64),
++        Some("android-x86_64-ir") => Some(Target::AndroidX64),
++        _ => None,
++    };
++    if let Some(target) = target.filter(|_| args.len() >= 5) {
          let files: Vec<PathBuf> = args[4..].iter().map(PathBuf::from).collect();
 -        match ir(&args[2], Path::new(&args[3]), &files) {
-+        match ir(&args[2], Path::new(&args[3]), &files, args[1] == "android-ir") {
++        match ir(&args[2], Path::new(&args[3]), &files, target) {
              Ok(problems) => return problems.iter().for_each(|p| eprintln!("{p}")),
              Err(message) => { eprintln!("{message}"); std::process::exit(1) }
          }
 --- a/src/emit.rs
 +++ b/src/emit.rs
-@@ -61,6 +61,8 @@
+@@ -12,6 +12,10 @@
+ use std::fmt::Write;
+ use std::rc::Rc;
+ 
++// Modified by rattle-lsp contributors: Android library targets are LP64.
++#[derive(Clone, Copy, PartialEq)]
++pub enum Target { Darwin, AndroidArm64, AndroidX64 }
++
+ /// How a type's values are held.
+ #[derive(Clone, Copy, PartialEq, Debug)]
+ pub enum Kind { Empty, Value(T), Bytes }
+@@ -61,6 +65,7 @@
      openers: RefCell<BTreeMap<Instance, (usize, String)>>,
      /// `internal` for a program in one module, and otherwise `hidden`.
      linkage: &'static str,
-+    // Modified by rattle-lsp contributors: AArch64 Android instead of Darwin.
-+    pub android: bool,
++    pub target: Target,
  }
  
  pub const RUNTIME: &str = include_str!("runtime.c");
-@@ -151,6 +153,7 @@
+@@ -151,6 +156,7 @@
      pub fn new(program: &'a Program<'a>, is_split: bool) -> Self {
          Unit {
              declared: RefCell::default(), openers: RefCell::default(), linkage: if is_split { "hidden" } else { "internal" },
-+            android: false,
++            target: Target::Darwin,
              types: Types::new(program), instances: RefCell::default(), pending: RefCell::default(), layouts: RefCell::default(),
              intrinsics: RefCell::default(), tables: RefCell::default(), table_list: RefCell::default(), used_methods: RefCell::default(),
              used_parts: RefCell::default(), statics: RefCell::default(), static_list: RefCell::default(), locals: RefCell::default(),
-@@ -165,7 +168,11 @@
+@@ -165,7 +171,11 @@
      pub fn compile(&self, main: ItemId, most: usize) -> Vec<String> {
          let mut data = String::new();
          let main = self.function(main, Vec::new());
 -        let mut functions = vec![format!("define i8 @rattle_main() nounwind {{\n  %r = call i8 {main}()\n  ret i8 %r\n}}\n\n")];
-+        let mut functions = vec![if self.android {
++        let mut functions = vec![if self.target != Target::Darwin {
 +            format!("define hidden i64 @rattle_entry(ptr %p, i64 %op, i32 %a, i32 %b) nounwind {{\n  %r = call i64 {main}(ptr %p, i64 %op, i32 %a, i32 %b)\n  ret i64 %r\n}}\n\n")
 +        } else {
 +            format!("define i8 @rattle_main() nounwind {{\n  %r = call i8 {main}()\n  ret i8 %r\n}}\n\n")
@@ -78,12 +102,16 @@
          let mut statics_done = 0;
          loop {
              let next = self.pending.borrow_mut().pop();
-@@ -199,7 +206,8 @@
+@@ -199,7 +209,12 @@
              let mut wanted = BTreeSet::new();
              for symbol in symbols_in(text) { if let Some(line) = declared.get(symbol) { wanted.insert((symbol.to_string(), line.clone())); } }
              for symbol in defined_in(text) { wanted.retain(|w| w.0 != symbol); }
 -            let mut head = String::from("target triple = \"arm64-apple-macosx14.4.0\"\n\n");
-+            let triple = if self.android { "aarch64-unknown-linux-android26" } else { "arm64-apple-macosx14.4.0" };
++            let triple = match self.target {
++                Target::Darwin => "arm64-apple-macosx14.4.0",
++                Target::AndroidArm64 => "aarch64-unknown-linux-android26",
++                Target::AndroidX64 => "x86_64-unknown-linux-android26",
++            };
 +            let mut head = format!("target triple = \"{triple}\"\n\n");
              for (_, line) in wanted { head += &line; head.push('\n'); }
              text.insert_str(0, &(head + "\n"));
@@ -97,7 +125,82 @@
 -        let mut flags = String::from("nounwind \"frame-pointer\"=\"non-leaf\" \"target-cpu\"=\"apple-m1\"");
 +        // Modified by rattle-lsp contributors: use the NDK's baseline CPU.
 +        let mut flags = String::from("nounwind \"frame-pointer\"=\"non-leaf\"");
-+        if !self.android { flags += " \"target-cpu\"=\"apple-m1\""; }
++        if self.target == Target::Darwin { flags += " \"target-cpu\"=\"apple-m1\""; }
          if found.insistent { flags += " alwaysinline" } else if found.inline { flags += " inlinehint" }
          if found.cold { flags += " cold" }
          let table_count = self.table_list.borrow().len();
+@@ -367,8 +369,20 @@
+         })
+     }
+ 
++    // SysV promotes narrow C integers. Use the MIR type, not LLVM's
++    // signless i8/i16. Internal Rattle calls retain their original ABI.
++    fn c_extension(&self, c: C) -> &'static str {
++        match *self.unit.types.node(c) {
++            Node::Scalar(Ty::Int(IntTy::I8 | IntTy::I16)) => "signext ",
++            Node::Scalar(Ty::Int(IntTy::U8 | IntTy::U16)) => "zeroext ",
++            _ => "",
++        }
++    }
++
+     fn call(&mut self, target: Local, f: &FunctionRef, operands: &[Operand]) -> Option<()> {
+         let callee = self.callee(f)?;
++        let imported = callee.starts_with("@rattle_shim_");
++        let sysv = imported && self.unit.target == Target::AndroidX64;
+         let (result, home) = { let h = &self.held[target as usize]; (h.c, h.at.clone()) };
+         let pass = self.unit.pass(result)?;
+         let layout = self.unit.types.layout(result)?;
+@@ -384,7 +398,11 @@
+                 Pass::Empty => {}
+                 Pass::Pointer => { let at = self.in_memory(&val)?; arguments.push(format!("ptr noalias nocapture readonly {at}")); }
+                 Pass::Leaves(leaves) => {
+-                    if let V::Value(s) = &val.v { arguments.push(format!("{} {s}", leaves[0].1)); continue; }
++                    if let V::Value(s) = &val.v {
++                        let ext = if sysv { self.c_extension(val.c) } else { "" };
++                        arguments.push(format!("{} {ext}{s}", leaves[0].1));
++                        continue;
++                    }
+                     let V::Bytes(at) = &val.v else { return None };
+                     for (by, ty) in leaves.iter() {
+                         let from = self.moved(at, *by);
+@@ -395,10 +413,12 @@
+                 Pass::Words(n) => { let (ty, s) = self.words(&val, n)?; arguments.push(format!("{ty} {s}")); }
+             }
+         }
+-        let ty = Unit::result_type(&pass);
+-        if callee.starts_with("@rattle_shim_") {
+-            // C has a `bool` fill its register. Other types that cross are passed as ours are.
+-            for a in &mut arguments { if let Some(value) = a.strip_prefix("i8 ") { *a = format!("i8 zeroext {value}"); } }
++        let mut ty = Unit::result_type(&pass);
++        if imported {
++            if sysv { ty.insert_str(0, self.c_extension(result)); }
++            if self.unit.target == Target::Darwin {
++                for a in &mut arguments { if let Some(value) = a.strip_prefix("i8 ") { *a = format!("i8 zeroext {value}"); } }
++            }
+             let types: Vec<&str> = arguments.iter().map(|a| a.rsplit_once(' ').unwrap().0).collect();
+             self.unit.declared.borrow_mut().insert(callee.clone(), format!("declare {ty} {callee}({})", types.join(", ")));
+         }
+@@ -846,7 +866,13 @@
+                 let at = self.in_memory(&val)?;
+                 self.load(&at, own, 1)
+             }
+-            Intrinsic::Prefetch | Intrinsic::SpinLoop => { if let Intrinsic::SpinLoop = name { self.out.push_str("  call void asm sideeffect \"isb sy\", \"\"()\n"); } empty }
++            Intrinsic::Prefetch | Intrinsic::SpinLoop => {
++                if let Intrinsic::SpinLoop = name {
++                    let hint = if self.unit.target == Target::AndroidX64 { "pause" } else { "isb sy" };
++                    writeln!(self.out, "  call void asm sideeffect \"{hint}\", \"\"()").unwrap();
++                }
++                empty
++            }
+             Intrinsic::Offset => { let (p, n) = (self.value(&operands[0])?.0, self.value(&operands[1])?.0); of(self.ins(format!("getelementptr i8, ptr {p}, i64 {n}"))) }
+             Intrinsic::Distance => {
+                 let (a, b) = (self.value(&operands[0])?.0, self.value(&operands[1])?.0);
+@@ -1004,7 +1030,7 @@
+             }
+             VectorOp::Swizzle(None, table, indices) => {
+                 let ((table, t), (indices, u)) = (self.value(table)?, self.value(indices)?);
+-                if t.ll() == "<16 x i8>" && u.ll() == "<16 x i8>" {
++                if self.unit.target != Target::AndroidX64 && t.ll() == "<16 x i8>" && u.ll() == "<16 x i8>" {
+                     self.intrinsic("llvm.aarch64.neon.tbl1.v16i8", "<16 x i8>", &format!("<16 x i8> {table}, <16 x i8> {indices}"))
+                 } else {
+                     let mut all = String::from("poison");

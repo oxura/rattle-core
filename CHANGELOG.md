@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Build [x86-64 Android APKs](docs/platforms.md#optional-android-llvm-experiment) with `--abi x86_64 --llvm` on either Android host. Rebuild the translator with the updated patch. The benchmark now reports the installed Rattle ABI and rejects mixed architectures.
+
 - Try [native Unicode shaping](docs/platforms.md#optional-native-text) on Android API 29+ with `--native --native-text`. The default APK still uses system layout. LLVM probes now compare model output against the direct ARM64 build. The Level benchmark can reject emulators and translated runtimes with `--require-arm64`.
 
 - Compare NativeActivity builds with an [optional LLVM backend](docs/platforms.md#optional-android-llvm-experiment). The direct emitter now uses paired ARM64 vector transfers for large fixed copies and tracks register lifetimes across call-free branches. Numeric labels reuse glyphs, and the native renderer can reuse an EGL context on resume.

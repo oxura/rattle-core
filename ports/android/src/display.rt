@@ -60,7 +60,7 @@ pub struct Display {
     program: u32, viewport: u32, shift: u32, blur: u32, step: u32,
     commands: Vec<u32>, start: usize, basis: [u32; 11], need_basis: bool,
     masks: Vec<Mask>, keys: Vec<u8>, digits: [u16; 60],
-    generation: u32, x: i32, y: i32, line: i32, width: i32, height: i32,
+    generation: u32, skyline: [u16; 64], width: i32, height: i32,
     transition: Option<u32>, direction: f32,
 }
 
@@ -69,7 +69,7 @@ impl Display {
         Self { handles: [core::ptr::null_mut(); 4], program: 0, viewport: 0, shift: 0, blur: 0, step: 0,
             commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, basis: [0; 11], need_basis: true,
             masks: Vec::new(), keys: Vec::new(), digits: [0; 60],
-            generation: 0, x: 0, y: 0, line: 0, width: 0, height: 0, transition: None, direction: 1.0 }
+            generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, direction: 1.0 }
     }
     fn egl(&mut self, op: u64) -> u64 {
         unsafe { scene_gpu::rattle_entry(self.handles.as_mut_ptr() as *mut u8, op, 0, 0) }
@@ -124,9 +124,36 @@ impl Display {
         self.masks.clear();
         self.keys.clear();
         self.digits = [0; 60];
-        self.x = 0;
-        self.y = 0;
-        self.line = 0;
+        self.skyline = [0; 64];
+    }
+    // The atlas is at most 2048 px wide. A 32-pixel column holds the
+    // first free y, including each mask's transparent guard. Only misses
+    // search for space; a hit never moves or invalidates existing UVs.
+    fn place(&mut self, w: i32, rows: i32) -> Option<(i32, i32)> {
+        let span = ((w + 31) / 32) as usize;
+        let mut column = 0;
+        let mut best = self.height;
+        let mut start = 0;
+        while column as i32 * 32 + w <= self.width {
+            let mut y = 0;
+            let mut next = column + 1;
+            for i in column..column+span {
+                if self.skyline[i] as i32 >= y {
+                    y = self.skyline[i] as i32;
+                    // Starting anywhere up to this peak cannot lower y.
+                    next = i + 1;
+                }
+            }
+            if y < best {
+                best = y;
+                start = column;
+                if y == 0 { break; }
+            }
+            column = next;
+        }
+        if best + rows > self.height { return None; }
+        for i in start..start+span { self.skyline[i] = (best + rows) as u16; }
+        Some((start as i32 * 32, best))
     }
     fn seal(&mut self) {
         if self.start != 0 {
@@ -169,14 +196,13 @@ impl Display {
         if size == 0 { return None; }
         let w = (size & 65535) as i32 + 2;
         let rows = (size >> 16) as i32 + 2;
-        if self.x + w > self.width { self.x = 0; self.y += self.line; self.line = 0; }
         // Even a very long ellipsized label may occupy just a few pixels.
         // Bound the CPU index separately from GPU texture area.
         if self.keys.len() + text.len() > 65536 || self.masks.len() >= 2048 {
             self.flush()?;
             self.reset_masks();
         }
-        if self.y + rows > self.height {
+        let (x, y) = if let Some(at) = self.place(w, rows) { at } else {
             // Submit every user of the old pixels before replacing them.
             self.flush()?;
             let limit = h.px(256).clamp(512, 2048).max(rows);
@@ -184,11 +210,10 @@ impl Display {
                 self.height = (self.height * 2).min(limit).max(rows);
                 self.allocate()?;
             } else { self.reset_masks(); }
-        }
-        if unsafe { rattle_upload(h, self.commands[0], self.x, self.y) } == 0 { return None; }
-        let xy = (self.x + 1) as u32 | (((self.y + 1) as u32) << 16);
-        self.x += w;
-        self.line = self.line.max(rows);
+            self.place(w, rows)?
+        };
+        if unsafe { rattle_upload(h, self.commands[0], x, y) } == 0 { return None; }
+        let xy = (x + 1) as u32 | (((y + 1) as u32) << 16);
         let index = self.masks.len();
         let offset = self.keys.len();
         self.keys.extend_from_slice(text);
@@ -359,7 +384,10 @@ impl Display {
             };
             self.item(h, row, top, selected == row.key)?;
         }
-        for (i, text) in p.labels.iter().enumerate() {
+        let mut start = 0;
+        for (i, &end) in p.labels.iter().enumerate() {
+            let text = &p.text[start+4..end];
+            start = end;
             let y = p.list_top + (p.first as i32 + i as i32)*p.step - p.scroll;
             if y >= view || y + p.step <= 0 || text.is_empty() { continue; }
             let scale = self.row(h, y, 0, 1, 1, 1);

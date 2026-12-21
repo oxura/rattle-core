@@ -90,7 +90,9 @@ On the [ARM64 build host](#experimental-arm64-builds), install JDK 17 or newer w
 adb install -r build/android/tasks.apk
 ```
 
-These are local `arm64-v8a` test packages for API 26 or later. The package ID is `org.oxura.rattle.<name>` using the directory basename without `-android`. Use distinct names. The builder signs with a local, disposable `build/android/debug.p12` key and checks the APK signature and 16 KiB alignment. Do not distribute this key or use it to sign releases. A different key requires uninstalling the previous test package first, which removes its data.
+These local test packages target Android API 26 or later. The default ABI is `arm64-v8a`. To run without ARM translation on an x86-64 emulator, use [the optional LLVM backend](#optional-android-llvm-experiment) with `--abi x86_64`. Each APK contains one ABI.
+
+The package ID is `org.oxura.rattle.<name>` using the directory basename without `-android`. Use distinct names. The builder signs with a local, disposable `build/android/debug.p12` key and checks the APK signature and 16 KiB alignment. Do not distribute this key or use it to sign releases. A different key requires uninstalling the previous test package first, which removes its data.
 
 To write another app, copy `examples/counter.rt` to `demo.rt` and run `./ports/android/apk.py demo.rt`. Single files get `core`, `std` and `ui` automatically. For more dependencies use an `app` library in the checkout as in the [warehouse project](../examples/warehouse-android/BUILD.bazel). Only the shared Android runtime DEX is cached; changing the Rattle file always rebuilds the native library.
 
@@ -124,7 +126,7 @@ python3 ports/android/tests/native.py emulator-5554
 
 ### Optional native text
 
-For single-line scene labels on API 29+, try the [native text backend](../ports/android/text.c). Run the setup once with Bash, curl, CMake and Ninja on the Android build host. It downloads checksum-pinned sources and builds static ARM64 objects under `build/android/text`. APK builds remain offline.
+For single-line scene labels on API 29+, try the [native text backend](../ports/android/text.c). Run the setup once per ABI with Bash, curl, CMake and Ninja on the Android build host. It downloads checksum-pinned sources and builds static objects under `build/android/text` (ARM64) or `build/android/text-x86_64`. The FreeType build registers TrueType, OpenType/CFF and grayscale rendering, not legacy bitmap formats or auto-hinting. APK builds remain offline.
 
 ```sh
 ./ports/android/setup-text.sh
@@ -162,7 +164,20 @@ adb shell am start -n org.oxura.rattle.scene.pocket/android.app.NativeActivity
 
 For a given host, both backends use the same package ID, signing key and app data. Installing the LLVM APK **replaces** the direct build on the device. To exercise NativeActivity input and restoration, build `ports/android/bench/level.rt` and `ports/android/bench/catalog.rt` with `--native --llvm "$translator"`, then run `python3 ports/android/tests/native.py emulator-5554 --llvm`.
 
-With `--llvm --probe`, both the LLVM and the direct model must pass the probe under QEMU and produce identical standard output. Keep custom probes deterministic. The included probes compare event arguments, replies and returned frame or snapshot bytes, not private model memory. The catalog normalizes the variable elapsed time in its benchmark labels. This comparison covers only exercised inputs, not the Android host, GPU or all possible programs.
+To target an **x86-64 Android emulator**, rebuild the translator with the current patch. Both Android hosts and the optional native text stack support this ABI. The suffix `-x86_64` goes just before `.apk`. Installing a different ABI of the same app and host replaces the previous APK.
+
+```sh
+./ports/android/apk.py --abi x86_64 --llvm "$translator" ports/android/bench/catalog.rt --probe ports/android/tests/catalog.c
+adb install -r build/android/catalog-llvm-x86_64.apk
+
+./ports/android/setup-text.sh x86_64
+for app in level catalog; do
+  ./ports/android/apk.py --abi x86_64 --llvm "$translator" --native --native-text "ports/android/bench/$app.rt"
+done
+python3 ports/android/tests/native.py emulator-5554 --abi x86_64 --llvm --native-text
+```
+
+`--llvm --probe` compares standard output with a separate direct ARM64 build under QEMU. The LLVM model runs under QEMU for ARM64 and directly in a sandbox with static Bionic for x86-64 on a Linux x86-64 host. Both use the same sources, including any `--c-source` extensions compiled for each ABI. Keep custom probes deterministic. The included probes compare event arguments, replies and returned frame or snapshot bytes, not private model memory. The catalog normalizes the variable elapsed time in its benchmark labels. This comparison covers only exercised inputs, not the Android host, GPU or all possible programs.
 
 This path translates the original MIR, not the direct emitter's optimized assembly. The Rattle linker checks the entry and foreign calls and supplies each import's actual C symbol. The patch adds an Android entry and target triple, drops Apple CPU tuning for Android and keeps the existing Darwin mode. NDK Clang uses `-O2`; `--no-optimize` is not supported here. The [Bionic adapter](../ports/android/llvm.c) supplies the page, wait and reporting operations used by this path. Translation diagnostics fail the build rather than selecting another backend. Neither backend is verified by AnTT. Do not assume support for arbitrary operating system services, identical allocator behavior or equivalent performance on a physical device.
 
@@ -249,7 +264,7 @@ The optional [benchmarks](../ports/android/bench) use Java Views, Kotlin Views a
 
 - **Level** compares four implementations of a 0–100 slider, percentage and Reset action. Start at 25%, move into the 70s and reset. To add NativeActivity as a fifth case, install [Level without DEX](#nativeactivity-without-application-dex) and pass `--native` to `measure.py`. This mode locates the thumb, track and Reset button in RGBA8888 screenshots. Use portrait, light mode, default font scale and no overlays.
 - **Parcels** compares Rattle, Java Views and Compose. Each process builds 50,000 labels (`Parcel 1` through `Parcel 50000`). **Find 42** performs a fresh substring scan. All three implementations retain all 2,475 matches in order for scrolling. Java and Kotlin keep references to strings; Rattle keeps row IDs. `scan_us` measures selection, not construction, dispatch, layout or presentation. `scroll_p95_ms` is the 95th percentile of observed presentation intervals during a swipe. Rebuild the reference APKs before comparing: earlier versions retained only 512 matches.
-- Run `python3 ports/android/bench/measure.py emulator-5554 --index` separately to measure the Rattle catalog's **Build index**, **Find 42** and **Refine to 420** actions, including PSS before and after construction. The index is optional, discarded on recreation and never built by `--catalog`. Do not compare `lookup_us` with another app's full scan as a language speedup.
+- Run `python3 ports/android/bench/measure.py emulator-5554 --index` separately to measure the Rattle catalog's **Build index**, **Find 42** and **Refine to 420** actions, including PSS before and after construction. The index is optional, discarded on recreation and never built by `--catalog`. Rebuild the catalog before measuring: it now displays indexed lookups in nanoseconds. The runner converts them to fractional microseconds in `lookup_us`. Clock overhead matters for such short operations. Do not compare `lookup_us` with another app's full scan as a language speedup.
 
 ```sh
 bench=ports/android/bench
@@ -269,7 +284,9 @@ python3 "$bench/measure.py" "$ANDROID_SERIAL" --runs 5
 python3 "$bench/measure.py" "$ANDROID_SERIAL" --catalog --runs 3
 ```
 
-The runner rotates launch order, force-stops only these apps, checks slider and Reset results, and prints JSON samples and medians. `activity_ms` is `am start -W` TotalTime. `first_surface_ms` estimates time from a shell uptime sample to the first presented app buffer (10 ms clock granularity, includes launch overhead). PSS is a point-in-time sample after UI discovery. `move_present_ms` measures from a synthetic MOVE to the next SurfaceFlinger presentation of the app layer, not the first changed pixel or physical touch-to-photon latency. On an x86 emulator the Rattle library uses ARM translation while Kotlin runs under ART. Repeat on hardware before drawing conclusions about platform performance.
+The runner rotates launch order, force-stops only these apps, checks slider and Reset results, and prints JSON samples and medians. `activity_ms` is `am start -W` TotalTime. `first_surface_ms` estimates time from a shell uptime sample to the first presented app buffer (10 ms clock granularity, includes launch overhead). PSS is a point-in-time sample after UI discovery. `move_present_ms` measures from a synthetic MOVE to the next SurfaceFlinger presentation of the app layer, not the first changed pixel or physical touch-to-photon latency.
+
+The `rattle_abis` field reports the installed ABI selected by Android. The runner rejects mixed Rattle architectures. An x86-64 emulator can advertise an ARM bridge even when running a native x86-64 APK. Use `--abi x86_64 --llvm "$translator"` for **all** Rattle apps in that comparison. This avoids instruction translation, not virtualization or host GPU forwarding. Repeat on hardware before drawing conclusions about device performance.
 
 For hardware runs, use a dedicated, unlocked ARM64 test phone with USB debugging, a fixed refresh rate and the same installed packages and `pulse.jar`. Run `python3 ports/android/bench/measure.py "$ANDROID_SERIAL" --native --require-arm64 --runs 5`. The runner reports device properties, rejects detected emulators, non-ARM64 ABIs and native bridges, and requires a unique SurfaceFlinger buffer stream with presentation timestamps. These checks are not hardware attestation. Some Android builds restrict shell input injection or do not expose layer timings. Do not compare runs across different devices or refresh rates.
 

@@ -9,17 +9,22 @@ use std::simd::prelude::*;
 struct Posting {
     start: u32,
     end: u32,
+    last: u32,
     tail: Vec<u32>,
 }
 
 impl Posting {
-    fn new() -> Self { Self { start: 0, end: 0, tail: Vec::new() } }
+    fn new(row: u32) -> Self {
+        Self { start: row, end: row + 1, last: row, tail: Vec::new() }
+    }
 
-    // Rows arrive in order, possibly more than once for the same pair.
+    // Rows arrive in order. Keep the last ID beside the range so a
+    // repeated pair needn't fetch the end of a separate heap allocation.
     fn append(&mut self, row: u32) {
-        if self.end == 0 { self.start = row; }
-        if self.end == 0 || self.end == row { self.end = row + 1; }
-        else if row > self.end && self.tail.last() != Some(&row) { self.tail.push(row); }
+        if row == self.last { return; }
+        if row == self.end { self.end = row + 1; }
+        else { self.tail.push(row); }
+        self.last = row;
     }
 
     fn len(&self) -> usize { (self.end - self.start) as usize + self.tail.len() }
@@ -45,18 +50,22 @@ impl Pairs {
         let mut slots = Vec::with_capacity(65536);
         for _ in 0..65536 { slots.push(0); }
         let mut lists = Vec::new();
-        lists.push(Posting::new());
+        lists.push(Posting { start: 0, end: 0, last: 0, tail: Vec::new() });
         Self { slots, lists }
     }
 
     fn append(&mut self, row: u32, bytes: &[u8]) {
-        for i in 1..bytes.len() {
-            let slot = &mut self.slots[pair(bytes, i)];
+        let Some((&first, rest)) = bytes.split_first() else { return; };
+        let mut key = first as u16;
+        for &byte in rest {
+            key = (key << 8) | byte as u16;
+            let slot = &mut self.slots[key as usize];
             if *slot == 0 {
                 *slot = self.lists.len() as u32;
-                self.lists.push(Posting::new());
+                self.lists.push(Posting::new(row));
+            } else {
+                self.lists[*slot as usize].append(row);
             }
-            self.lists[*slot as usize].append(row);
         }
     }
 

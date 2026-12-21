@@ -40,6 +40,8 @@ JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *activity, void *state, 
     render(&h, "Заказ 42", 42);
     render(&h, "مرحبا بالعالم 123", 44);
     render(&h, "Hindi: नमस्ते", 40);
+    // The API 30 image uses an OpenType collection for CJK, not Roboto.
+    render(&h, "東京 42", 40);
     render(&h, "שָׁלוֹם 123 / abc", 35);
     // The same visual order with an explicit base direction and with the
     // first strong RTL character selecting the paragraph direction.
