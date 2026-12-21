@@ -8,10 +8,12 @@ mod gesture;
 mod navigation;
 pub mod controls;
 pub mod scene;
+pub mod motion;
 pub mod host;
 
 pub use state::{Preferences, Reader, Text, Writer};
 pub use screen::Screen;
+pub use gesture::{Direction, Gesture, GesturePhase, Gestures};
 pub use navigation::{Changes, Navigator};
 pub use text_list::TextList;
 
@@ -29,6 +31,12 @@ pub trait Application: Drop {
     /// Re-emit only the changed control and dependents for Reply::PATCH.
     /// Existing views can instead branch on Screen::changed_control().
     fn redraw(&self, _changed: Self::Message, ui: &mut Screen<Self::Message>) { self.view(ui); }
+
+    /// NativeActivity asks once on touch-down over an ordinary scene_action.
+    /// A tap still sends Event::Press; unclaimed axes retain scroll and Back.
+    fn gestures(&self, _message: Self::Message) -> Gestures { Gestures::None }
+    /// Return PATCH to update the action and its dependents on each sample.
+    fn gesture(&mut self, _message: Self::Message, _event: Gesture) -> Reply { Reply::QUIET }
 
     /// NativeActivity task protocol: snapshot on the UI thread, compute on
     /// an isolated worker, then deliver the newest result on the UI thread.
@@ -71,6 +79,9 @@ impl Reply {
     pub const PATCH: Self = Self { flags: 1 << 28 };
 
     pub fn save(self) -> Self { Self { flags: self.flags | (1 << 26) } }
+    /// On GesturePhase::Release, request decelerating Glide samples until
+    /// rest or interruption. Reduced motion and slow releases skip the glide.
+    pub fn inertia(self) -> Self { Self { flags: self.flags | (1 << 30) } }
     /// Start a native background job. A newer request supersedes the old result.
     pub fn run(self, id: u32) -> Self {
         assert!(id > 0 && id <= 0x00ff_ffff && self.flags & 0x00ff_ffff == 0);

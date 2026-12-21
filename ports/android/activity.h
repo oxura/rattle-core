@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "editor.h"
 
-// One instance per android_main thread. Only the prefix through `bottom` is
+// One instance per android_main thread. Only the prefix through `change` is
 // visible to Rattle. Neither the engine nor the model contains JNI handles.
 struct host {
     void *engine;
@@ -15,6 +15,7 @@ struct host {
     ANativeWindow *window;
     uint32_t width, height, dpi, font, dark, animate, now;
     int32_t left, bottom, top;
+    int32_t pointer, other, other_x, other_y, change;
     struct android_app *app;
     AChoreographer *clock;
     bool pending, dirty, failed;

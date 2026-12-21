@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A focus interval picker. Reflow keeps the same action keys and saved selection.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use ui::controls::{solid, Tile};
+use ui::scene::{Align::*, Cell, Element::*, Material, Style::*};
+
+pub struct App { minutes: u32 }
+
+impl Application for App {
+    type Message = u32;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn init() -> Self { Self { minutes: 25 } }
+    fn update(&mut self, event: Event<u32>) -> Reply {
+        if let Event::Press(minutes) = event {
+            if self.minutes != minutes {
+                self.minutes = minutes;
+                return Reply::RENDER;
+            }
+        }
+        Reply::QUIET
+    }
+    fn view(&self, ui: &mut Screen<u32>) {
+        let t = ui.theme();
+        ui.themed_page(1, t);
+        ui.measured_panel(1, &Inset(4, 12, &Text(Title, Start, t.ink, "Focus")));
+        let duration = ui::Text::<16>::number("", self.minutes, " min").unwrap();
+        let face = Material { from: 0xff123b42, to: 0xff006953, radius: 24, shadow: 0 };
+        let summary = [Cell(0, Text(Amount, Start, 0xffffffff, duration.as_str())),
+            Cell(ui.scaled(26), Text(Action, Start, 0xffb6f8d5, "Focus interval")),
+            Cell(8, ProgressTo(self.minutes * 100 / 60, 0xff87edbe, 220))];
+        ui.measured_panel(2, &Surface(face, &Inset(20, 24, &Column(10, &summary))));
+        ui.measured_panel(3, &Inset(4, 14, &Text(Body, Start, t.ink, "Choose a preset")));
+        let choices = [(5, "5 min"), (10, "10 min"), (15, "15 min"),
+            (25, "25 min"), (45, "45 min"), (60, "60 min")];
+        let labels = choices.map(|(n, text)| {
+            let selected = self.minutes == n;
+            [Cell(0, Text(Action, Center, if selected { t.on_accent } else { t.ink }, text)),
+                Cell(0, Text(Caption, Center, if selected { t.on_accent } else { t.muted },
+                    if selected { "Selected" } else if n < 20 { "Short" } else { "Deep work" }))]
+        });
+        let faces = labels.each_ref().map(|row| Column(2, row));
+        let tiles: [_; 6] = core::array::from_fn(|i| {
+            let n = choices[i].0;
+            let color = if self.minutes == n { t.accent } else { t.surface };
+            Tile { key: 10 + i as u32, message: n, content: Surface(solid(color, t.radius), &faces[i]) }
+        });
+        ui.grid(144, 12, &tiles);
+        ui.action_row(30, 25, t, "Reset interval", "Use 25 minutes");
+    }
+    fn save(&self, out: &mut Writer) { out.word(self.minutes); }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let minutes = input.word()?;
+        if matches!(minutes, 5 | 10 | 15 | 25 | 45 | 60) { Some(Self { minutes }) } else { None }
+    }
+}

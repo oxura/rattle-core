@@ -36,7 +36,7 @@ def sources(workspace, target, server, *, scalar=False):
             yield label, f'/src/{crate.root}', crate.deps
 
 
-def prepare_link(workspace, units, platform, folder, *, hosted=False, source_file=None):
+def prepare_link(workspace, units, platform, folder, *, hosted=False, source_file=None, sdk_cache=None):
     """Run the frontend and return the linker invocation and its ordered MIR inputs."""
     # The ARM64 host needs only the SDK libraries, not the x86-64 SDK tools.
     box = dev.SANDBOX + ['--ro-bind', workspace, '/src', '--ro-bind', dev.SDK / 'lib', '/sdk/lib',
@@ -69,11 +69,32 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
         for dep in deps:
             stem = dev.SDK_LIBS.get(dep, dep.name)
             flags.extend(['--interface', stem + '.rti', '--codegen-interface', stem + '.rtc'])
-        if label != main:
-            subprocess.run(box + ['/front', 'interface', *flags, '--output', name + '.rti',
-                                  '--codegen-output', name + '.rtc', path], check=True)
         bodies.append(name + '.rtb')
-        subprocess.run(box + ['/front', 'bodies', *flags, '--output', bodies[-1], path], check=True)
+
+        def compile_crate():
+            if label != main:
+                subprocess.run(box + ['/front', 'interface', *flags, '--output', name + '.rti',
+                                      '--codegen-output', name + '.rtc', path], check=True)
+            subprocess.run(box + ['/front', 'bodies', *flags, '--output', bodies[-1], path], check=True)
+
+        if sdk_cache is None or path == '/standalone.rt':
+            compile_crate()
+            continue
+        # Only the single-file Android driver opts in. Its other roots are
+        # trusted SDK crates. Include the whole source subtree (not just .rt)
+        # and exactly the interfaces and layouts presented to the compiler.
+        root = workspace / path.removeprefix('/src/')
+        sources = sorted(p for p in root.parent.rglob('*') if p.is_file())
+        inputs = list(sources)
+        for dep in deps:
+            base = dev.SDK / 'lib' if dep in dev.SDK_LIBS else folder
+            inputs.extend(base / (dep.name + ext) for ext in ('.rti', '.rtc'))
+        outputs = [] if label == main else [folder / (name + ext) for ext in ('.rti', '.rtc')]
+        key = [path, *flags, *(p.relative_to(workspace) for p in sources)]
+        with sdk_cache.compiling(folder / bodies[-1], companions=outputs, tools=[frontend],
+                                 flags=key, inputs=inputs) as needed:
+            if needed:
+                compile_crate()
     return box + ['/link', platform, main.name, 'program'], bodies
 
 

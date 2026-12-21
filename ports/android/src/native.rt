@@ -12,13 +12,23 @@ const FRAME: u64 = 3;
 const FINISH: u64 = 5;
 const PASS: u64 = 9;
 
+// Model operations, not Activity events. PAGE hands an undecided touch
+// back to the existing tap / scroll / navigation recognizer.
+const CAPTURE: u64 = 19;
+const DRAG: u64 = 20;
+const RELEASE: u64 = 21;
+const CANCEL: u64 = 22;
+const GLIDE: u64 = 23;
+const PAGE: u64 = 0xffff_ffff_0000_0000;
+
 // Prefix of struct host in activity.h. The C owner allocates engine storage
 // using SIZE, and keeps it and the aligned model alive through STOP.
 #[repr(C)]
 struct Host {
     engine: *mut Runtime, model: *mut u8, window: *mut u8,
     width: i32, height: i32, dpi: u32, font: u32, dark: u32, animate: u32, now: u32,
-    left: u32, bottom: u32,
+    left: u32, bottom: u32, top: i32,
+    pointer: i32, other: i32, other_x: i32, other_y: i32, change: i32,
 }
 
 unsafe extern "C" {
@@ -37,6 +47,12 @@ impl Host {
     fn muted(&self) -> u32 { if self.dark != 0 { 0xffbed2d5 } else { 0xff4c6270 } }
     fn model(&self, op: u64, token: u32, value: u32) -> u64 {
         unsafe { android_entry::rattle_entry(self.model, op, token, value) }
+    }
+    fn sample(&self, x: i32, y: i32) {
+        unsafe {
+            (self.model as *mut [i32; 8]).write([x, y, self.pointer, self.other_x, self.other_y,
+                self.other, self.change, self.now as i32]);
+        }
     }
     fn bytes(&self, n: usize) -> Option<&[u8]> {
         if n == 0 || n > 65536 { return None; }
@@ -79,7 +95,7 @@ struct Runtime {
     handle: Option<i32>, pull: i32, entering: Option<Spring>,
     start_x: i32, drag: i32, rebound: Option<Spring>, remainder: i32,
     editor: Option<u32>,
-    pointer: bool, pressed: u32, focused: u32, slide: Option<i32>, outside: bool,
+    pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<i32>, outside: bool,
     velocity: i32, last: u32,
 }
 
@@ -89,15 +105,16 @@ impl Runtime {
             handle: None, pull: 0, entering: None,
             start_x: 0, drag: 0, rebound: None, remainder: 0,
             editor: None,
-            active: false, persistent: false, pointer: false, pressed: 0, focused: 0, slide: None,
+            active: false, persistent: false, pointer: -1, capture: None, pressed: 0, focused: 0, slide: None,
             outside: false, velocity: 0, last: 0 }
     }
     fn top(&self) -> &Page { self.modal.as_ref().unwrap_or(&self.page) }
     fn top_mut(&mut self) -> &mut Page {
         if let Some(ref mut page) = self.modal { page } else { &mut self.page }
     }
-    fn cancel(&mut self) {
-        self.pointer = false;
+    fn cancel(&mut self, h: &Host) -> Option<()> {
+        if self.capture.is_some() { self.gesture(h, CANCEL)?; }
+        self.pointer = -1;
         self.pressed = 0;
         self.slide = None;
         self.velocity = 0;
@@ -108,6 +125,7 @@ impl Runtime {
         self.outside = false;
         self.handle = None;
         self.pull = 0;
+        Some(())
     }
     fn apply(&mut self, h: &Host, result: u64, opening: bool) -> Option<()> {
         let flags = (result >> 32) as u32;
@@ -154,6 +172,7 @@ impl Runtime {
         let dp = (((h.width - 2*h.gutter()) as u32 * 160 + h.dpi/2) / h.dpi).max(1);
         let viewport = dp | (h.font << 16) | (h.dark << 31);
         if self.viewport != viewport {
+            self.cancel(h)?;
             let n = if self.viewport == 0 {
                 // The initial snapshot stays in model scratch until OPEN.
                 self.initial as u32
@@ -162,7 +181,6 @@ impl Runtime {
                 if n == 0 { return None; }
                 n
             };
-            self.cancel();
             self.apply(h, h.model(0, viewport, n), true)?;
             if self.viewport == 0 {
                 self.page.scroll = (self.initial >> 32) as i32;
@@ -201,7 +219,7 @@ impl Runtime {
         self.apply(h, result, false)
     }
     fn back(&mut self, h: &Host) -> Option<u64> {
-        self.cancel();
+        self.cancel(h)?;
         let Some(i) = self.top().back else { return Some(FINISH); };
         self.action(h, i, 0)?;
         Some(FRAME)
@@ -220,13 +238,45 @@ impl Runtime {
         page.scroll = next;
         if next == 0 || next == page.limit(h) { self.velocity = 0; }
     }
+    fn gesture(&mut self, h: &Host, op: u64) -> Option<bool> {
+        let page = self.top();
+        let row = &page.rows[self.capture?];
+        let key = row.key;
+        let id = page.id;
+        let layer = page.layer;
+        let result = h.model(op, row.token, if op == GLIDE { h.now } else { h.animate });
+        if result == PAGE {
+            self.capture = None;
+            return Some(false);
+        }
+        let flags = (result >> 32) as u32;
+        if op != DRAG || flags & (1 << 31) != 0 {
+            self.pointer = -1;
+            if flags & (1 << 30) == 0 { self.capture = None; }
+        }
+        if self.pointer < 0 || flags & (1 << 25) == 0 { self.pressed = 0; }
+        self.apply(h, result, false)?;
+        // Patches preserve row indices, but a full render can reorder rows
+        // or replace the page. Never deliver a tail to a different action.
+        if self.capture.is_some() && flags & ((1 << 25) | (1 << 28)) == 0 {
+            let next = self.top();
+            self.capture = if id == next.id && layer == next.layer {
+                next.rows.iter().position(|r| r.kind == 33 && r.key == key)
+            } else { None };
+            if self.capture.is_none() {
+                self.pointer = -1;
+                h.model(CANCEL, 0, 0);
+            }
+        }
+        Some(true)
+    }
     fn touch(&mut self, h: &Host, op: u64, x: i32, y: i32) -> Option<u64> {
         if op == 10 {
             let pull = self.pull;
             let drag = self.drag;
-            self.cancel();
+            self.cancel(h)?;
             self.display.interrupt();
-            self.pointer = true;
+            self.pointer = h.pointer;
             self.start_x = x - drag;
             self.focused = 0;
             let page = self.top();
@@ -239,18 +289,32 @@ impl Runtime {
                 return Some(OK);
             }
             if let Some(i) = page.hit(h, x, y) {
-                let slider = page.rows[i].kind == 42;
-                self.pressed = page.rows[i].key;
-                if slider { self.slide = Some(x); return Some(FRAME); }
+                let row = &page.rows[i];
+                let kind = row.kind;
+                let token = row.token;
+                self.pressed = row.key;
+                if kind == 42 { self.slide = Some(x); return Some(FRAME); }
+                if kind == 33 {
+                    h.sample(x, y);
+                    if h.model(CAPTURE, token, h.dpi) != 0 { self.capture = Some(i); }
+                }
             }
             self.outside = outside;
-        } else if !self.pointer { return Some(OK); }
+        } else if self.pointer < 0 { return Some(OK); }
+        else if self.capture.is_some() {
+            h.sample(x, y);
+            if self.gesture(h, if op == 12 { RELEASE } else { DRAG })? { return Some(FRAME); }
+        }
+        if h.other >= 0 || h.pointer != self.pointer {
+            self.cancel(h)?;
+            return Some(FRAME);
+        }
         if let Some(start) = self.handle {
             self.pull = (y - start).clamp(0, self.top().view(h));
             if op == 12 {
                 if self.pull >= h.px(48) { return self.back(h); }
                 let rest = self.pull;
-                self.cancel();
+                self.cancel(h)?;
                 if rest > 0 && h.animate != 0 {
                     self.pull = rest;
                     self.entering = Some(Spring::new(h.now, rest, 0));
@@ -261,7 +325,7 @@ impl Runtime {
         if self.slide.is_some() {
             if op == 12 {
                 self.slider(h, x)?;
-                self.cancel();
+                self.cancel(h)?;
             } else { self.slide = Some(x); }
             return Some(FRAME);
         }
@@ -286,7 +350,7 @@ impl Runtime {
             4 if self.top().back.is_some() => {
                 let i = self.top().back?;
                 self.action(h, i, 0)?;
-                self.cancel();
+                self.cancel(h)?;
                 return Some(FRAME);
             }
             5 => {
@@ -298,7 +362,7 @@ impl Runtime {
             _ => {}
         }
         if op == 12 {
-            self.pointer = false;
+            self.pointer = -1;
             self.pressed = 0;
             if self.drag > 0 { self.rebound = Some(Spring::new(h.now, self.drag, 0)); }
         }
@@ -307,7 +371,7 @@ impl Runtime {
     fn key(&mut self, h: &Host, key: u32, action: u32) -> Option<u64> {
         if !matches!(key, 4 | 19..=23 | 61 | 62 | 66 | 92 | 93 | 111 | 122 | 123) { return Some(PASS); }
         if action != 0 { return Some(OK); }
-        self.cancel();
+        self.cancel(h)?;
         if key == 4 || key == 111 { return self.back(h); }
         if matches!(key, 92 | 93 | 122 | 123) {
             let step = self.top().view(h);
@@ -346,6 +410,7 @@ impl Runtime {
     }
     fn frame(&mut self, h: &Host) -> Option<u64> {
         if !self.active || !self.display.live() || h.width <= 0 || h.height <= 0 { return Some(OK); }
+        if self.pointer < 0 && self.capture.is_some() { self.gesture(h, GLIDE)?; }
         if let Some(x) = self.slide { self.slider(h, x)?; }
         if self.velocity != 0 {
             let elapsed = (h.now.wrapping_sub(self.last) as i32).clamp(0, 40);
@@ -372,7 +437,8 @@ impl Runtime {
             self.display.open(h)?;
             if self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull, self.drag)? != 1 { return None; }
         } else if status != 1 { return None; }
-        Some(if self.display.animating() || self.velocity != 0 || self.entering.is_some() || self.rebound.is_some() { FRAME } else { OK })
+        Some(if self.display.animating() || self.velocity != 0 || self.entering.is_some() || self.rebound.is_some()
+            || self.pointer < 0 && self.capture.is_some() { FRAME } else { OK })
     }
     fn event(&mut self, h: &Host, op: u64, a: u32, b: u32) -> Option<u64> {
         match op {
@@ -390,19 +456,21 @@ impl Runtime {
                 // immediately; subsequent changes use the normal vsync gate.
                 return if opening { self.frame(h) } else { Some(FRAME) };
             }
-            3 => { self.cancel(); self.display.detach(); }
+            3 => { self.cancel(h)?; self.display.detach(); }
             4 => {
                 self.active = true;
                 if self.display.live() { return Some(FRAME); }
             }
-            5 => { self.active = false; self.cancel(); }
+            5 => { self.active = false; self.cancel(h)?; }
             6 => return self.frame(h),
             7 if self.viewport != 0 => { h.save(false, self.page.scroll)?; }
             9 if self.active && self.display.live() => return self.key(h, a, b),
             10..=12 if self.active && self.display.live() => return self.touch(h, op, a as i32, b as i32),
-            13 => { self.cancel(); if self.display.live() { return Some(FRAME); } }
+            13 => { self.cancel(h)?; if self.display.live() { return Some(FRAME); } }
             14 if !self.display.live() => self.display.close(),
             16 => {
+                // COMPLETED owns scratch and cancels the model preview itself.
+                if self.capture.take().is_some() { self.cancel(h)?; }
                 self.apply(h, h.model(18, a, b), false)?;
                 return Some(FRAME);
             }

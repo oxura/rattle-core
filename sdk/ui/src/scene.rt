@@ -289,6 +289,87 @@ impl<'a, M: Copy> Screen<'a, M> {
     /// Reserve line space for the system font size. Never shrink the touch target.
     pub fn scaled(&self, dp: u32) -> u32 { (dp * ((self.viewport >> 16) & 32767).max(100) + 99) / 100 }
 
+    /// Preferred height in dp for a scene at a given width. Text reserves
+    /// one scaled line box; Android still shapes and ellipsizes the glyphs.
+    pub fn measure(&self, width: u32, root: &Element) -> u32 {
+        self.preferred(width.min(65535), root, 0).max(1)
+    }
+
+    #[inline(never)]
+    fn preferred(&self, width: u32, root: &Element, depth: u32) -> u32 {
+        assert!(depth <= 16);
+        let next = depth + 1;
+        let h = match root {
+            Element::Label(style, _) | Element::Text(style, ..) => self.scaled(match style {
+                Style::Title | Style::InverseTitle => 42,
+                Style::Body | Style::InverseBody => 28,
+                Style::Note | Style::InverseNote => 22,
+                Style::Action => 24,
+                Style::Amount => 54,
+                Style::Caption => 18,
+            }),
+            Element::Space => 0,
+            Element::Icon(..) => 24,
+            Element::Image(..) => width,
+            Element::Progress(_) | Element::ProgressTo(..) => 8,
+            Element::Surface(_, child) => self.preferred(width, child, next),
+            Element::Inset(dx, dy, child) => {
+                let inner = width.saturating_sub((*dx).min(65535) * 2);
+                self.preferred(inner, child, next) + (*dy).min(65535) * 2
+            }
+            Element::Column(gap, cells) => {
+                // Flexible cells share equally, even with mixed text styles.
+                let mut fixed = 0;
+                let mut count = 0;
+                let mut tallest = 0;
+                for (i, cell) in cells.iter().enumerate() {
+                    if i != 0 { fixed += (*gap).min(65535); }
+                    if cell.0 == 0 {
+                        tallest = tallest.max(self.preferred(width, &cell.1, next));
+                        count += 1;
+                    } else { fixed += cell.0.min(65535); }
+                    if fixed >= 65535 || count > 65535 { return 65535; }
+                }
+                fixed + tallest * count
+            }
+            Element::Flow(f) if f.vertical => {
+                // An unconstrained column needs one run. Fixed bases never grow.
+                let mut fixed = 0;
+                let mut weight = 0;
+                let mut per_unit = 0;
+                for (i, item) in f.items.iter().enumerate() {
+                    if i != 0 { fixed += f.gap as u32; }
+                    fixed += item.0 as u32;
+                    let grow = item.1 as u32;
+                    if grow > 0 {
+                        let w = if item.2 == 0 { width } else { width.min(item.2 as u32) };
+                        let need = self.preferred(w, &item.3, next).saturating_sub(item.0 as u32);
+                        per_unit = per_unit.max((need + grow - 1) / grow);
+                        weight += grow;
+                    }
+                }
+                fixed.saturating_add(weight.saturating_mul(per_unit))
+            }
+            Element::Row(..) | Element::Stack(_) | Element::Flow(_) => {
+                // Use the placement cursor for exact column widths and line breaks.
+                let mut path = Cursor::new(Rect { x: 0, y: 0, w: width, h: 65535 }, root);
+                let mut bottom = 0;
+                while let Some(child) = path.next() {
+                    let h = if child.rect.h == 65535 { self.preferred(child.rect.w, child.node, next) }
+                        else { child.rect.h };
+                    let top = if path.line_size == 65535 { 0 } else { path.cross };
+                    bottom = bottom.max(top + h);
+                }
+                bottom
+            }
+        };
+        h.min(65535)
+    }
+
+    pub fn measured_panel(&mut self, key: u32, root: &Element) {
+        self.panel(key, self.measure(self.width(), root), root);
+    }
+
     pub(crate) fn cell(&mut self, index: u32, count: u32, height: u32, root: &Element) {
         assert!(height > 0 && height <= 65535 && index < count && count <= 128);
         let w = self.width() / count;

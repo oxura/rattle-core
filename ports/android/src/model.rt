@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+//! In a split debug build the model is a separate object in the same DSO.
+#![dialect(Rust)]
+mod heap;
+
+unsafe extern "C" {
+    fn rattle_model(buffer: *mut u8, operation: u64, token: u32, value: u32) -> u64;
+}
+
+pub unsafe fn rattle_entry(buffer: *mut u8, operation: u64, token: u32, value: u32) -> u64 {
+    unsafe { rattle_model(buffer, operation, token, value) }
+}

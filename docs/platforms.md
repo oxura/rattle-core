@@ -151,6 +151,15 @@ These two scene APIs require `--native` and work with GLES or Vulkan:
 - One `Element::ProgressTo(percent, argb, duration_ms)` per native row animates fill and color on the frame clock. Keep the row key stable. Retargeting starts from the displayed value. Turning off system animations skips interpolation.
 - To persist small settings, call `Preferences::save` and `Preferences::read` inside your versioned snapshot. `set` returns false on overflow. Limits: 128 entries, nonempty keys up to 128 bytes, values up to 16 KiB and a 32 KiB total entry budget including length words. This is private app state, not encrypted secret storage.
 
+#### Responsive scenes, motion and touch
+
+Build the [interval picker](../ports/android/bench/grid.rt), [boarding pass](../ports/android/bench/motion.rt) and [two-finger canvas](../ports/android/bench/gestures.rt) with `ports/android/apk.py --native ports/android/bench/grid.rt` (substitute the file name). For the project CLI use the example as `main.rt`.
+
+- `ui.grid(min_width, gap, &tiles)` accepts `ui::controls::Tile { key, message, content }`. Use distinct keys. Width and system font size determine the column count; the tallest cell sets row height. The last row fills the available space. Return `Reply::RENDER` when a grid changes, not a single-cell patch. `ui.action_row` combines a title, secondary line and disclosure icon.
+- `ui.measure(width, &element)` returns a preferred height in dp. `ui.measured_panel` uses it at screen width. Text reserves one scaled line box per element; this is not a glyph-width or paragraph-wrapping API. Use explicit spans for custom artwork. Images default to a square. Column children with a zero span share space equally.
+- `ui.animated_panel(key, slot_height, target, millis, &element)` animates a passive subtree. `ui::motion::Motion` specifies position and dimensions in dp relative to the slot, centered scale in percent and per-paint opacity (0–255). The host transforms the drawing, not layout or touch targets. Changing the target mid-flight starts from the current pose. The first frame, zero duration and disabled animations snap to the target.
+- Opt a `scene_action` into `Gestures::Horizontal`, `Vertical` or `PanZoom` in `Application::gestures`. In `gesture`, use `dx` and `dy` as **totals** from touch-down in dp, `scale` as a ratio, and `vx` and `vy` in dp/s. Preview on `Drag`, revert on `Cancel`, commit on `Release`. A single-finger release can report a `swipe`. Request optional `Glide` events with `Reply::PATCH.inertia()`; a new touch interrupts them. Provide a tap or keyboard alternative. These gesture and motion APIs target NativeActivity, not the widget host.
+
 ### Background jobs
 
 [Parcel search](../ports/android/bench/dispatch.rt) builds and filters 50,000 labels off the Activity's input thread. `Reply::RENDER.run(id)` requests a job (nonzero 24-bit ID, incompatible with `clear`). `request` writes a snapshot on the app looper. Static `work` reads it on a dedicated thread without access to the model, writes the result, then `completed` runs on the looper and returns a normal render or quiet reply. Consume the entire input in each callback. Request and result each have a 32 KiB limit; invalid payloads fail the transaction.
@@ -315,6 +324,20 @@ Run the native objects under QEMU with `qemu-aarch64-static` installed:
 These checks exercise the application and SDK, not Android views. To test process death, install `tasks.apk` on an unlocked, disposable emulator with a hardware keyboard and run `python3 ports/android/tests/restore.py emulator-5554` using its `adb` serial. This restarts the checklist, kills the background process and checks the restored task, input label and unsubmitted draft.
 
 On Android, add two tasks, mark one complete, hide completed tasks, type a draft and rotate. The filter, pending task and draft should survive. Show and clear completed tasks; the pending task must remain. In the warehouse, ship 3 from the initial 8 held and 10 shipped. Expect 5 held and 13 shipped. Try 6 next: the totals and log must not change. Rotate and reset the batch.
+
+### Compare Android build times
+
+With JDK 17, Gradle 8.11, `ANDROID_HOME` and the SDKs below, populate the Gradle dependency cache once. Run from the checkout root on a local filesystem that supports inotify:
+
+```sh
+gradle -p ports/android/bench :javaViews:assembleDebug :views:assembleDebug :compose:assembleDebug \
+  :javaViews:assembleRelease :views:assembleRelease :compose:assembleRelease
+python3 ports/android/bench/builds.py
+python3 ports/android/bench/builds.py --watch
+python3 ports/android/bench/builds.py --release
+```
+
+The benchmark copies the Level sources to a temporary directory. Each sample edits the same visible action and measures wall time through completion of a signed APK. Initial compilation and one warm-up edit are excluded. The runner rejects unchanged native/DEX payloads and independently checks each signature outside the timed region. Gradle runs offline with a daemon and configuration cache. Debug is the default. `--watch` pairs the foreground Rattle builder with Gradle continuous mode and zero quiet period. `--release` tests optimized builds instead, using an ephemeral Rattle signing key and the reference projects' R8 and test signing configuration. None of these tests measure installation, startup, clean CI builds or raw language speed.
 
 ### Compare Android runtimes
 

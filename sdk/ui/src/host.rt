@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Wire format private to the SDK and its host. Session bytes are never a snapshot.
 use crate::{Application, Event, Reader, Reply, Screen, Writer};
-use crate::gesture::Gesture;
+use crate::gesture::{Capture, Delivery, GesturePhase, Gestures, Sample, Touch};
 use crate::screen::{Bindings, CHANGE, DATE, PRESS, SLIDE, SUBMIT, TOGGLE};
 
 const OPEN: u64 = 0;
@@ -13,6 +13,14 @@ const LIST_ROWS: u64 = 15;
 const REQUEST: u64 = 16;
 const WORK: u64 = 17;
 const COMPLETED: u64 = 18;
+const CAPTURE: u64 = 19;
+const DRAG: u64 = 20;
+const RELEASE: u64 = 21;
+const CANCEL: u64 = 22;
+const GLIDE: u64 = 23;
+const PAGE: u64 = 0xffff_ffff_0000_0000;
+const INERTIA: u32 = 1 << 30;
+const CANCELLED: u32 = 1 << 31;
 const PAYLOAD: usize = 32768;
 const SCRATCH: usize = 65536;
 const SESSION: usize = 16384;
@@ -25,7 +33,8 @@ struct Session<A: Application> {
     app: A,
     bindings: Bindings<A::Message>,
     viewport: u32,
-    gesture: Gesture,
+    gesture: Touch,
+    capture: Option<(A::Message, Capture)>,
 }
 
 fn load<A: Application>(bytes: &[u8]) -> Option<A> {
@@ -47,7 +56,7 @@ unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapsh
         flags = RESET_DRAFTS;
         A::init()
     };
-    unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport, gesture: Gesture::new() }); }
+    unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport, gesture: Touch::new(), capture: None }); }
     flags
 }
 
@@ -116,12 +125,73 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         if op == STORE { session.app.store(&mut out); } else { session.app.save(&mut out); }
         return if out.failed { 0 } else { out.used as u64 };
     }
+    if op == CAPTURE {
+        let Some(binding) = session.bindings.lookup(token) else { return 0; };
+        if binding.kind != PRESS || value == 0 || session.capture.is_some() { return 0; }
+        let mode = session.app.gestures(binding.message);
+        if matches!(mode, Gestures::None) { return 0; }
+        let drag = Capture::new(binding.key, mode, Sample::read(bytes), value);
+        session.capture = Some((binding.message, drag));
+        return 1;
+    }
     let mut patch = None;
-    if op == COMPLETED {
+    if (DRAG..=GLIDE).contains(&op) {
+        // PATCH refreshes tokens. Validate the *current* token and key, but
+        // keep sending the message that originally won this touch stream.
+        let Some((message, drag)) = session.capture.as_mut() else { return 0; };
+        if op == CANCEL && token == 0 {
+            // A full render deliberately removed the initiating action.
+            session.capture = None;
+            return (Reply::QUIET.flags as u64) << 32;
+        }
+        let Some(binding) = session.bindings.lookup(token) else { return 0; };
+        if binding.kind != PRESS || binding.key != drag.key { return 0; }
+        let delivery = if op == CANCEL { Delivery::Cancel }
+        else if op == GLIDE {
+            if matches!(drag.event.phase, GesturePhase::Drag) { return 0; }
+            drag.glide(value);
+            Delivery::Send
+        } else {
+            if !matches!(drag.event.phase, GesturePhase::Drag) { return 0; }
+            drag.step(Sample::read(bytes), op == RELEASE)
+        };
+        match delivery {
+            Delivery::Page => { session.capture = None; return PAGE; }
+            Delivery::Pending => return (Reply::QUIET.flags as u64) << 32,
+            Delivery::Cancel => {
+                if !drag.active || !matches!(drag.event.phase, GesturePhase::Drag) {
+                    session.capture = None;
+                    return ((CANCELLED | Reply::QUIET.flags) as u64) << 32;
+                }
+                drag.event.phase = GesturePhase::Cancel;
+                flags = CANCELLED;
+            }
+            Delivery::Send => {}
+        }
+        let reply = session.app.gesture(*message, drag.event);
+        flags |= reply.flags & !INERTIA;
+        if flags & Reply::PATCH.flags != 0 { patch = Some(binding); }
+        if flags & CANCELLED != 0 { session.capture = None; }
+        else if op == RELEASE || op == GLIDE {
+            if drag.moving() && (op == GLIDE || value != 0 && reply.flags & INERTIA != 0) {
+                flags |= INERTIA;
+            } else { session.capture = None; }
+        }
+    } else if op == COMPLETED {
         if n > PAYLOAD { return 0; }
+        // The worker result already occupies scratch. Cancel the preview in
+        // place and paint once after both callbacks, without copying the result.
+        let mut repaint = false;
+        if let Some((message, mut drag)) = session.capture.take() {
+            if drag.active && matches!(drag.event.phase, GesturePhase::Drag) {
+                drag.event.phase = GesturePhase::Cancel;
+                repaint = session.app.gesture(message, drag.event).flags & Reply::QUIET.flags == 0;
+            }
+        }
         let mut result = Reader { rest: &bytes[..n] };
         flags = session.app.completed(token, &mut result).flags;
         if !result.rest.is_empty() || flags & (1 << 28) != 0 { return 0; }
+        if repaint { flags &= !(Reply::QUIET.flags | Reply::BODY.flags); }
     } else if op != OPEN {
         let Some(binding) = session.bindings.lookup(token) else { return 0; };
         if op != binding.kind && !(op == SUBMIT && binding.kind == CHANGE) { return 0; }

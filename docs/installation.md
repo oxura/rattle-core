@@ -86,7 +86,7 @@ The default ABI is `arm64-v8a`. Use `--abi x86_64` for the emulator. Both `build
 `rattle.toml` sets `name`, `package`, `version_code` and `version_name`. Replace `com.example.my_app` with your own application ID before distribution. Increase the integer version code with each release. The debug ID adds `.debug` so test data and the SDK's disposable debug key stay separate from release installs.
 
 - `build/my-app-arm64-v8a-debug.apk` is signed for development.
-- `build/my-app-arm64-v8a-release-unsigned.apk` is aligned but **not installable** until signed. `--release` never selects the debug key. Both modes use optimized, stripped native code.
+- `build/my-app-arm64-v8a-release-unsigned.apk` is aligned but **not installable** until signed. `--release` never selects the debug key. Release builds optimize the model together with the host. Debug builds optimize the host separately and skip model optimization for shorter rebuilds. Measure runtime performance with release builds.
 - To produce `build/my-app-arm64-v8a-release.apk`, use your own keystore outside the project. Supply `RATTLE_STORE_PASSWORD` through the environment and, if different, `RATTLE_KEY_PASSWORD`. Do not put passwords in `rattle.toml`, shell history or source control.
 
 ```sh
@@ -97,7 +97,11 @@ The builder verifies signed APKs, checks 16 KiB alignment and prints a SHA-256 d
 
 ### Rebuilding an app
 
-`run android` and `build apk` always run the Rattle frontend. If its compiled bodies, their order, the target and the code generators match, the builder can reuse the native app object. The Android host is cached separately per translation unit using Clang's preprocessed input. Changing a shared header invalidates the affected objects. Linking the shared library, packaging images and checking signatures still run on every build.
+Run `rattle build apk --watch` for a signed debug APK after each save, or `rattle run android --watch` to install and relaunch it as well. Save `main.rt`, `rattle.toml` or a file in the `--images` directory. A compilation error leaves the last good APK in place. Stop with Ctrl-C. Restart the command after changing the SDK, toolchain or external inputs. Watch uses Linux inotify, not a polling loop or a background service.
+
+This is **not hot reload**. `run` replaces the APK and starts a new process. Only state your app persists survives. A foreground JDK 17+ helper uses Android Build Tools' `apksig` to sign and verify debug APKs. It reads the local debug key, never the release key. It runs on the build machine, not in the app. Release signing still uses `apksigner` directly.
+
+`run android` and `build apk` always type-check the application. SDK crates reuse checked interfaces, layouts and bodies when their sources, dependency interfaces and compiler match. In debug builds the model and the renderer are separate objects in the same library. Editing a label does not regenerate the host. The builder also caches Clang objects by preprocessed input and reuses the GLES resource package. Native linking, image packaging and signature checks for signed builds still run.
 
 Use `--no-cache` on either command to bypass native object reads and writes. The SDK's private `build/android/objects/` directory contains compiled code from the last build of each configuration. Remove it between builds to clear the cache. Keep the SDK user-writable and private: the checksums detect accidental corruption, not tampering by someone with write access to your tools.
 

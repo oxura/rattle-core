@@ -25,6 +25,13 @@ pub fn solid(color: u32, radius: u16) -> Material {
 pub enum Button { Primary, Secondary, Destructive, Cancel }
 pub enum Overlay { Sheet, Dialog }
 
+/// Each tile has a stable key and a typed action, independent of grid position.
+pub struct Tile<'a, M: Copy> {
+    pub key: u32,
+    pub message: M,
+    pub content: Element<'a>,
+}
+
 impl<'a, M: Copy> Screen<'a, M> {
     pub fn dark(&self) -> bool { self.viewport >> 31 != 0 }
 
@@ -55,6 +62,38 @@ impl<'a, M: Copy> Screen<'a, M> {
     pub fn card(&mut self, key: u32, msg: M, t: Theme, height: u32, content: &Element) {
         self.scene_action(key, msg, false, height.max(48) + t.gap,
             &Inset(0, t.gap / 2, &Surface(solid(t.surface, t.radius), &Inset(16, 0, content))));
+    }
+
+    /// Each row takes its tallest tile's height; a partial final row fills the width.
+    /// Re-render the grid as a unit when any item can change size.
+    pub fn grid(&mut self, min_width: u32, gap: u32, tiles: &[Tile<M>]) {
+        assert!(min_width > 0 && min_width <= 65535 && gap <= 65535 && tiles.len() <= 128);
+        let columns = (self.width() / self.scaled(min_width).max(48)).max(1) as usize;
+        let mut start = 0;
+        while start < tiles.len() {
+            let end = (start + columns).min(tiles.len());
+            let row = &tiles[start..end];
+            let count = row.len() as u32;
+            let width = self.width() / count;
+            let inset = (gap / 2).min(width.saturating_sub(1) / 2);
+            let mut height = 48;
+            for tile in row {
+                height = height.max(self.measure(width - 2 * inset, &tile.content));
+            }
+            for (i, tile) in row.iter().enumerate() {
+                self.control(33, tile.key, "", PRESS, tile.message);
+                self.cell(i as u32, count, (height + 2 * inset).min(65535),
+                    &Inset(inset, inset, &tile.content));
+            }
+            start = end;
+        }
+    }
+
+    pub fn action_row(&mut self, key: u32, msg: M, t: Theme, label: &str, detail: &str) {
+        let lines = [Cell(0, Text(Action, Start, t.ink, label)), Cell(0, Text(Note, Start, t.muted, detail))];
+        let row = [Cell(0, Column(2, &lines)), Cell(24, Icon(Symbol::Next, t.accent))];
+        let content = Row(8, &row);
+        self.card(key, msg, t, self.measure(self.width().saturating_sub(32), &content) + 20, &content);
     }
 
     pub fn action_button(&mut self, key: u32, msg: M, t: Theme, kind: Button, label: &str) {

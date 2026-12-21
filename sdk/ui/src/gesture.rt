@@ -1,10 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Single-pointer recognizer. Coordinates, slop and velocity use physical pixels.
-//! The host owns pointer IDs, hit testing, accessibility and frame scheduling.
+//! The original page recognizer uses physical pixels on both hosts. Native
+//! actions can additionally claim a stream and receive density-independent events.
+use crate::Reader;
+
+#[derive(Clone, Copy)]
+pub enum Gestures {
+    None,
+    /// Claim horizontal movement, leaving vertical movement to the page.
+    Horizontal,
+    /// Claim vertical movement, leaving horizontal movement to navigation.
+    Vertical,
+    /// One-finger free drag or two-finger centroid pan and pinch.
+    PanZoom,
+}
+
+#[derive(Clone, Copy)]
+pub enum Direction { Left, Right, Up, Down }
+
+#[derive(Clone, Copy)]
+pub enum GesturePhase {
+    Drag,
+    /// Commit here, even if requesting inertia: Glide may never run.
+    Release,
+    /// Discard a Drag preview. No Release follows a cancellation.
+    Cancel,
+    /// An optional post-release displacement. A new input stops it in place.
+    Glide,
+}
+
+#[derive(Clone, Copy)]
+pub struct Gesture {
+    pub phase: GesturePhase,
+    /// Total translation in dp since touch-down, positive right and down.
+    /// Glide continues the same totals; do not sum consecutive samples.
+    pub dx: f32, pub dy: f32,
+    /// Signed velocity in dp per second.
+    pub vx: f32, pub vy: f32,
+    /// Cumulative finger separation ratio, initially 1.0.
+    pub scale: f32,
+    /// Contacts in the sample, before any lift.
+    pub fingers: u32,
+    /// Only on Release of a directional single-finger drag.
+    pub swipe: Option<Direction>,
+}
+
 #[derive(Clone, Copy)]
 enum Phase { Idle, Press, Scroll, Swipe }
 
-pub(crate) struct Gesture {
+pub(crate) struct Touch {
     phase: Phase,
     x: i32,
     y: i32,
@@ -15,7 +58,7 @@ pub(crate) struct Gesture {
 
 fn command(kind: u64, value: i32) -> u64 { (kind << 32) | value as u32 as u64 }
 
-impl Gesture {
+impl Touch {
     pub fn new() -> Self { Self { phase: Phase::Idle, x: 0, y: 0, last_y: 0, time: 0, speed: 0 } }
 
     pub fn step(&mut self, op: u64, x: i32, y: i32, time: u32, slop: u32) -> u64 {
@@ -60,5 +103,177 @@ impl Gesture {
             Phase::Swipe => command(5, 0),
             _ => 0,
         }
+    }
+}
+
+// Host sample: x, y, ID, second x, second y, second ID (-1 if absent),
+// change (1 added, 2 lifting, always in the second slot), milliseconds.
+pub(crate) struct Sample {
+    x: i32, y: i32, id: i32, x2: i32, y2: i32, other: i32, change: u32, now: u32,
+}
+
+impl Sample {
+    pub fn read(bytes: &[u8]) -> Self {
+        let mut r = Reader { rest: bytes };
+        Self { x: r.word().unwrap() as i32, y: r.word().unwrap() as i32, id: r.word().unwrap() as i32,
+            x2: r.word().unwrap() as i32, y2: r.word().unwrap() as i32, other: r.word().unwrap() as i32,
+            change: r.word().unwrap(), now: r.word().unwrap() }
+    }
+
+    fn span(&self) -> f32 {
+        let dx = (self.x as i64 - self.x2 as i64).abs() as f32;
+        let dy = (self.y as i64 - self.y2 as i64).abs() as f32;
+        let square = dx * dx + dy * dy;
+        let mut d = if dx > dy { dx } else { dy };
+        // The larger component is within sqrt(2) of the Euclidean length.
+        // Three Newton steps suffice on both scalar backends, without libm.
+        if d > 0.0 {
+            for _ in 0..3 { d = (d + square / d) * 0.5; }
+        }
+        d
+    }
+}
+
+pub(crate) enum Delivery { Page, Pending, Cancel, Send }
+
+pub(crate) struct Capture {
+    pub key: u32,
+    pub event: Gesture,
+    pub active: bool,
+    mode: Gestures,
+    dp: f32, slop: f32,
+    id: i32, other: i32,
+    x: f32, y: f32, time: u32,
+    multi: bool, span: f32, base: f32,
+}
+
+fn magnitude(n: f32) -> f32 { if n < 0.0 { -n } else { n } }
+
+fn velocity(old: f32, delta: f32, ms: u32) -> f32 {
+    let rate = delta * 1000.0 / ms as f32;
+    (old + if rate < -12000.0 { -12000.0 } else if rate > 12000.0 { 12000.0 } else { rate }) * 0.5
+}
+
+impl Capture {
+    pub fn new(key: u32, mode: Gestures, p: Sample, dpi: u32) -> Self {
+        // Round the 8dp threshold to the same pixel as the page recognizer.
+        let dp = 160.0 / dpi as f32;
+        let slop = ((dpi + 10) / 20).max(1) as f32 * dp;
+        Self { key, mode, dp, slop, id: p.id, other: -1, x: p.x as f32, y: p.y as f32,
+            time: p.now, multi: false, active: false, span: 0.0, base: 1.0,
+            event: Gesture { phase: GesturePhase::Drag, dx: 0.0, dy: 0.0, vx: 0.0, vy: 0.0,
+                scale: 1.0, fingers: 1, swipe: None } }
+    }
+
+    pub fn step(&mut self, p: Sample, up: bool) -> Delivery {
+        let two = p.other >= 0;
+        let x = if two { (p.x as f32 + p.x2 as f32) * 0.5 } else { p.x as f32 };
+        let y = if two { (p.y as f32 + p.y2 as f32) * 0.5 } else { p.y as f32 };
+        let e = &mut self.event;
+        if p.change == 1 {
+            if !matches!(self.mode, Gestures::PanZoom) || !two || p.id != self.id
+                || self.other >= 0 || p.other == p.id || up { return Delivery::Cancel; }
+            self.multi = true;
+            self.other = p.other;
+            self.x = x;
+            self.y = y;
+            self.span = p.span();
+            self.base = e.scale;
+            self.time = p.now;
+            e.vx = 0.0;
+            e.vy = 0.0;
+            e.fingers = 2;
+            return Delivery::Pending;
+        }
+        // Android may reorder indices on every sample. Never interpret a
+        // replacement ID as a large jump of the previously tracked finger.
+        let same = p.id == self.id && p.other == self.other;
+        let swapped = two && p.id == self.other && p.other == self.id;
+        if !(same || swapped) || up && two || p.change == 2 && !two { return Delivery::Cancel; }
+
+        let dx = (x - self.x) * self.dp;
+        let dy = (y - self.y) * self.dp;
+        e.dx += dx;
+        e.dy += dy;
+        let ms = p.now.wrapping_sub(self.time);
+        if ms > 80 {
+            e.vx = 0.0;
+            e.vy = 0.0;
+        } else if ms > 0 && (dx != 0.0 || dy != 0.0) {
+            e.vx = velocity(e.vx, dx, ms);
+            e.vy = velocity(e.vy, dy, ms);
+        }
+        if dx != 0.0 || dy != 0.0 { self.time = p.now; }
+        self.x = x;
+        self.y = y;
+        e.fingers = if two { 2 } else { 1 };
+        let mut pinch = false;
+        if two {
+            let span = p.span();
+            // Tiny initial spans are unstable divisors. Establish a baseline
+            // only once the fingers are at least one touch slop apart.
+            if self.span * self.dp < self.slop { self.span = span; }
+            else {
+                pinch = magnitude(span - self.span) * self.dp > self.slop;
+                if self.active || pinch { e.scale = self.base * span / self.span; }
+            }
+            if p.change == 2 {
+                self.id = p.id;
+                self.other = -1;
+                self.x = p.x as f32;
+                self.y = p.y as f32;
+                self.time = p.now;
+                e.vx = 0.0;
+                e.vy = 0.0;
+            }
+        }
+        if !self.active {
+            let ax = magnitude(e.dx);
+            let ay = magnitude(e.dy);
+            if ax <= self.slop && ay <= self.slop && !pinch {
+                return if !up { Delivery::Pending } else if self.multi { Delivery::Cancel } else { Delivery::Page };
+            }
+            if matches!(self.mode, Gestures::Horizontal) && ay >= ax
+                || matches!(self.mode, Gestures::Vertical) && ax > ay { return Delivery::Page; }
+            self.active = true;
+        }
+        if matches!(self.mode, Gestures::Horizontal) { e.dy = 0.0; e.vy = 0.0; }
+        if matches!(self.mode, Gestures::Vertical) { e.dx = 0.0; e.vx = 0.0; }
+        if up {
+            e.phase = GesturePhase::Release;
+            self.time = p.now;
+            if !self.multi {
+                let ax = magnitude(e.dx);
+                let ay = magnitude(e.dy);
+                if ax >= 64.0 && ax > 2.0 * ay {
+                    e.swipe = Some(if e.dx < 0.0 { Direction::Left } else { Direction::Right });
+                } else if ay >= 64.0 && ay > 2.0 * ax {
+                    e.swipe = Some(if e.dy < 0.0 { Direction::Up } else { Direction::Down });
+                }
+            }
+        }
+        Delivery::Send
+    }
+
+    pub fn moving(&self) -> bool {
+        magnitude(self.event.vx) >= 12.0 || magnitude(self.event.vy) >= 12.0
+    }
+
+    pub fn glide(&mut self, now: u32) {
+        let ms = now.wrapping_sub(self.time) as i32;
+        let e = &mut self.event;
+        e.phase = GesturePhase::Glide;
+        e.swipe = None;
+        e.fingers = 0;
+        if ms <= 0 { return; }
+        self.time = now;
+        if ms > 250 { e.vx = 0.0; e.vy = 0.0; return; }
+        let dt = ms as f32;
+        let decay = (320.0 - dt) / (320.0 + dt);
+        let travel = (1.0 + decay) * dt * 0.0005;
+        e.dx += e.vx * travel;
+        e.dy += e.vy * travel;
+        e.vx *= decay;
+        e.vy *= decay;
     }
 }

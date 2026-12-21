@@ -204,13 +204,30 @@ static int32_t input(struct android_app *app, AInputEvent *event) {
         return dispatch(h, KEY, AKeyEvent_getKeyCode(event), AKeyEvent_getAction(event));
     }
     if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
-    int action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
-    if (AMotionEvent_getPointerCount(event) != 1 || action == AMOTION_EVENT_ACTION_CANCEL)
-        return dispatch(h, CANCEL, 0, 0);
-    if (action > AMOTION_EVENT_ACTION_MOVE) return 0;
+    int raw = AMotionEvent_getAction(event);
+    int action = raw & AMOTION_EVENT_ACTION_MASK;
+    size_t count = AMotionEvent_getPointerCount(event);
     h->now = AMotionEvent_getEventTime(event) / 1000000;
-    return dispatch(h, action == 0 ? DOWN : action == 1 ? UP : MOVE,
-                    (int32_t)AMotionEvent_getX(event, 0) - h->left, (int32_t)AMotionEvent_getY(event, 0) - h->top);
+    if (action == AMOTION_EVENT_ACTION_CANCEL || !count || count > 2)
+        return dispatch(h, CANCEL, 0, 0);
+    h->change = action == AMOTION_EVENT_ACTION_POINTER_DOWN ? 1 :
+                action == AMOTION_EVENT_ACTION_POINTER_UP ? 2 : 0;
+    if (!h->change && action > AMOTION_EVENT_ACTION_MOVE) return 0;
+    // Only the action index identifies the joining/lifting contact. Put it
+    // second; ordinary MOVE events can present the IDs in either order.
+    size_t second = h->change ? (raw & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK)
+                                  >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT : 1;
+    if (h->change && (count != 2 || second > 1)) return dispatch(h, CANCEL, 0, 0);
+    size_t first = 1 - second;
+    h->pointer = AMotionEvent_getPointerId(event, first);
+    h->other = -1;
+    if (count == 2) {
+        h->other = AMotionEvent_getPointerId(event, second);
+        h->other_x = (int32_t)AMotionEvent_getX(event, second) - h->left;
+        h->other_y = (int32_t)AMotionEvent_getY(event, second) - h->top;
+    }
+    return dispatch(h, action == AMOTION_EVENT_ACTION_DOWN ? DOWN : action == AMOTION_EVENT_ACTION_UP ? UP : MOVE,
+                    (int32_t)AMotionEvent_getX(event, first) - h->left, (int32_t)AMotionEvent_getY(event, first) - h->top);
 }
 
 static void command(struct android_app *app, int32_t cmd) {
@@ -233,6 +250,8 @@ static void command(struct android_app *app, int32_t cmd) {
             // scroll position against the wrong height (including the bars).
             if (r.left < 0 || r.top < 0 || r.right > w || r.bottom > height ||
                 r.right <= r.left || r.bottom <= r.top) break;
+            if (h->width && (h->width != (uint32_t)(r.right - r.left) || h->height != (uint32_t)(r.bottom - r.top)
+                || h->left != r.left || h->top != r.top)) dispatch(h, CANCEL, 0, 0);
             h->width = r.right - r.left;
             h->height = r.bottom - r.top;
             h->left = r.left;

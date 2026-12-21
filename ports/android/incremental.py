@@ -30,8 +30,8 @@ class Objects:
             self.seed.update(os.fsencode(os.getenv('CCC_OVERRIDE_OPTIONS', '')))
 
     @contextmanager
-    def compiling(self, output, *, tools, flags, inputs):
-        """Restore one checked object, or publish only after a successful compile."""
+    def compiling(self, output, *, tools, flags, inputs, companions=()):
+        """Restore all outputs together; a missing interface or layout invalidates the unit."""
         if self.directory is None:
             yield True
             return
@@ -44,23 +44,33 @@ class Objects:
             stamp.update(os.fsencode(path.name) + b'\0')
             stamp.update(digest(path))
         key = stamp.digest()
-        slot = self.directory / (output.name + '.cache')
-        hit = False
-        if slot.is_file() and not slot.is_symlink():
-            with slot.open('rb') as record:
-                if record.read(32) == key:
-                    checksum = record.read(32)
-                    data = record.read()
-                    if data and hashlib.sha256(data).digest() == checksum:
-                        output.write_bytes(data)
-                        hit = True
+        outputs = (output, *companions)
+        hit = all(self.restore(path, key) for path in outputs)
         yield not hit
         if identities != [identity(tool) for tool in tools] or originals != [identity(path) for path in inputs]:
             raise ValueError('build inputs changed during compilation; rebuild the project')
-        if hit:
-            return
+        if not hit:
+            for path in outputs:
+                self.store(path, key)
+
+    def restore(self, output, key):
+        slot = self.directory / (output.name + '.cache')
+        if slot.is_symlink() or not slot.is_file():
+            return False
+        with slot.open('rb') as record:
+            if record.read(32) != key:
+                return False
+            checksum = record.read(32)
+            data = record.read()
+        if not data or hashlib.sha256(data).digest() != checksum:
+            return False
+        output.write_bytes(data)
+        return True
+
+    def store(self, output, key):
         # The app's build directory can be on another filesystem. Replace a
         # complete record beside its destination, never a half-written stamp.
+        slot = self.directory / (output.name + '.cache')
         data = output.read_bytes()
         with TemporaryDirectory(dir=self.directory) as folder:
             temp = Path(folder) / slot.name

@@ -5,6 +5,8 @@
 import hashlib
 import os
 import secrets
+import select
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -72,6 +74,7 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
     cli('build', 'apk')
     check('debug', 'dev.example.reader.debug', 'Rattle local debug')
     release = ['build', 'apk', '--release']
+    cli(*release, '--watch', reject='only for debug builds')
     cli(*release)
     unsigned = check('release-unsigned', 'dev.example.reader', None)
     original = hashlib.sha256(unsigned.read_bytes()).digest()
@@ -97,6 +100,42 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
     cli(*release, reject='bool')
     if hashlib.sha256(unsigned.read_bytes()).digest() != edited:
         raise AssertionError('invalid Rattle input replaced a working APK')
+    source.write_bytes(before)
+    debug = folder / 'build/my-app-arm64-v8a-debug.apk'
+    initial = debug.read_bytes()
+    with subprocess.Popen([apk.ROOT / 'rattle', 'build', 'apk', '--watch'], cwd=folder,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as watcher:
+        def rebuilt():
+            log = bytearray()
+            while b'Watching for changes' not in log:
+                if not select.select([watcher.stdout], [], [], 25)[0]:
+                    raise AssertionError(log.decode())
+                data = os.read(watcher.stdout.fileno(), 4096)
+                if not data:
+                    raise AssertionError(log.decode())
+                log.extend(data)
+            return log
+
+        try:
+            rebuilt()
+            if initial != debug.read_bytes():
+                raise AssertionError('watch and CLI debug builds differ')
+            source.write_bytes(before + b'\npub fn broken() -> bool { 7u32 }\n')
+            if b'bool' not in rebuilt() or initial != debug.read_bytes():
+                raise AssertionError('invalid input replaced the signed debug APK')
+            temp = source.with_suffix('.tmp')
+            temp.write_bytes(before.replace(b'Reading log', b'Reading now'))
+            temp.replace(source)
+            rebuilt()
+            if initial == debug.read_bytes():
+                raise AssertionError('atomic save was ignored after a frontend failure')
+            check('debug', 'dev.example.reader.debug', 'Rattle local debug')
+        finally:
+            watcher.send_signal(signal.SIGINT)
+    incremental_debug = debug.read_bytes()
+    cli('build', 'apk', '--no-cache')
+    if incremental_debug != debug.read_bytes():
+        raise AssertionError('clean and incremental debug APKs differ')
     source.write_bytes(before)
     cli(*release, '--keystore', apk.OUT / 'debug.p12', '--alias', 'debug', reject='debug keystore')
     key = folder.parent / 'release.p12'

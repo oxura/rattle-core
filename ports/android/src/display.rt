@@ -2,7 +2,7 @@
 //! Native scene recorder. Pack the same instances for GLES and Vulkan;
 //! the build selects the scene_gpu implementation.
 use crate::{Host, Spring};
-use crate::frame::{Page, Row, record, word};
+use crate::frame::{Page, Row, Transform, record, word};
 
 unsafe extern "C" {
     fn rattle_assets(h: *const Host) -> *mut u8;
@@ -209,6 +209,11 @@ impl Display {
         let end = text.len() - (text[text.len()-1] == b'%') as usize;
         if !text[prefix..end].iter().all(|b| b.is_ascii_digit()) { return Some(false); }
 
+        // Numeric fragments need the current ratio of layout pixels to glyph
+        // pixels. Full masks still use the fixed, unanimated layout width.
+        let scale = if self.basis[0] == scene_gpu::geometry::MOTION {
+            f32::from_bits(self.basis[3]) / f32::from_bits(self.basis[5])
+        } else { scale };
         let first = prefix.max(1);
         let fragment = |k: usize| if k == 0 { &text[..first] } else { &text[first+k-1..first+k] };
         let count = text.len() - first + 1;
@@ -276,9 +281,36 @@ impl Display {
         self.need_basis = true;
         content / width as f32
     }
-    fn item(&mut self, h: &Host, page: &Page, r: &Row, y: i32, selected: bool) -> Option<()> {
+    fn motion_row(&mut self, h: &Host, r: &Row, y: i32, m: Transform, slack: i32) -> Option<f32> {
+        if m.opacity < 0.5 || m.scale <= 0.0 || m.width <= 0.0 || m.height <= 0.0 { return None; }
+        let sx = (h.width - 2 * h.gutter()) as f32 / r.width as f32;
+        let sy = h.dp();
+        let x = h.gutter() as f32 + (m.x + (1.0 - m.scale) * m.width * 0.5) * sx;
+        let top = y as f32 + (m.y + (1.0 - m.scale) * m.height * 0.5) * sy;
+        if x >= h.width as f32 || x + m.width * m.scale * sx <= 0.0
+            || top >= (h.height + slack) as f32 || top + m.height * m.scale * sy <= -slack as f32 {
+            return None;
+        }
+        let zx = m.width / r.width as f32 * m.scale;
+        let zy = m.height / r.height as f32 * m.scale;
+        let zoom = if zx < zy { zx } else { zy };
+        self.basis = [scene_gpu::geometry::MOTION, x.to_bits(), top.to_bits(), (sx * zx).to_bits(),
+            (sy * zy).to_bits(), zoom.to_bits(), (m.opacity + 0.5) as u32, 0, 0, 0, 0];
+        self.need_basis = true;
+        Some(sx)
+    }
+    fn item(&mut self, h: &Host, page: &Page, r: &Row, y: i32, selected: bool, slack: i32) -> Option<()> {
+        let scale = if page.transformed(r) {
+            // Test the transformed bounds, not the stationary layout slot.
+            // An offscreen panel may still be moving into the viewport.
+            let (m, running) = page.motion(r, h);
+            self.pending |= running;
+            let Some(scale) = self.motion_row(h, r, y, m, slack) else { return Some(()); };
+            scale
+        } else {
+            self.row(h, y, r.column, r.columns, r.width, r.height)
+        };
         let mut data = page.parts(r);
-        let scale = self.row(h, y, r.column, r.columns, r.width, r.height);
         if r.kind == 49 { record(&mut data)?; record(&mut data)?; }
         let mut inverse = false;
         while !data.is_empty() {
@@ -310,7 +342,7 @@ impl Display {
                 } else {
                     // Preserve paint order with the surrounding mask/shape batches.
                     self.seal();
-                    self.draw(2, rect, 0, 0, radius, -1.0, (0, 0))?;
+                    self.draw(2, rect, 0xffffffff, 0xffffffff, radius, -1.0, (0, 0))?;
                     self.commands[self.start - 3] = 12;
                     self.commands[self.start - 2] = texture as u32;
                     self.seal();
@@ -381,16 +413,19 @@ impl Display {
     fn grouped(&mut self, h: &Host, p: &Page, selected: u32) -> Option<()> {
         for group in &p.groups {
             let rows = &p.rows[group.start..group.end];
-            let cache = group.slot != 0 && !rows.iter().any(|r| r.dynamic || r.key == selected);
+            let cache = group.slot != 0 && !rows.iter().any(|r| r.image || r.key == selected);
             if cache && self.reuse(h, group.slot, group.revision, p.scroll) { continue; }
             if cache { self.seal(); }
             let base = self.commands.len();
+            let pending = self.pending;
+            self.pending = false;
             for row in rows {
-                if row.bottom > p.scroll && row.top < p.scroll + h.height {
-                    self.item(h, p, row, row.top - p.scroll, selected == row.key)?;
+                if row.bottom > p.scroll && row.top < p.scroll + h.height || p.transformed(row) {
+                    self.item(h, p, row, row.top - p.scroll, selected == row.key, 0)?;
                 }
             }
-            if cache && base > HEADER { self.retain(h, base, group.slot, group.revision, p.scroll, 0); }
+            if cache && !self.pending && base > HEADER { self.retain(h, base, group.slot, group.revision, p.scroll, 0); }
+            self.pending |= pending;
         }
         Some(())
     }
@@ -401,7 +436,7 @@ impl Display {
         self.command(2, 0, &[0, h.width as u32, h.height as u32, 0, shift.to_bits()]);
         let origin = p.origin(h) + pull;
         let view = p.view(h);
-        let cache = p.layer == 35 && p.bar == 0 && selected == 0 && !p.dynamic && p.groups.is_empty();
+        let cache = p.layer == 35 && p.bar == 0 && selected == 0 && p.images == 0 && p.groups.is_empty();
         if cache && self.reuse(h, 0, p.revision, p.scroll) { return Some(()); }
         let base = self.commands.len();
         let slack = if cache && p.step == 0 { view / 3 } else { 0 };
@@ -426,10 +461,10 @@ impl Display {
                 }
                 view
             } else {
-                if row.bottom <= p.scroll - slack || row.top >= p.scroll + view + slack { continue; }
+                if (row.bottom <= p.scroll - slack || row.top >= p.scroll + view + slack) && !p.transformed(row) { continue; }
                 origin + row.top - p.scroll
             };
-            self.item(h, p, row, top, selected == row.key)?;
+            self.item(h, p, row, top, selected == row.key, slack)?;
         }
         let mut start = 0;
         for (i, &end) in p.labels.iter().enumerate() {
@@ -442,7 +477,8 @@ impl Display {
         }
         // A flush (atlas recycle or capacity) leaves a new batch at HEADER,
         // never at the original position following the page setup command.
-        if cache { self.retain(h, base, 0, p.revision, p.scroll, slack); }
+        // Only the final sample may be retained, never an intermediate pose.
+        if cache && !self.pending { self.retain(h, base, 0, p.revision, p.scroll, slack); }
         if p.layer != 35 { self.command(8, 0, &[]); }
         Some(())
     }

@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Expand or fold a boarding pass. Tapping again reverses it in flight.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use ui::controls::Button;
+use ui::motion::Motion;
+use ui::scene::{Align::*, Cell, Element::*, Material, Style::*, Symbol};
+
+pub struct App { open: bool, animate: bool }
+
+impl Application for App {
+    type Message = u32;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn init() -> Self { Self { open: false, animate: true } }
+    fn update(&mut self, event: Event<u32>) -> Reply {
+        match event {
+            Event::Press(1) => { self.open = !self.open; Reply::PATCH }
+            Event::Toggle(2, on) => { self.animate = on; Reply::RENDER }
+            _ => Reply::QUIET,
+        }
+    }
+    fn view(&self, ui: &mut Screen<u32>) {
+        let t = ui.theme();
+        ui.themed_page(1, t);
+        ui.panel(1, ui.scaled(56), &Text(Title, Start, t.ink, "Boarding pass"));
+        ui.panel(2, ui.scaled(32), &Text(Body, Start, t.muted, "Lisbon to Oslo"));
+        self.redraw(1, ui);
+        ui.switch(5, 2, t, "Animate changes", self.animate);
+    }
+    fn redraw(&self, _action: u32, ui: &mut Screen<u32>) {
+        let t = ui.theme();
+        let w = ui.width();
+        let h = ui.scaled(160);
+        let target = if self.open {
+            Motion { x: 0, y: 0, width: w, height: h, scale: 100, opacity: 255 }
+        } else {
+            Motion { x: (w / 4) as i16, y: (h / 4) as i16,
+                width: w - w / 4, height: h - h / 4, scale: 90, opacity: 220 }
+        };
+        let paper = Material { from: 0xff06374b, to: 0xff00514d, radius: t.radius, shadow: 0 };
+        let font = if w >= ui.scaled(300) { Amount } else { Title };
+        let route = [Cell(0, Text(font, Center, 0xffffffff, "LIS")), Cell(40, Icon(Symbol::Plane, 0xffffffff)),
+            Cell(0, Text(font, Center, 0xffffffff, "OSL"))];
+        ui.animated_panel(3, h, target, if self.animate { 420 } else { 0 },
+            &Inset(0, 12, &Surface(paper, &Row(0, &route))));
+        ui.action_button(4, 1, t, Button::Primary, if self.open { "Fold pass" } else { "Open pass" });
+    }
+    fn save(&self, out: &mut Writer) { out.byte(self.open as u8); out.byte(self.animate as u8); }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        Some(Self { open: input.byte()? != 0, animate: input.byte()? != 0 })
+    }
+}

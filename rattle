@@ -92,9 +92,8 @@ def signing_key(args):
     return args.keystore.resolve(), args.alias, passwords
 
 
-def android(args):
+def android(args, signing, debug_signer=None):
     name, package, version = project()
-    signing = signing_key(args)
     if not args.release:
         package += '.debug'
     if args.command == 'run':
@@ -116,7 +115,8 @@ def android(args):
         fcntl.flock(lock, fcntl.LOCK_EX)
         apk.build(Path.cwd() / 'main.rt', name, package, activity=True, abi=abi, llvm=llvm, version=version,
                   native_text=args.native_text, vulkan=args.vulkan, images=args.images,
-                  release=args.release, signing=signing, output=output, cache=not args.no_cache)
+                  release=args.release, signing=signing, output=output, cache=not args.no_cache,
+                  debug_signer=debug_signer)
         if args.command == 'run':
             subprocess.run([*adb, 'install', '--no-incremental', '-r', output], check=True, timeout=120)
             result = subprocess.check_output([*adb, 'shell', 'am', 'start', '-W', '-S', '-n',
@@ -128,6 +128,50 @@ def android(args):
             print('Unsigned APK. Sign it with your release key before installation.')
     finally:
         os.close(lock)
+
+
+def watch(args):
+    # Foreground only: no listening socket, background daemon or release key.
+    import ctypes
+    import struct
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.inotify_init1(os.O_CLOEXEC)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), 'cannot start inotify')
+    with os.fdopen(fd, 'rb', buffering=0) as events:
+        def subscribe(path):
+            # Close after write, atomic replacement, removal, watched directory moved/deleted.
+            wd = libc.inotify_add_watch(fd, os.fsencode(path), 0x8 | 0xc0 | 0x200 | 0xc00)
+            if wd < 0:
+                raise OSError(ctypes.get_errno(), 'cannot watch directory', path)
+            return wd
+
+        root = subscribe('.')
+        if args.images:
+            subscribe(args.images)
+        with apk.debug_session(not args.no_cache) as sign:
+            while True:
+                try:
+                    android(args, None, sign)
+                except BrokenPipeError:
+                    raise RuntimeError('Android debug signer stopped') from None
+                except (ValueError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                    print(f'rattle: {error}', file=sys.stderr)
+                print('Watching for changes', flush=True)
+                dirty = False
+                while not dirty:
+                    batch = events.read(65536)
+                    pos = 0
+                    while pos < len(batch):
+                        wd, mask, _, size = struct.unpack_from('iIII', batch, pos)
+                        pos += 16
+                        name = batch[pos:pos + size].rstrip(b'\0')
+                        pos += size
+                        if mask & (0xc00 | 0x8000):
+                            raise ValueError('watched directory was removed or moved')
+                        if wd != root or name in (b'main.rt', b'rattle.toml'):
+                            dirty = True
 
 
 def main():
@@ -146,6 +190,7 @@ def main():
     run.add_argument('--serial', help='adb serial if multiple devices are connected')
     run.set_defaults(release=False, keystore=None, alias=None)
     for command in (run, build):
+        command.add_argument('--watch', action='store_true', help='rebuild debug APK on source, manifest or image saves')
         command.add_argument('--no-cache', action='store_true', help='recompile all native objects without using the cache')
         command.add_argument('--llvm', type=Path, help='path to the patched Android rattle-arm64 translator')
         command.add_argument('--vulkan', action='store_true', help='use Vulkan instead of GLES 3')
@@ -157,10 +202,21 @@ def main():
         if args.command == 'new':
             new(args.folder)
         else:
-            android(args)
+            if args.watch and args.release:
+                parser.error('--watch is only for debug builds')
+            signing = signing_key(args)
+            if args.watch:
+                watch(args)
+            elif args.release:
+                android(args, signing)
+            else:
+                with apk.debug_session(not args.no_cache) as sign:
+                    android(args, None, sign)
+    except KeyboardInterrupt:
+        sys.exit(130)
     except subprocess.CalledProcessError as error:
         sys.exit(f'rattle: {Path(error.cmd[0]).name} failed (exit {error.returncode})')
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         sys.exit(f'rattle: {error}')
 
 

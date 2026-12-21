@@ -57,10 +57,10 @@ include 755 rattle "$sdk/bin/rattle" build/arm64/arm64-link lsp/{dev.py,build/ra
 verify "$compiler_sha" "$pkg/$sdk/bin/rattle"
 include 644 LICENSE NOTICE examples/reading.rt lsp/{proof_host.py,tools/inputs.sh} \
     ports/arm64/build.py build/arm64/listings.rt sdk/ui/BUILD.bazel \
-    sdk/ui/src/{lib,controls,gesture,host,navigation,scene,screen,search,state}.rt
-include 644 ports/android/{apk.py,incremental.py,NativeManifest.xml} \
+    sdk/ui/src/{lib,controls,gesture,host,motion,navigation,scene,screen,search,state}.rt
+include 644 ports/android/{apk.py,incremental.py,DebugSigner.java,NativeManifest.xml} \
     ports/android/{activity,bridge,editor,images,jobs,llvm,masks,text,vulkan}.c ports/android/{activity,editor,jobs,vulkan}.h \
-    ports/android/src/{display,egl,entry,frame,geometry,gles,gpu,native,vulkan}.rt \
+    ports/android/src/{display,egl,entry,frame,geometry,gles,gpu,heap,model,native,vulkan}.rt \
     ports/android/res/{values,values-night}/theme.xml ports/android/res/raw/{scene,blur}_{vert,frag}.glsl \
     ports/android/res/drawable/ic_{account_balance_wallet,airplanemode_active,arrow_back_ios_new,chevron_right}.xml \
     ports/android/res/drawable/ic_{history,photo_camera,security,tune}.xml

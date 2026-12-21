@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+use core::alloc::{AllocError, Allocator};
+
+unsafe extern "C" {
+    fn rattle_alloc(size: usize, align: usize) -> *mut u8;
+    fn rattle_free(p: *mut u8);
+}
+
+struct AndroidHeap;
+
+#[global_allocator]
+static HEAP: AndroidHeap = AndroidHeap;
+
+unsafe impl Allocator for AndroidHeap {
+    fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let p = unsafe { rattle_alloc(size, align) };
+        if p.is_null() { Err(AllocError) } else { Ok(p) }
+    }
+
+    unsafe fn deallocate(&self, block: *mut u8, _size: usize, _align: usize) {
+        unsafe { rattle_free(block); }
+    }
+}

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rebuild on save with [`rattle build apk --watch`](docs/installation.md#rebuilding-an-app) or install and restart with `rattle run android --watch`. Debug builds compile the model separately from the native renderer. [Compare signed APK rebuilds](docs/platforms.md#compare-android-build-times) against the Gradle examples.
+- Add [adaptive grids, measured panels, animated scenes and multitouch](docs/platforms.md#responsive-scenes-motion-and-touch) to NativeActivity apps. Try selecting a preset, reversing a boarding-pass animation and dragging or resizing the sun.
 - [Move the Android SDK](docs/installation.md#move-the-android-sdk-to-another-machine) between Linux x86-64 hosts, analyze `rattle new` projects with the bundled language server and reuse unchanged native objects across builds. `--no-cache` forces clean code generation.
 
 - Create and run a Rattle Android project with `rattle new my-app`, `cd my-app` and `rattle run android`. See [native screen updates](docs/platforms.md#native-screen-updates) for the starter, flexible layouts, targeted redraws, animated meters, retained groups and settings. NativeActivity supports [background jobs](docs/platforms.md#background-jobs) and inline system text input.

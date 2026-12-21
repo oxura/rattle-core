@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Native scene motion. Layout and input stay fixed while the host animates paint.
+use crate::Screen;
+use crate::scene::Element;
+
+/// Destination in dp relative to the panel's slot. Scale is a percentage
+/// about the destination center. Opacity (0..255) multiplies each paint's
+/// alpha. A zero dimension or scale hides the tree, not its layout slot.
+#[derive(Clone, Copy)]
+pub struct Motion {
+    pub x: i16, pub y: i16,
+    pub width: u32, pub height: u32,
+    pub scale: u16, pub opacity: u8,
+}
+
+impl<'a, M: Copy> Screen<'a, M> {
+    /// Reserve a full-width passive slot and transform its entire Element tree.
+    /// Lay out the tree at the slot size; the destination is in dp, not pixels.
+    /// Keep the key stable. First mount, disabled motion and zero duration snap
+    /// to the target. Retargeting starts from the current interpolated pose.
+    pub fn animated_panel(&mut self, key: u32, slot_height: u32, target: Motion, millis: u16, root: &Element) {
+        let xy = target.x as u16 as u32 | ((target.y as u16 as u32) << 16);
+        let size = target.width.min(65535) | (target.height.min(65535) << 16);
+        self.widget(53, xy, size, "");
+        self.widget(54, target.scale as u32 | ((target.opacity as u32) << 16), millis as u32, "");
+        self.panel(key, slot_height, root);
+    }
+}

@@ -19,7 +19,7 @@ void main() {
         vec2 q = abs(local - 0.5 * extent) - 0.5 * extent + r;
         float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
         // Android decodes premultiplied RGBA. Do not premultiply it again.
-        outColor = texture(atlas, uv + 0.5) * (1.0 - smoothstep(-0.65, 0.65, d));
+        outColor = texture(atlas, uv + 0.5) * (firstColor.a * (1.0 - smoothstep(-0.65, 0.65, d)));
         return;
     } else if (effect.z > 0.5) {
         color.a *= texture(atlas, texel).r;

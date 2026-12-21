@@ -2,6 +2,8 @@
 //! Compact tagged scene records into 40-byte GPU instances in place. Every
 //! record occupies 44 bytes, so output never reaches the next unread record.
 
+pub const MOTION: u32 = 11;
+
 #[repr(C)]
 struct Instance {
     x: f32, y: f32, w: f32, h: f32,
@@ -60,6 +62,7 @@ impl Row {
 pub unsafe fn pack(data: *mut u8, bytes: u32) -> u32 {
     if bytes == 0 || bytes % 44 != 0 || core::mem::size_of::<Instance>() != 40 { return 0; }
     let mut row = None;
+    let mut opacity = 255;
     let mut used = 0;
     let mut at = 0;
     while at < bytes {
@@ -68,6 +71,7 @@ pub unsafe fn pack(data: *mut u8, bytes: u32) -> u32 {
             let kind = *(p as *const u32);
             at += 44;
             if kind == 1 {
+                opacity = 255;
                 let f = p.add(4) as *const f32;
                 let gutter = *f;
                 let top = *f.add(1);
@@ -85,12 +89,27 @@ pub unsafe fn pack(data: *mut u8, bytes: u32) -> u32 {
                 });
                 continue;
             }
+            if kind == MOTION {
+                // Native motion basis: independent geometry pitches, uniform
+                // glyph zoom. Keep the legacy row and GPU instance ABI intact.
+                let f = p.add(4) as *const f32;
+                let zoom = *f.add(4);
+                opacity = *(p.add(24) as *const u32);
+                if zoom <= 0.0 || opacity > 255 { return 0; }
+                row = Some(Row { x: *f, y: *f.add(1), dx: *f.add(2), dy: *f.add(3), zoom });
+                continue;
+            }
             if kind > 10 { return 0; }
             // Copy the whole input before storing to its overlapping output.
             let mut q = core::ptr::read(p.add(4) as *const Instance);
             if kind != 0 {
                 let Some(basis) = &row else { return 0; };
                 basis.place(kind, &mut q);
+                if opacity != 255 {
+                    let fade = |argb: u32| (argb & 0xffffff) | ((((argb >> 24) * opacity + 127) / 255) << 24);
+                    q.from = fade(q.from);
+                    q.to = fade(q.to);
+                }
             }
             core::ptr::write(data.add(used as usize) as *mut Instance, q);
             used += 40;
