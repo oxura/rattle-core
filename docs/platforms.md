@@ -79,7 +79,7 @@ The [frontend adapter](../ports/arm64/src/frontend.rt) uses upstream's argument 
 
 ## Android apps (experimental)
 
-Application code lives in Rattle, including the screen, messages and state transitions. The [counter](../examples/counter.rt), [task manager](../examples/tasks.rt), [gate inspections](../examples/rounds.rt) and [warehouse](../examples/warehouse-android/src/lib.rt) share the same [UI library](../sdk/ui/src/lib.rt) and Android host. Java handles the Android lifecycle, native widgets, GPU submission, accessibility, keyboard, file I/O and animation scheduling. An event and its optional disk snapshot share one JNI call when they fit in the same buffer. Larger snapshots use a separate request.
+Application code lives in Rattle, including the screen, messages and state transitions. The [counter](../examples/counter.rt), [task manager](../examples/tasks.rt), [gate inspections](../examples/rounds.rt) and [warehouse](../examples/warehouse-android/src/lib.rt) share the same [UI library](../sdk/ui/src/lib.rt) and Android host. Java handles lifecycle, native widgets, accessibility, keyboard, file I/O, frame scheduling and EGL integration. An event and its optional disk snapshot share one JNI call when they fit in the same buffer. Larger snapshots use a separate request.
 
 On the [ARM64 build host](#experimental-arm64-builds), install JDK 17 or newer with `javac` and `keytool`. Set `ANDROID_HOME` (default `$HOME/Android/Sdk`) with SDK platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Run `./ports/arm64/setup.sh` after updating the emitter. No Gradle project or Android Studio is required.
 
@@ -104,17 +104,31 @@ The APK builder runs the original compiler's MIR optimizer and checks that its r
 - `update` receives a typed `Event`. `Reply::RENDER` refreshes both sections. Use `Reply::BODY` only if the header and its bindings remain valid. `Reply::QUIET` skips rendering. Chain `.clear(field_key)` to clear a draft or `.save()` to request a durable write. The host skips decoding unchanged labels. This is explicit invalidation, not automatic dependency tracking.
 - `save` and `restore` handle Android instance state. Opt into private storage with `persistent()` and implement `store` to exclude transient state from the disk snapshot. Both formats use `Writer`, `Reader` and `VERSION`; validate fields before accepting a snapshot. The host serializes disk reads and writes on a worker, checks size and CRC, and replaces the previous file only after syncing the new one. Writes are asynchronous: killing the process before completion can lose the last edit. An unreadable or incompatible file blocks opening rather than being overwritten. This is not an encrypted database or a multi-process store.
 
-The host reserves 16 KiB for the native model and 128 message slots, 64 KiB of scratch space for a frame or snapshot, and a 64 KiB native stack budget. Heap allocations are separate. Live edits are limited to 4096 UTF-8 bytes, other submissions to 16384. Invalid keys and frame or snapshot overflow are programming errors. Use trusted apps only. The [emitter](../ports/arm64/src/scalar.rt) supports a narrow scalar ABI including two allocator imports reserved for the SDK. General FFI, application-owned writable globals, TLS and the Linux runtime remain unsupported. An abort can terminate the process. No proof covers the ARM64 emitter, JNI, UI or APK.
+The host reserves 16 KiB for the native model and 128 message slots, 64 KiB of scratch space for a frame or snapshot, and a 64 KiB native stack budget. Heap allocations are separate. Live edits are limited to 4096 UTF-8 bytes, other submissions to 16384. Invalid keys and frame or snapshot overflow are programming errors. Application-owned writable globals, TLS and the Linux runtime remain unsupported. An abort can terminate the process. No proof covers the ARM64 emitter, JNI, UI or APK.
 
 In Today, use **Projects** to create a project and **Search** to find tasks across projects. **Edit** stages title, project and due date changes until **Save changes**. The example bounds the snapshot to 256 tasks and 32 projects, with ten tasks rendered per page. Clearing completed tasks affects only the selected project.
+
+### Android native calls
+
+Use `unsafe extern "C"` for direct, fixed-signature imports. The [scalar emitter](../ports/arm64/src/scalar.rt) reads the original compiler's crossing metadata. It supports up to eight signed or unsigned 8/16/32/64-bit integers, pointer-sized integers or raw pointers, returning one such value or `()`. It does not implement aggregates, slices, floating-point parameters, variadics, callbacks or unwinding across the boundary. This does not enable foreign calls in the standalone Linux or macOS builds.
+
+The NDK linker resolves symbols, not C types. Match headers, lifetimes, alignment and ownership yourself. Only use trusted sources. The APK can call Bionic, Android, log and GLESv3 functions, or link additional C translation units with repeated `--c-source` options. See the [Rattle calls](../ports/android/tests/ffi.rt) and [C definitions](../ports/android/tests/foreign.c):
+
+```sh
+./ports/android/apk.py ports/android/tests/ffi.rt --c-source ports/android/tests/foreign.c --probe ports/android/tests/ffi.c
+```
+
+The optional probe links the app and its C sources against static Bionic under QEMU. Imports that require an Android system service or driver need an Android device instead. The separate GPU object runs only on Android.
 
 ### Drawing a list in Rattle
 
 [Gate checks](../examples/rounds.rt) uses a whole screen of `panel` and `tile` items. Give each item a unique stable key and a height in dp. A tile has a single toggle action, not multiple independent buttons. Use `ui.width()` for the available width and `ui.scaled()` to reserve space for large fonts. [Rows and columns](../sdk/ui/src/scene.rt) allocate fixed spans and gaps first, then divide the remainder between zero-span cells. Sizes are clipped to the parent. Nest at most 16 levels. Labels are single-line; allow enough space or Android will ellipsize them.
 
-Use `Reply::RENDER` for structural changes. After a toggle, `Reply::TILE` calls `view` with the original message in `ui.changed_tile()`. Emit the same keyed tile once and any affected passive panels. Other rows retain their bindings. Don't mix a scene list with ordinary widgets, page commands or body-only updates. The full display list must fit in 64 KiB with up to 128 actions.
+Use `Reply::RENDER` for structural changes. For presses, toggles and slider updates, `Reply::PATCH` calls `view` with the original message in `ui.changed_control()`. Emit the initiating key exactly once and only its dependent rows, keeping their keys and kinds. Omit page and overlay boundaries. Each emitted action gets a new token; unrelated rows retain their bindings and layout. A sheet patch cannot change its background. Rebuild the full scene to change grouped tabs or navigation. Don't mix scene commands with ordinary widgets or body-only updates. The full display list must fit in 64 KiB with up to 128 actions.
 
-Scene lists require **OpenGL ES 3.0**. A single `GLSurfaceView` supplies an EGL context and input, not a view per item. [The renderer](../ports/android/src/SceneGpu.java) batches the visible rectangles and text masks. Android shapes lines into a single-channel atlas on cache misses. It does not draw the scene. Text is tinted, including emoji. This is not a Vulkan renderer. The ordinary widget path, including input fields, does not create a GL context.
+Scene lists require **OpenGL ES 3.0**. A single `GLSurfaceView` supplies an EGL context and input, not a view per item. The [Android host](../ports/android/src/SceneGpu.java) prepares the visible rectangles, text masks, shaders and transitions. The [Rattle submission path](../ports/android/src/gpu.rt) configures vertex attributes, uploads the populated part of a direct buffer and issues instanced draws through GLESv3. Android shapes lines into a single-channel atlas. Text is tinted, including emoji. This is not Vulkan. The ordinary widget path does not create a scene GL context.
+
+Scenes request the highest supported same-resolution mode up to 120 Hz without lowering an already higher mode. Android controls the actual rate. Frames are requested on demand, not on a fixed timer. Sliders track the pointer from touch-down and restore the original value on cancellation or vertical scrolling. Treat changes as a preview; commit irreversible work separately.
 
 Use `Surface(Material { from, to, radius, shadow }, &child)` for an ARGB gradient with rounded corners and a soft shadow. `Inset` reserves horizontal and vertical space. Use `scene_page(id)` first on full frames and `scene_action` for buttons. Changing page IDs slides the incoming screen over a blurred image of the outgoing one. Set `back` on at most one action to support system Back and a right swipe. Each item is a single accessibility node. Scroll by dragging, with a mouse wheel or using the keyboard; use Enter or Space to activate the focused row. The [Rattle recognizer](../sdk/ui/src/gesture.rt) distinguishes taps, vertical drags and swipes, and cancels multi-pointer sequences. Android supplies inertial scrolling and the animation clock. Disable system animations to skip animated transitions and flings.
 
@@ -146,6 +160,27 @@ Run the native objects under QEMU with `qemu-aarch64-static` installed:
 These checks exercise the application and SDK, not Android views. To test process death, install `tasks.apk` on an unlocked, disposable emulator with a hardware keyboard and run `python3 ports/android/tests/restore.py emulator-5554` using its `adb` serial. This restarts the checklist, kills the background process and checks the restored task, input label and unsubmitted draft.
 
 On Android, add two tasks, mark one complete, hide completed tasks, type a draft and rotate. The filter, pending task and draft should survive. Show and clear completed tasks; the pending task must remain. In the warehouse, ship 3 from the initial 8 held and 10 shipped. Expect 5 held and 13 shipped. Try 6 next: the totals and log must not change. Rotate and reset the batch.
+
+### Compare Android runtimes
+
+The optional [Level comparison](../ports/android/bench) has three apps with the same initial value, 0–100 slider, percentage, Reset action and instance-state restoration. The Kotlin Views and Compose apps use R8 release builds with local debug signing. They are **not** dependencies of Rattle or its APK builder. Use Gradle 8.11, JDK 17, SDK platforms 35 and 36, and an unlocked disposable API 30 emulator in portrait with the default font scale. Set `ANDROID_SERIAL` to its adb serial.
+
+```sh
+bench=ports/android/bench
+./ports/android/apk.py "$bench/level.rt"
+gradle -p "$bench" :views:assembleRelease :compose:assembleRelease
+adb install -r build/android/level.apk
+for app in views compose; do
+  adb install -r "$bench/$app/build/outputs/apk/release/$app-release.apk"
+done
+platform="$ANDROID_HOME/platforms/android-35/android.jar"
+javac --release 11 -cp "$platform" -d build/android "$bench/Pulse.java"
+"$ANDROID_HOME/build-tools/36.0.0/d8" --min-api 26 --lib "$platform" --output build/android/pulse.jar build/android/Pulse.class
+adb push build/android/pulse.jar /data/local/tmp/pulse.jar
+python3 "$bench/measure.py" "$ANDROID_SERIAL" --runs 5
+```
+
+The runner rotates launch order, force-stops only these apps, checks slider and Reset results, and prints JSON samples and medians. `activity_ms` is `am start -W` TotalTime. `first_surface_ms` estimates time from a shell uptime sample to the first presented app buffer (10 ms clock granularity, includes launch overhead). PSS is a point-in-time sample after UI discovery. `move_present_ms` measures from a synthetic MOVE to the next SurfaceFlinger presentation of the app layer, not the first changed pixel or physical touch-to-photon latency. On an x86 emulator the Rattle library uses ARM translation while Kotlin runs under ART. Repeat on hardware before drawing conclusions about platform performance.
 
 ## WebAssembly
 

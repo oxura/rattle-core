@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add direct ARM64 scalar C imports to the Android build and move instanced GLES submission to Rattle. Run `./ports/arm64/setup.sh` to rebuild the cross-linker before building apps.
+- Replace `Reply::TILE` and `changed_tile()` with `Reply::PATCH` and `changed_control()` for keyed scene updates, including sliders and sheets. Scenes can request 90 or 120 Hz on supported displays. Add an optional [Android comparison](docs/platforms.md#compare-android-runtimes).
+
 - Add themed Rattle UI components, batched state updates, a navigation stack, pinned navigation, sliders and modal surfaces. [Pocket](docs/platforms.md#scene-components-and-state) demonstrates local storage, deposit tracking and undo.
 - Add a Rattle layout tree and a single-surface OpenGL ES 3.0 renderer with gradient materials, text caching, accessible actions and animated transitions. `examples/rounds.rt` shows a 96-stop inspection route and a filtered review screen.
 - Batch disk snapshots with UI events and move disk-backed startup off the UI thread. The ARM64 port can keep more locals in registers and uses 16-byte SIMD copies.

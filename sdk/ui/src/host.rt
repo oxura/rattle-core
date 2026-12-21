@@ -102,8 +102,8 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
             _ => return 0,
         };
         flags = session.app.update(event).flags;
-        if flags & Reply::TILE.flags != 0 {
-            if op != TOGGLE { return 0; }
+        if flags & Reply::PATCH.flags != 0 {
+            if !matches!(op, TOGGLE | SLIDE | PRESS) { return 0; }
             patch = Some(binding);
         }
     }

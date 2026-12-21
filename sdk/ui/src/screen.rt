@@ -56,8 +56,8 @@ impl<'a, M: Copy> Screen<'a, M> {
         Self { out: Writer::new(bytes), label: 0, bindings, viewport, patch }
     }
 
-    /// Some only for Reply::TILE. Emit the same keyed tile exactly once.
-    pub fn changed_tile(&self) -> Option<M> { self.patch.map(|old| old.message) }
+    /// Some only for Reply::PATCH. Re-emit the initiating key exactly once.
+    pub fn changed_control(&self) -> Option<M> { self.patch.map(|old| old.message) }
 
     pub(crate) fn start_body(&mut self) {
         self.bindings.prefix = self.bindings.count;
@@ -86,12 +86,23 @@ impl<'a, M: Copy> Screen<'a, M> {
     }
 
     pub(crate) fn control(&mut self, kind: u8, key: u32, label: &str, event: u64, message: M) {
+        self.bind(kind, key, label, event, message, 0);
+    }
+
+    fn bind(&mut self, kind: u8, key: u32, label: &str, event: u64, message: M, limit: u32) {
         let i = if let Some(old) = self.patch {
-            if kind & 127 != 24 || old.key != key || self.bindings.lookup(old.token).is_none() {
+            // Usually just the initiating slot. Other dependent actions also need
+            // fresh tokens (e.g. a submit button bound to a changed amount).
+            let slot = if old.key == key { Some((old.token & 127) as usize) } else {
+                (self.bindings.first..self.bindings.count).find(|&j|
+                    matches!(self.bindings.slots[j], Some(b) if b.key == key))
+            };
+            let Some(i) = slot else { self.out.failed = true; return; };
+            if !matches!(self.bindings.slots[i], Some(b) if b.kind == event && b.token != (self.bindings.generation | i as u32)) {
                 self.out.failed = true;
                 return;
             }
-            (old.token & 127) as usize
+            i
         } else {
             let i = self.bindings.count;
             if i >= self.bindings.slots.len() || key == 0 || key > 0x00ff_ffff {
@@ -102,14 +113,13 @@ impl<'a, M: Copy> Screen<'a, M> {
             i
         };
         let token = self.bindings.generation | i as u32;
-        self.bindings.slots[i] = Some(Binding { kind: event, token, key, message, limit: 0 });
+        self.bindings.slots[i] = Some(Binding { kind: event, token, key, message, limit });
         self.widget(kind, key, token, label);
     }
 
     pub(crate) fn range(&mut self, key: u32, message: M, label: &str, value: u32, max: u32) {
-        self.control(42, key, "", SLIDE, message);
+        self.bind(42, key, "", SLIDE, message, max);
         if self.out.failed { return; }
-        self.bindings.slots[self.bindings.count - 1].as_mut().unwrap().limit = max;
         self.out.word(value);
         self.out.word(max);
         self.append(label);

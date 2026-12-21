@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+use std::simd::prelude::*;
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
+
+unsafe extern "C" {
+    fn seven(p: *mut u8, b: i8, c: u16, d: i32, e: u64, f: usize, g: u64) -> *mut u8;
+    fn eight(a: u32, b: u64, c: i32, d: u64, e: u32, f: u64, g: i64, h: u64) -> u64;
+}
+
+pub struct App { bits: u64, pointer_ok: bool, selected: [u8; 64] }
+
+impl Application for App {
+    type Message = u8;
+    const VERSION: u32 = 1;
+    fn init() -> Self {
+        let mut byte = 0u8;
+        let p = &mut byte as *mut u8;
+        let result = unsafe { seven(p, -5, 60000, -123456, 0x100000001, 9, 0x200000003) };
+        let pointer_ok = p == result && byte == 42;
+        let bits = unsafe { eight(1, 2, -3, 4, 5, 6, -0x100000002, 0x80000000000000a5) };
+        // A live value with both the bottom and the top lane set.
+        let mask = Mask::<i8, 64>::from_bitmask(bits);
+        let selected = mask.select(u8x64::splat(9), u8x64::splat(3)).to_array();
+        Self { bits: mask.to_bitmask(), pointer_ok, selected }
+    }
+    fn update(&mut self, _: Event<u8>) -> Reply { Reply::QUIET }
+    fn view(&self, ui: &mut Screen<u8>) { ui.metric("Top lane", (self.bits >> 63) as u32); }
+    fn save(&self, out: &mut Writer) {
+        out.word(self.bits as u32);
+        out.word((self.bits >> 32) as u32);
+        out.byte(self.pointer_ok as u8);
+        for &lane in &self.selected { out.byte(lane); }
+    }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let bits = input.word()? as u64 | ((input.word()? as u64) << 32);
+        let pointer_ok = input.byte()? == 1;
+        let mut selected = [0; 64];
+        for lane in &mut selected { *lane = input.byte()?; }
+        Some(Self { bits, pointer_ok, selected })
+    }
+}

@@ -38,13 +38,13 @@ impl Application for App {
         if let Event::Toggle(i, checked) = event && self.checked[i] != checked {
             self.checked[i] = checked;
             if checked { self.completed += 1; } else { self.completed -= 1; }
-            return if self.remaining { Reply::RENDER } else { Reply::TILE };
+            return if self.remaining { Reply::RENDER } else { Reply::PATCH };
         }
         Reply::QUIET
     }
 
     fn view(&self, ui: &mut Screen<usize>) {
-        if ui.changed_tile().is_none() { ui.scene_page(if self.remaining { 2 } else { 1 }); }
+        if ui.changed_control().is_none() { ui.scene_page(if self.remaining { 2 } else { 1 }); }
         let summary = format!("{} of {COUNT} checked", self.completed);
         let title = if ui.width() < ui.scaled(185) + 40 { Style::InverseBody } else { Style::InverseTitle };
         let name = if self.remaining { "Remaining" } else { "Gate checks" };
@@ -53,7 +53,7 @@ impl Application for App {
                        Cell(6, Progress(self.completed * 100 / COUNT as u32)), Cell(0, Space)];
         let banner = Material { from: 0xff103849, to: 0xff086053, radius: 22, shadow: 5 };
         ui.panel(1000, ui.scaled(132), &Surface(banner, &Inset(20, 0, &Column(0, &heading))));
-        if ui.changed_tile().is_none() {
+        if ui.changed_control().is_none() {
             let link = if self.remaining { "Back to all gates" } else { "Review remaining" };
             ui.scene_action(1001, COUNT, self.remaining, ui.scaled(56), &Label(Style::Action, link));
         }
@@ -61,7 +61,7 @@ impl Application for App {
             ui.panel(1002, ui.scaled(72), &Label(Style::Body, "All gates checked"));
         }
         let compact = ui.width() < ui.scaled(230);
-        let range = if let Some(i) = ui.changed_tile() { i..i + 1 } else { 0..COUNT };
+        let range = if let Some(i) = ui.changed_control() { i..i + 1 } else { 0..COUNT };
         for i in range {
             let checked = self.checked[i];
             if self.remaining && checked { continue; }

@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: Apache-2.0
+// This build is only for the comparison apps, not the Rattle toolchain.
+buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.7.3'
+        classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.0'
+        classpath 'org.jetbrains.kotlin:compose-compiler-gradle-plugin:2.1.0'
+    }
+}
+subprojects {
+    repositories { google(); mavenCentral() }
+    apply plugin: 'com.android.application'
+    apply plugin: 'org.jetbrains.kotlin.android'
+    android {
+        namespace 'org.oxura.bench'
+        compileSdk 35
+        compileOptions {
+            sourceCompatibility JavaVersion.VERSION_17
+            targetCompatibility JavaVersion.VERSION_17
+        }
+        defaultConfig {
+            minSdk 26
+            targetSdk 35
+        }
+        sourceSets.main.manifest.srcFile rootProject.file('AndroidManifest.xml')
+        buildTypes.release {
+            signingConfig signingConfigs.debug
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+        }
+    }
+}

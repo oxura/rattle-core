@@ -30,7 +30,7 @@ public final class RattleActivity extends Activity {
     private static final int OPEN = 0, PRESS = 1, TOGGLE = 2, SUBMIT = 3, SAVE = 4,
         CLOSE = 5, CONFIG = 6, STORE = 7, CHANGE = 8, PICK = 9;
     private static final int BODY_ONLY = 1 << 24, QUIET = 1 << 25, PERSIST = 1 << 26;
-    private static final int ATTACH_STORE = 1 << 8, ATTACHED = 1 << 27, TILE_ONLY = 1 << 28;
+    private static final int ATTACH_STORE = 1 << 8, ATTACHED = 1 << 27, PATCH = 1 << 28;
     private static final int TITLE = 1, HEADING = 2, TEXT = 3, ERROR = 4, METRIC = 5,
         PROGRESS = 6, NUMBER = 7, PRIMARY = 8, SECONDARY = 9, SEND = 10, FIELD = 11, CHECK = 12,
         PAGE = 13, BACK = 14, FOCUS = 15, EDIT = 16, BODY = 17, SEED = 18, DATE = 19,
@@ -244,7 +244,7 @@ public final class RattleActivity extends Activity {
                 scroll = null;
                 back = null;
             }
-            scene.bind(buffer, (flags & TILE_ONLY) != 0);
+            scene.bind(buffer, (flags & PATCH) != 0);
             if (Build.VERSION.SDK_INT >= 33) syncBack();
             binding = false;
             return;

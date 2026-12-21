@@ -29,7 +29,7 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
-def native(work, project, probe, optimize):
+def native(work, project, probe, optimize, c_sources=()):
     dev = arm64.dev
     ui = dev._label('//sdk/ui:ui')
     standalone = project if project.is_file() else None
@@ -50,9 +50,22 @@ def native(work, project, probe, optimize):
     run(cc, '-c', asm, '-o', objects[0])
     run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden',
         '-c', PORT / 'bridge.c', '-o', objects[1])
+    for i, source in enumerate(c_sources):
+        obj = work / f'extension{i}.o'
+        run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden', '-c', source, '-o', obj)
+        objects.append(obj)
+    # Keep context-bound GLES imports out of the static Bionic application probe.
+    gpu = work / 'gpu'
+    gpu.mkdir()
+    units = [(dev.Target('', 'scene_gpu'), '/src/ports/android/src/gpu.rt', [dev.CORE])]
+    draw = arm64.build(ROOT, units, target, gpu).rename(gpu / 'draw.s')
+    run(cc, '-c', draw, '-o', gpu / 'draw.o')
+    run(NDK / 'llvm-objcopy', '--redefine-sym', 'rattle_entry=rattle_gpu', gpu / 'draw.o')
     lib = work / 'librattle.so'
     run(cc, '-shared', '-Wl,-soname,librattle.so,-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
-        '-Wl,--build-id=sha1', '-s', *objects, '-o', lib)
+        '-Wl,--build-id=sha1', '-s', *objects, gpu / 'draw.o', PORT / 'gpu.c',
+        '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden',
+        '-Wl,--as-needed', '-lGLESv3', '-landroid', '-llog', '-o', lib)
     if probe:
         test = work / 'probe'
         run(cc, '-O2', '-static', probe, *objects, '-o', test)
@@ -136,6 +149,8 @@ def package(work, lib, name, package_id):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('project', type=Path, help='single .rt file or application directory in this checkout')
+    parser.add_argument('--c-source', action='append', type=Path, default=[],
+                        help='compile a trusted C source with the NDK and link it into the app (repeatable)')
     parser.add_argument('--probe', type=Path, help='also link a static Bionic test and run it under QEMU')
     parser.add_argument('--optimize', action=argparse.BooleanOptionalAction, default=True,
                         help='run upstream MIR optimization before ARM64 emission (default: enabled)')
@@ -151,7 +166,10 @@ if __name__ == '__main__':
         parser.error('name must match [a-z][a-z0-9_]*')
     if args.probe and not shutil.which('qemu-aarch64-static'):
         parser.error('install qemu-aarch64-static to run the probe')
-    for path in (ANDROID, TOOLS / 'aapt2', NDK / 'aarch64-linux-android26-clang'):
+    for source in args.c_source:
+        if not source.is_file() or source.suffix != '.c':
+            parser.error(f'expected a C source file: {source}')
+    for path in (ANDROID, TOOLS / 'aapt2', NDK / 'aarch64-linux-android26-clang', NDK / 'llvm-objcopy'):
         if not path.is_file():
             parser.error(f'missing {path}; check ANDROID_HOME and the Android SDK packages')
     if not (arm64.OUT / 'arm64-link').is_file():
@@ -162,7 +180,7 @@ if __name__ == '__main__':
         with (OUT / '.lock').open('w') as lock, TemporaryDirectory(dir=OUT) as folder:
             fcntl.flock(lock, fcntl.LOCK_EX)
             stage = Path(folder)
-            lib = native(stage, project, args.probe, args.optimize)
+            lib = native(stage, project, args.probe, args.optimize, [p.resolve() for p in args.c_source])
             package(stage, lib, name, 'org.oxura.rattle.' + name)
     except subprocess.CalledProcessError as error:
         sys.exit(f'Android build failed at {Path(error.cmd[0]).name} (exit {error.returncode})')

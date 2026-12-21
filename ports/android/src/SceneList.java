@@ -5,10 +5,15 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Rect;
 import android.opengl.GLSurfaceView;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Parcelable;
 import android.os.SystemClock;
 import android.util.SparseIntArray;
+import android.view.Display;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.Window;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
@@ -41,7 +46,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     private int startY, slider, startValue, drag;
     private boolean outside, canPull, pulling;
     private float scale = 1, velocity;
-    private long last;
+    private long last, lastPull;
     private boolean tracking, pending;
     private final Runnable tick = this::advance;
     private final Runnable redraw = this::requestRender;
@@ -71,6 +76,28 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
         setEGLConfigChooser(8, 8, 8, 0, 0, 0);
         setRenderer(this);
         setRenderMode(RENDERMODE_WHEN_DIRTY);
+    }
+
+    // Request a supported mode, not a timer. Android may decline for battery or thermal reasons.
+    @Override public void surfaceCreated(SurfaceHolder holder) {
+        super.surfaceCreated(holder);
+        Display display = getDisplay();
+        Display.Mode current = display.getMode(), best = current;
+        for (Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                    && mode.getRefreshRate() > best.getRefreshRate() && mode.getRefreshRate() <= 120.5f)
+                best = mode;
+        }
+        if (best.getRefreshRate() < 89) return;
+        if (Build.VERSION.SDK_INT >= 30) {
+            holder.getSurface().setFrameRate(best.getRefreshRate(), Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        } else if (best != current) {
+            Window window = ((android.app.Activity)getContext()).getWindow();
+            android.view.WindowManager.LayoutParams params = window.getAttributes();
+            params.preferredDisplayModeId = best.getModeId();
+            window.setAttributes(params);
+        }
     }
 
     @Override public void onSurfaceCreated(GL10 gl, EGLConfig config) {
@@ -112,6 +139,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
             coast.forceFinished(true);
             if (next.layer == SHEET && ValueAnimator.areAnimatorsEnabled()) {
                 drag = next.viewport(getHeight());
+                lastPull = SystemClock.uptimeMillis();
                 schedule();
             }
         }
@@ -174,7 +202,9 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
         pending = false;
         if (coast.computeScrollOffset()) { move(coast.getCurrY()); schedule(); }
         if (drag > 0 && !pulling) {
-            drag = ValueAnimator.areAnimatorsEnabled() ? (int)(drag * .68f) : 0;
+            long now = SystemClock.uptimeMillis();
+            drag = ValueAnimator.areAnimatorsEnabled() ? (int)(drag * Math.exp(-.023 * (now - lastPull))) : 0;
+            lastPull = now;
             if (drag > 0) schedule();
             publish();
         }
@@ -223,6 +253,11 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
         if (item.value != clamped) host.slide(item, clamped);
     }
 
+    private void slideAt(Item item, int x) {
+        float edge = gutter + 14 * dp;
+        slide(item, Math.round(item.max * (x - edge) / Math.max(1, getWidth() - 2 * edge)));
+    }
+
     @Override public boolean onTouchEvent(MotionEvent e) {
         if (frame == null) return false;
         int action = e.getActionMasked();
@@ -242,6 +277,8 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
             slider = 0;
             down = i < 0 || interrupted || frame.rows[i].kind == PANEL ? 0 : frame.rows[i].key;
             if (down != 0 && frame.rows[i].kind == SLIDER) {
+                // The independent GL thread can render this move before the next UI vsync.
+                requestUnbufferedDispatch(e);
                 slider = down;
                 startValue = frame.rows[i].value;
                 down = 0;
@@ -249,35 +286,40 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
             press = down;
             velocity = 0; scale = 1; last = 0;
             host.pointer(10, x, y, time, slop);
-            advance();
-            publish();
+            // A slider follows the finger before touch slop is crossed. Vertical
+            // intent or cancellation must restore the value from ACTION_DOWN.
+            if (slider != 0) slideAt(frame.rows[i], x);
+            else if (press != 0) advance();
+            else publish();
         } else if (tracking) {
             boolean cancel = action == MotionEvent.ACTION_CANCEL || e.getPointerCount() != 1 || e.getPointerId(0) != pointer;
             boolean up = action == MotionEvent.ACTION_UP;
             long cmd = host.pointer(cancel ? 13 : up ? 12 : 11, x, y, time, slop);
             int type = (int)(cmd >>> 32), value = (int)cmd, key = down;
             if (cancel || up) tracking = false;
-            if (type != 0 || !tracking) { down = 0; schedule(); }
+            if (type != 0 || !tracking) {
+                down = 0;
+                if (press != 0 || type == 2) schedule();
+            }
             if (outside) {
                 if (type == 3 && backdrop(x, y)) back();
                 return true;
             }
             if (slider != 0) {
                 int index = frame.keys.get(slider, -1);
-                if (type == 1 || index < 0) slider = 0;
+                if (index < 0 || frame.rows[index].kind != SLIDER) slider = 0;
                 else {
-                    if (cancel || up || type == 5) {
-                        Item item = frame.rows[index];
-                        float edge = gutter + 14 * dp;
-                        slide(item, cancel ? startValue : Math.round(item.max * (x - edge) / Math.max(1, getWidth() - 2 * edge)));
-                    }
-                    if (!tracking) slider = 0;
-                    return true;
+                    Item item = frame.rows[index];
+                    if (cancel || type == 1) slide(item, startValue);
+                    else slideAt(item, x);
+                    if (!tracking || type == 1) slider = 0;
+                    if (type != 1) return true;
                 }
             }
             if (pulling || type == 1 && canPull && scroll == 0 && y > startY) {
                 drag = Math.max(0, y - startY);
                 pulling = tracking;
+                lastPull = SystemClock.uptimeMillis();
                 if (up && drag > Math.min(frame.viewport(getHeight()) / 3, dp * 108)) back();
                 else { publish(); if (!tracking) schedule(); }
                 return true;

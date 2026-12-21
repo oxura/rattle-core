@@ -139,15 +139,16 @@ final class SceneFrame {
         byte[] records = new byte[scratch.remaining()];
         scratch.get(records);
         ByteBuffer data = ByteBuffer.wrap(records).order(ByteOrder.LITTLE_ENDIAN);
+        if (patch) return new SceneFrame(previous, data, true, density, previous.below);
         SceneFrame base = previous != null && previous.below != null ? previous.below : previous;
-        SceneFrame main = new SceneFrame(base, data, patch, density, null);
+        SceneFrame main = new SceneFrame(base, data, false, density, null);
         if (data.get(data.position()) == 0) return main;
         return new SceneFrame(previous, data, false, density, main);
     }
 
     private SceneFrame(SceneFrame previous, ByteBuffer data, boolean patch, float density, SceneFrame base) {
         below = base;
-        layer = base == null ? PAGE : data.get(data.position());
+        layer = patch ? previous.layer : base == null ? PAGE : data.get(data.position());
         padding = Math.round((layer == SHEET ? 28 : layer == DIALOG ? 16 : 12) * density);
         boolean header = !patch && data.get(data.position()) == layer;
         background = header ? data.getInt(data.position()+1) : patch ? previous.background : 0;
@@ -169,7 +170,8 @@ final class SceneFrame {
             Item item = new Item(data, bits);
             int index = keys.get(item.key, -1);
             if (patch) {
-                if (index < 0 || updated[index].kind != kind || kind != PANEL && kind != TILE)
+                if (index < 0 || updated[index].kind != kind || updated[index] != previous.rows[index]
+                    || item.columns != 1 || previous.rows[index].columns != 1 || kind == NAV)
                     throw new IllegalStateException("Patch changed item identity");
                 resize |= updated[index].height != item.height;
                 updated[index] = item;
@@ -189,7 +191,9 @@ final class SceneFrame {
                 list.add(item);
             }
         }
-        if (base != null && (pop < 0 || data.get(data.position()) != 0 || dock >= 0))
+        if (data.get(data.position()) != 0 && (patch || base != null))
+            throw new IllegalStateException("Cannot patch or nest overlay boundaries");
+        if (base != null && (pop < 0 || dock >= 0 && dock < (patch ? updated.length : list.size())))
             throw new IllegalStateException("An overlay needs one Back action and no navigation bar");
         back = pop;
         rows = patch ? updated : list.toArray(new Item[list.size()]);

@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Runs on the current EGL thread, separately from the application's mutable UI session.
+#![dialect(Rust)]
+
+const BUFFER: u32 = 0x8892; // GL_ARRAY_BUFFER
+const STREAM: u32 = 0x88e0; // GL_STREAM_DRAW
+const FLOAT: u32 = 0x1406;
+const STRIP: u32 = 5;
+const STRIDE: u32 = 5 * 16; // rect, UV bounds, two colors and effects
+
+unsafe extern "C" {
+    fn glBindBuffer(target: u32, buffer: u32);
+    fn glBufferData(target: u32, size: isize, data: *const u8, usage: u32);
+    fn glEnableVertexAttribArray(index: u32);
+    fn glVertexAttribPointer(index: u32, size: i32, ty: u32, normalized: u8, stride: i32, offset: *const u8);
+    fn glVertexAttribDivisor(index: u32, divisor: u32);
+    fn glBufferSubData(target: u32, offset: isize, size: isize, data: *const u8);
+    fn glDrawArraysInstanced(mode: u32, first: i32, vertices: i32, instances: i32);
+}
+
+/// A zero length initializes the VBO. Each later call uploads just the populated prefix.
+pub unsafe fn rattle_entry(data: *mut u8, bytes: u64, vbo: u32, capacity: u32) -> u64 {
+    if bytes > capacity as u64 || capacity == 0 || capacity % STRIDE != 0 || bytes % STRIDE as u64 != 0 {
+        return 0;
+    }
+    unsafe {
+        glBindBuffer(BUFFER, vbo);
+        if bytes == 0 {
+            glBufferData(BUFFER, capacity as isize, core::ptr::null(), STREAM);
+            for i in 0..5u32 {
+                glEnableVertexAttribArray(i);
+                glVertexAttribPointer(i, 4, FLOAT, 0, STRIDE as i32, core::ptr::without_provenance(i as usize * 16));
+                glVertexAttribDivisor(i, 1);
+            }
+        } else {
+            glBufferSubData(BUFFER, 0, bytes as isize, data);
+            glDrawArraysInstanced(STRIP, 0, 4, (bytes / STRIDE as u64) as i32);
+        }
+    }
+    1
+}

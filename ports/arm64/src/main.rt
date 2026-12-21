@@ -12,19 +12,6 @@ use mir_optimizer::Budget;
 use pool::Pool;
 use object::Rope;
 
-fn check_imports(bodies: &Bodies, android_entry: bool) -> Result<(), String> {
-    for name in bodies.foreign() {
-        // The compiler records both the linker symbol and the generated call adapter.
-        if !android_entry || !matches!(name.as_str(),
-            "rattle_alloc" | "android_entry::rattle_alloc::adapter" |
-            "rattle_free" | "android_entry::rattle_free::adapter")
-        {
-            return Err(format!("foreign function `{}` needs an ABI adapter; not supported", name.as_str()));
-        }
-    }
-    Ok(())
-}
-
 fn unit(bodies: Bodies) -> Result<Unit, String> {
     let (functions, declarations) = bodies.into_items();
     let mut defined = Vec::with_capacity(functions.len());
@@ -70,12 +57,13 @@ fn link(args: &[String]) -> Result<(), String> {
     let optimize = args[1] == "aarch64-scalar-opt";
     let mut units = Vec::new();
     let mut inputs = Vec::new();
-    for (i, path) in args[4..].iter().enumerate() {
+    for path in &args[4..] {
         let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
         versions.push(version);
-        // Only the SDK's final entry unit imports the two scalar allocator shims.
-        let android_entry = os.is_none() && args[2] == "android_entry" && i + 5 == args.len();
-        check_imports(&bodies, android_entry)?;
+        // Only the freestanding object path has a system linker to resolve C imports.
+        if os.is_some() && let Some(name) = bodies.foreign().first() {
+            return Err(format!("foreign function `{}` requires the scalar target", name.as_str()));
+        }
         if optimize { inputs.push(bodies); } else { units.push(unit(bodies)?); }
     }
     steps::check_versions(&versions)?;

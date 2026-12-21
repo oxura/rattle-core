@@ -236,3 +236,33 @@
                  }
                  Projection::Unaligned => {}
              }
+@@ -1707,15 +1712,9 @@
+                     let mut i: u64 = 0;
+                     while i < count {
+                         self.load_lane(*mask_op, i, X9)?;
+-                        if sign_shift > 0 {
+-                            self.b.emit(lsr_imm(X9, X9, sign_shift));
+-                        }
+-                        self.b.emit(movz(X10, 1, 0));
+-                        self.b.emit(and_reg(X9, X9, X10));
+-                        if i > 0 {
+-                            self.b.emit(lsl_imm(X9, X9, i as u32));
+-                        }
+-                        self.b.emit(orr_reg(X0, X0, X9));
++                        // UBFX extracts one bit; ORR can shift its second operand for free.
++                        self.b.emit(ubfm64(X9, X9, sign_shift, sign_shift));
++                        self.b.emit(orr_reg(X0, X0, X9) | (((i as u32) & 63) << 10));
+                         i = i.wrapping_add(1);
+                     }
+                     self.store_word(to, X0);
+@@ -2182,9 +2181,7 @@
+             }
+             Mask::SetBits(op) => {
+                 self.load_word(op, X0);
+-                self.b.emit(lsr_imm(X0, X0, lane as u32));
+-                self.b.emit(movz(X9, 1, 0));
+-                self.b.emit(and_reg(X0, X0, X9));
++                self.b.emit(ubfm64(X0, X0, lane as u32, lane as u32));
+             }
+             Mask::FirstLanes(op) => {
+                 self.load_word(op, X0);

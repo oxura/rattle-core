@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+// Run via adb shell app_process, never linked into the measured applications.
+import android.app.Instrumentation;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.MotionEvent;
+
+public final class Pulse {
+    private static final Instrumentation input = new Instrumentation();
+
+    private static void send(long down, int action, int x, int y) {
+        MotionEvent event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0);
+        event.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+        input.sendPointerSync(event);
+        event.recycle();
+    }
+
+    public static void main(String[] args) {
+        Looper.prepare();
+        int start = Integer.parseInt(args[0]), end = Integer.parseInt(args[1]);
+        int y = Integer.parseInt(args[2]);
+        long down = SystemClock.uptimeMillis();
+        System.out.println(System.nanoTime());
+        send(down, MotionEvent.ACTION_DOWN, start, y);
+        SystemClock.sleep(300);
+        System.out.println(System.nanoTime());
+        send(down, MotionEvent.ACTION_MOVE, end, y);
+        SystemClock.sleep(200);
+        System.out.println(System.nanoTime());
+        send(down, MotionEvent.ACTION_UP, end, y);
+    }
+}

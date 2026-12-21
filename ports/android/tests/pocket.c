@@ -34,7 +34,9 @@ static int exercise(void) {
     CHECK(!send_event(PRESS, open, 0)); // valid token, behind the modal
     CHECK(!send_event(PRESS, slider, 0) && !send_event(SLIDE, slider, 240));
     CHECK(send_event(SLIDE, slider, 9) == 1ULL << 57); // unchanged, no new frame
-    CHECK(send_event(SLIDE, slider, 0) && text("$5"));
+    CHECK(send_event(SLIDE, slider, 0) >> 60 == 1 && text("$5"));
+    // A slider update must not send the hidden page or invalidate Cancel.
+    CHECK(action(72) && action(74) && !action(41) && !action(75) && !text("Recent deposits"));
     slider = action(72);
     CHECK(!send_event(PRESS, record, 0)); // superseded frame
     CHECK(send_event(SLIDE, slider, 238) && text("$1195"));

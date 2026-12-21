@@ -160,18 +160,23 @@ impl App {
         if self.nav.current() == DEPOSIT {
             let i = (self.nav.path()[1] - DETAIL) as usize;
             let max = (TARGET[i] - self.saved[i]) / STEP;
-            ui.overlay(DEPOSIT, t, Overlay::Sheet);
-            ui.panel(70, ui.scaled(34), &Text(Body, Center, t.ink, NAME[i]));
+            let full = ui.changed_control().is_none();
+            if full {
+                ui.overlay(DEPOSIT, t, Overlay::Sheet);
+                ui.panel(70, ui.scaled(34), &Text(Body, Center, t.ink, NAME[i]));
+            }
             let amount = format!("${}", self.amount);
             ui.panel(71, ui.scaled(60), &Text(Amount, Center, t.ink, &amount));
             if max > 1 {
                 ui.slider(72, Adjust, t, "Deposit in $5 steps", self.amount / STEP - 1, max - 1);
+            }
+            if full && max > 1 {
                 let high = format!("${}", max * STEP);
                 let bounds = [Cell(0, Text(Note, Start, t.muted, "$5")), Cell(0, Text(Note, End, t.muted, &high))];
                 ui.panel(73, ui.scaled(32), &Row(0, &bounds));
             }
             ui.action_button(74, Record, t, Button::Primary, "Record deposit");
-            ui.action_button(75, Back, t, Button::Cancel, "Cancel");
+            if full { ui.action_button(75, Back, t, Button::Cancel, "Cancel"); }
         } else if self.nav.current() == UNDO {
             ui.overlay(UNDO, t, Overlay::Dialog);
             let last = self.ledger.last().unwrap();
@@ -215,7 +220,12 @@ impl Application for App {
                 self.amount = (TARGET[i] - self.saved[i]).min(50);
                 self.nav.push(DEPOSIT, &mut changes);
             }
-            Event::Slide(Adjust, value) => changes.set(&mut self.amount, (value + 1) * STEP),
+            Event::Slide(Adjust, value) => {
+                let next = (value + 1) * STEP;
+                if self.amount == next { return Reply::QUIET; }
+                self.amount = next;
+                return Reply::PATCH;
+            }
             Event::Press(Record) => {
                 let i = (self.nav.path()[1] - DETAIL) as usize;
                 if self.record(i, self.amount) {
@@ -240,6 +250,7 @@ impl Application for App {
 
     fn view(&self, ui: &mut Screen<Msg>) {
         let t = ui.theme();
+        if ui.changed_control().is_some() { self.overlays(ui, t); return; }
         let path = self.nav.path();
         let page = if path[0] == GOALS && path.len() > 1 { path[1] } else { path[0] };
         ui.themed_page(page, t);

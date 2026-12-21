@@ -29,8 +29,9 @@ final class SceneGpu {
     private final Context context;
     private final float dp;
     private final int ink, muted, accent, background, gutter;
-    private final FloatBuffer instances = ByteBuffer.allocateDirect(BATCH * STRIDE)
-        .order(ByteOrder.nativeOrder()).asFloatBuffer();
+    private static native void submit(ByteBuffer data, int bytes, int vbo);
+    private final ByteBuffer batch = ByteBuffer.allocateDirect(BATCH * STRIDE).order(ByteOrder.nativeOrder());
+    private final FloatBuffer instances = batch.asFloatBuffer();
     private int width, height, program, viewport, shift, vbo, atlas, atlasWidth, atlasHeight;
     private int blur, step, fbo, lowWidth, lowHeight;
     private final int[] layers = new int[2];
@@ -118,13 +119,8 @@ final class SceneGpu {
         shift = glGetUniformLocation(program, "shift");
         int[] id = new int[1];
         glGenBuffers(1, id, 0);
-        glBindBuffer(GL_ARRAY_BUFFER, vbo = id[0]);
-        glBufferData(GL_ARRAY_BUFFER, STRIDE * BATCH, null, GL_STREAM_DRAW);
-        for (int i = 0; i < 5; i++) {
-            glEnableVertexAttribArray(i);
-            glVertexAttribPointer(i, 4, GL_FLOAT, false, STRIDE, i * 16);
-            glVertexAttribDivisor(i, 1);
-        }
+        vbo = id[0];
+        submit(batch, 0, vbo);
         glGenTextures(1, id, 0);
         atlas = id[0];
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -210,10 +206,7 @@ final class SceneGpu {
 
     private void flush() {
         if (instances.position() == 0) return;
-        instances.flip();
-        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, instances.remaining() * 4, instances);
-        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, instances.limit() * 4 / STRIDE);
+        submit(batch, instances.position() * Float.BYTES, vbo);
         instances.clear();
     }
 

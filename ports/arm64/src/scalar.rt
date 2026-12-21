@@ -2,11 +2,12 @@
 //! A freestanding AAPCS64 entry point. Linked into the pinned emitter by setup.sh.
 //! Direct calls and static data. No process entry, TLS or OS.
 
-use crate::buf::{CodeBuf, FixupKind, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
+use crate::buf::{CodeBuf, FixupKind, KIND_FOREIGN_ADAPTER, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
 use crate::data::{Interner, encode_static};
 use crate::emit;
 use base::ItemId;
 use codegen::Unit;
+use foreign::{Crossing, Role};
 use layout::{ItemMap, Types};
 use limits::CompilationConfig;
 use mir::{Declaration, Entry, IntTy, PackedFunction, Ty};
@@ -68,6 +69,7 @@ fn append(out: &mut String, code: &CodeBuf) -> Result<(), String> {
                     let op = if link { "bl" } else { "b" };
                     write!(out, "    {op} .Lfn{}\n", fix.target.id)
                 }
+                KIND_FOREIGN_ADAPTER if link => write!(out, "    bl .Lc{}\n", fix.target.id),
                 KIND_SYSCALL if link => write!(out, "    bl .Lsys{}\n", fix.target.id),
                 KIND_RUNTIME if !link && matches!(fix.target.id, RT_OVERFLOW | RT_PANIC) => {
                     write!(out, "    b .Ltrap\n")
@@ -88,11 +90,44 @@ fn append(out: &mut String, code: &CodeBuf) -> Result<(), String> {
     Ok(())
 }
 
+fn word(ty: Ty) -> bool {
+    matches!(ty, Ty::RawPointer | Ty::Usize | Ty::Isize |
+        Ty::Int(IntTy::I8 | IntTy::U8 | IntTy::I16 | IntTy::U16 |
+                IntTy::I32 | IntTy::U32 | IntTy::I64 | IntTy::U64))
+}
+
+// Rattle passes six integer registers, then eight-byte stack slots. AAPCS64
+// has eight registers. A tail branch leaves LR and the callee-saved set intact.
+#[partial]
+fn import(out: &mut String, id: u64, crossing: &Crossing) -> Result<(), String> {
+    let name = crossing.name().as_str();
+    let Some(symbol) = crossing.symbol() else {
+        return Err(format!("scalar: no C symbol for `{name}`"));
+    };
+    let symbol = symbol.as_str();
+    if symbol.is_empty() || symbol == "rattle_entry" || !symbol.bytes().enumerate().all(|(i, c)|
+        c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())) {
+        return Err(format!("scalar: invalid C symbol for `{name}`"));
+    }
+    let header = crossing.header().get();
+    let count = header.parameters.len();
+    if !matches!(crossing.role(), Role::Import) || header.generics.parameter_count != 0
+        || count > 8 || !header.parameters.clone().enumerate().all(|(i, ty)| !crossing.is_slice(i) && word(ty))
+        || !(header.result == Ty::Unit || word(header.result)) {
+        return Err(format!("scalar: unsupported C ABI for `{name}`; expected up to eight integer/pointer arguments and an integer, pointer or unit result"));
+    }
+    write!(out, ".Lc{id}:\n").map_err(|_| String::from("scalar: cannot write C adapter"))?;
+    if count == 7 { out.push_str("    ldr x6, [sp]\n"); }
+    if count == 8 { out.push_str("    ldp x6, x7, [sp]\n"); }
+    write!(out, "    b {symbol}\n").map_err(|_| String::from("scalar: cannot write C branch"))
+}
+
 #[partial]
 pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Result<String, String> {
     let mut items = ItemMap::new(limits);
     let mut functions: HashMap<u64, &PackedFunction> = HashMap::new();
     let mut statics = HashMap::new();
+    let mut foreign = HashMap::new();
     for unit in crates {
         for f in unit.functions() {
             functions.insert(f.id().to_bits(), f.item());
@@ -100,8 +135,17 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
         for d in unit.declarations() {
             let decl = d.item().get();
             items.insert(d.id(), &decl);
-            if matches!(decl, Declaration::Static(_)) {
+            if let Declaration::Static(st) = &decl {
                 statics.insert(d.id().to_bits(), d);
+                if let Some(crossing) = crate::extract_crossing(d.id(), st)
+                    && matches!(crossing.role(), Role::Import | Role::ShimImport)
+                {
+                    let adapter = foreign::adapter_name(crossing.name().as_str());
+                    let id = object::foreign_id(adapter.as_str()).to_bits();
+                    if foreign.insert(id, crossing).is_some() {
+                        return Err(format!("scalar: duplicate adapter `{}`", adapter.as_str()));
+                    }
+                }
             }
         }
     }
@@ -122,11 +166,10 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
     let mut interner = Interner::new();
     interner.intern_callee(id, Vec::new());
     let mut out = String::from(ENTRY);
-    let foreign = HashMap::new();
-    let allocate = object::foreign_id("android_entry::rattle_alloc::adapter");
-    let free = object::foreign_id("android_entry::rattle_free::adapter");
-    if name == "android_entry" && (functions.contains_key(&allocate.to_bits()) || functions.contains_key(&free.to_bits())) {
-        return Err(String::from("scalar: allocator import conflicts with a definition"));
+    for (adapter, crossing) in &foreign {
+        if functions.contains_key(adapter) {
+            return Err(format!("scalar: conflicting import `{}`", crossing.name().as_str()));
+        }
     }
     let mut index = 0usize;
     while let Some(key) = interner.worklist.get(index).copied() {
@@ -188,20 +231,20 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
             out.push_str(".popsection\n");
             continue;
         }
+        if key.kind == KIND_FOREIGN_ADAPTER {
+            let Some(crossing) = interner.foreign_adapters.get(key.id as usize)
+                .and_then(|id| foreign.get(&id.to_bits())) else {
+                return Err(String::from("scalar: unresolved foreign crossing"));
+            };
+            import(&mut out, key.id, crossing)?;
+            continue;
+        }
         if key.kind != KIND_FUNCTION {
             return Err(String::from("scalar: expected only functions in the call graph"));
         }
         let Some(callee) = interner.callees.get(key.id as usize).cloned() else {
             return Err(String::from("scalar: missing callee"));
         };
-        // Both shims have only word arguments and a pointer or void result.
-        // This is not a general C ABI adapter. The SDK declares the imports.
-        if name == "android_entry" && (callee.id == allocate || callee.id == free) {
-            let symbol = if callee.id == allocate { "rattle_alloc" } else { "rattle_free" };
-            write!(out, ".Lfn{}:\n    b {symbol}\n", key.id)
-                .map_err(|_| String::from("scalar: cannot write allocator branch"))?;
-            continue;
-        }
         let Some(&packed) = functions.get(&callee.id.to_bits()) else {
             return Err(String::from("scalar: missing function body"));
         };
