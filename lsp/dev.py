@@ -3,6 +3,7 @@
 
 import argparse
 import ast
+import fcntl
 import hashlib
 import json
 import os
@@ -60,6 +61,7 @@ def _label(text, package=''):
 SDK_LIBS = {Target(f'library/{name}', name): f'/sdk/lib/{name}' for name in LIBS.split(',')}
 CORE = _label('//library/core')
 STD = _label('//library/std')
+UI = _label('//sdk/ui')
 # Shared by the executable build and the project that checks the server itself.
 DIRECT = tuple(_label(label) for label in (
     '//compiler/base', '//compiler/syntax', '//tools/format', '//compiler/driver',
@@ -104,10 +106,7 @@ def _proof_config(kind, fields, root):
     return ''
 
 
-def _rules(repo, package, manifests=None):
-    # Parse only top-level declarations. In particular, never load .bzl files,
-    # evaluate expressions, or invoke Bazel on a workspace supplied by the client.
-    path = repo / package / 'BUILD.bazel'
+def _manifest(repo, path, manifests):
     if not path.resolve().is_relative_to(repo) or not path.is_file():
         raise ValueError(f'missing or out-of-workspace package: {path}')
     with path.open('rb') as source:
@@ -117,6 +116,14 @@ def _rules(repo, package, manifests=None):
     text = data.decode('utf-8')
     if manifests is not None:
         manifests[path.relative_to(repo).as_posix()] = text
+    return text
+
+
+def _rules(repo, package, manifests=None):
+    # Parse only top-level declarations. In particular, never load .bzl files,
+    # evaluate expressions, or invoke Bazel on a workspace supplied by the client.
+    path = repo / package / 'BUILD.bazel'
+    text = _manifest(repo, path, manifests)
     results = {}
     for statement in ast.parse(text, filename=str(path)).body:
         if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
@@ -219,10 +226,13 @@ def _compiler_root(target, source):
     return '/out/listings.rt' if target.name == 'table_listings' else f'/up/rattle/{source}'
 
 
-def _interfaces(box, graph):
+def _interfaces(box, graph, repo=UPSTREAM):
     # Like the pinned Bazel rules, produce layouts too for constant evaluation.
     INTERFACES.mkdir(exist_ok=True)
-    compiler = _digest([SDK / 'bin/rattle'])
+    # Don't hash the entire compiler on each app query. The trusted installation's
+    # identity changes on replacement or in-place writes, even with a restored mtime.
+    compiler = (_digest([SDK / 'bin/rattle']) if repo == UPSTREAM else
+                json.dumps(_stat_identity(SDK / 'bin/rattle')).encode())
     products = {target: _digest([SDK / 'lib' / (target.name + ext) for ext in ('.rti', '.rtc')])
                 for target in SDK_LIBS}
     with TemporaryDirectory(dir=OUT) as temp:
@@ -237,12 +247,12 @@ def _interfaces(box, graph):
             for dep in deps:
                 base = SDK_LIBS.get(dep, f'/out/interfaces/{dep.name}')
                 command.extend(['--interface', base + '.rti', '--codegen-interface', base + '.rtc'])
-            path = _compiler_root(target, root)
+            path = _compiler_root(target, root) if repo == UPSTREAM else f'/src/{root}'
             command.append(path)
             if path == '/out/listings.rt':
                 sources = [OUT / 'listings.rt']
             else:
-                sources = sorted(p for p in (UPSTREAM / root.parent).rglob('*') if p.is_file())
+                sources = sorted(p for p in (repo / root.parent).rglob('*') if p.is_file())
             key = hashlib.sha256(compiler + _digest(sources) + '\0'.join(command).encode())
             for dep in deps:
                 key.update(products[dep])
@@ -253,7 +263,7 @@ def _interfaces(box, graph):
                 if stamp.read_bytes() == key.digest() + product:
                     products[target] = product
                     continue
-            subprocess.run(sandbox + command, check=True)
+            subprocess.run(sandbox + command, check=True, stdin=subprocess.DEVNULL, stdout=sys.stderr)
             for path in outputs:
                 (Path(temp) / path.name).replace(path)
             products[target] = _digest(outputs)
@@ -308,24 +318,54 @@ def _plain(workspace):
     return units
 
 
+def _mount_interfaces(box, deps):
+    interfaces = []
+    for dep in deps:
+        for ext in ('.rti', '.rtc'):
+            path = INTERFACES / (dep.name + ext)
+            if not path.is_file() or path.is_symlink():
+                raise ValueError(f'missing trusted interface {path}; run ./dev.py build')
+            box.extend(['--ro-bind', path, f'/interfaces/{path.name}'])
+        interfaces.append(f'/interfaces/{dep.name}.rti')
+    return interfaces
+
+
+def _android(workspace, box):
+    manifests = {}
+    _manifest(workspace, workspace / 'rattle.toml', manifests)
+    if not (workspace / 'main.rt').resolve().is_relative_to(workspace):
+        raise ValueError('main.rt escapes workspace')
+
+    # Only trusted SDK sources participate in interface generation. Serialize
+    # cold starts so another launcher cannot consume a half-published pair.
+    repo = ROOT.parent
+    compiler = SANDBOX + ['--ro-bind', SDK, '/sdk', '--ro-bind', repo / 'sdk', '/src/sdk']
+    lock = os.open(OUT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _interfaces(compiler, crates(repo, [UI]), repo)
+    finally:
+        os.close(lock)
+    app = dict(name='app', root='main.rt', package='', binary=False, deps=[], std=True,
+               interfaces=_mount_interfaces(box, [UI]),
+               proof_unsupported='Android UI interfaces are not available to proof stages')
+    return workspace, [app], manifests, False
+
+
 def _project(workspace, targets, box):
     if not workspace.is_dir() or workspace == workspace.parent:
         raise ValueError('choose a workspace directory other than /')
     if workspace == ROOT and (ROOT / 'src/main.rt').is_file():
         if any(target != Target('', 'rattle_lsp') for target in targets):
             raise ValueError('the server target is //:rattle_lsp')
-        interfaces = []
-        for dep in DIRECT:
-            for ext in ('.rti', '.rtc'):
-                path = INTERFACES / (dep.name + ext)
-                if not path.is_file() or path.is_symlink():
-                    raise ValueError(f'missing trusted interface {path}; run ./dev.py build')
-                box.extend(['--ro-bind', path, f'/interfaces/{path.name}'])
-            interfaces.append(f'/interfaces/{dep.name}.rti')
         return workspace, [dict(name='rattle_lsp', root='src/main.rt', deps=[], package='', binary=True,
                                 proof_unsupported='server compiler interfaces are not available to proof stages',
-                                interfaces=interfaces, std=True)], {}, False
+                                interfaces=_mount_interfaces(box, DIRECT), std=True)], {}, False
     if not targets and not (workspace / 'BUILD.bazel').is_file():
+        # Standalone language-server releases have no compiler or Android SDK.
+        if ((workspace / 'rattle.toml').is_file() and (workspace / 'main.rt').is_file()
+                and (SDK / 'bin/rattle').is_file() and (ROOT.parent / UI.package / 'BUILD.bazel').is_file()):
+            return _android(workspace, box)
         return workspace, _plain(workspace), {}, True
 
     # A package may name siblings via // labels. Only inspect marker files,

@@ -8,6 +8,8 @@ The editor and agent endpoints use the same analysis code, not the same live buf
 
 For a `BUILD.bazel` package, the launcher reads literal `rattle_library`, `rattle_binary` and `program_test` declarations. It follows `deps` in dependency order and supplies trusted SDK interfaces. Use `--workspace` at the repository root and repeat `--target //package:name` to select particular roots. Without targets, the launcher considers the package's declarations and looks for a surrounding Bazel workspace for sibling packages. It does not execute Bazel, Starlark, macros or generators. This is not a general Bazel evaluator. Unsupported proof configuration can block verification even when analysis works.
 
+In a checkout or Android SDK, point `--workspace` at the directory created by `rattle new`. With top-level `rattle.toml` and `main.rt`, no `BUILD.bazel` and no explicit targets, the launcher checks `main.rt` as the `app` library with `core`, `std` and `ui`. The manifest cannot select SDK paths. The launcher builds and caches interfaces from the bundled [UI declarations](../sdk/ui/BUILD.bazel) on demand. This supports analysis, not proofs. The standalone language-server release has no Android SDK and keeps the plain-directory rules.
+
 The launcher passes the plan through a memory-backed descriptor. The sandbox sees the selected repository read-only at `/workspace`; a target selection is **not** a filesystem access boundary. Self-analysis (`./lsp/dev.py diagnostics --workspace lsp`) also mounts compiler interfaces built by `./lsp/dev.py build` from [the in-tree compiler](../language/rattle/compiler/). These are build inputs, not project files discovered by scanning the workspace.
 
 ## Analysis and invalidation

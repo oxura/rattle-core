@@ -36,7 +36,8 @@ def sources(workspace, target, server, *, scalar=False):
             yield label, f'/src/{crate.root}', crate.deps
 
 
-def build(workspace, units, platform, folder, *, hosted=False, source_file=None):
+def prepare_link(workspace, units, platform, folder, *, hosted=False, source_file=None):
+    """Run the frontend and return the linker invocation and its ordered MIR inputs."""
     # The ARM64 host needs only the SDK libraries, not the x86-64 SDK tools.
     box = dev.SANDBOX + ['--ro-bind', workspace, '/src', '--ro-bind', dev.SDK / 'lib', '/sdk/lib',
                          '--ro-bind', OUT / 'listings.rt', '/listings.rt', '--bind', folder, '/work', '--chdir', '/work']
@@ -73,7 +74,12 @@ def build(workspace, units, platform, folder, *, hosted=False, source_file=None)
                                   '--codegen-output', name + '.rtc', path], check=True)
         bodies.append(name + '.rtb')
         subprocess.run(box + ['/front', 'bodies', *flags, '--output', bodies[-1], path], check=True)
-    subprocess.run(box + ['/link', platform, main.name, 'program', *bodies], check=True)
+    return box + ['/link', platform, main.name, 'program'], bodies
+
+
+def build(workspace, units, platform, folder, *, hosted=False, source_file=None):
+    command, bodies = prepare_link(workspace, units, platform, folder, hosted=hosted, source_file=source_file)
+    subprocess.run(command + bodies, check=True)
     return Path(folder) / 'program'
 
 

@@ -1,6 +1,8 @@
 """Run with python3 tests/project.py ./dev.py --stdio."""
 
 import asyncio
+import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -129,6 +131,67 @@ async def exercise(server, root, api, caller):
     assert await server.wait() == 0
 
 
+async def app_buffers(server, main, source, broken):
+    _, send, _, request = transport(server)
+    doc = {'uri': main.as_uri()}
+    published = []
+
+    async def diagnostics(version):
+        await request('workspace/symbol', {'query': 'App'}, on_diagnostics=published.append)
+        event = published[-1]
+        assert event['uri'] == doc['uri'] and event['version'] == version, event
+        return event['diagnostics']
+
+    def change(version, text):
+        send('textDocument/didChange', {'textDocument': {**doc, 'version': version},
+                                        'contentChanges': [{'text': text}]})
+
+    await request('initialize', {'rootUri': main.parent.as_uri(), 'capabilities': {}})
+    send('initialized', {})
+    send('textDocument/didOpen', {'textDocument': {
+        **doc, 'version': 1, 'languageId': 'rattle', 'text': source,
+    }})
+    assert not await diagnostics(1)
+    change(2, broken)
+    error, = await diagnostics(2)
+    assert 'bool' in error['message'] and 'Reply' in error['message'], error
+    prefix = 'fn edit(reply: ui::Reply) { reply.ru'
+    change(3, source + prefix + ' }\n')
+    await diagnostics(3)
+    items = await request('textDocument/completion', {
+        'textDocument': doc, 'position': pos(source.count('\n'), len(prefix))})
+    assert any(item['label'] == 'run' for item in items), items
+    change(4, source)
+    assert not await diagnostics(4)
+    await request('shutdown')
+    send('exit')
+    assert await server.wait() == 0
+
+
+async def android(root):
+    workspace = root / 'my-app'
+    subprocess.run([Path(__file__).resolve().parents[2] / 'rattle', 'new', workspace], check=True)
+    command = [arg for arg in sys.argv[1:] if arg != '--stdio']
+    command.extend(['--workspace', workspace])
+
+    def query(operation):
+        return json.loads(subprocess.check_output([*command, operation], timeout=15))
+
+    fresh = query('diagnostics')
+    assert fresh['status'] == 'checked' and fresh['total'] == 0, fresh
+    proof, = query('verify')['alternatives']
+    assert proof['status'] == 'unsupported' and not proof['stages'], proof
+
+    main = workspace / 'main.rt'
+    source = main.read_text() + '\n'
+    broken = source + 'pub fn incorrect() -> bool { ui::Reply::QUIET }\n'
+    await run([*command, '--stdio'], lambda server: app_buffers(server, main, source, broken))
+    main.write_text(broken)
+    error, = query('diagnostics')['results']
+    assert (error['unit'], error['file'], error['category']) == ('app', 'main.rt', 'type'), error
+    assert 'bool' in error['message'] and 'Reply' in error['message'], error
+
+
 async def main():
     with tempfile.TemporaryDirectory(prefix='rattle project λ ') as directory:
         root = Path(directory)
@@ -141,6 +204,7 @@ async def main():
         caller.write_text(CALL)
         await run([*sys.argv[1:], '--workspace', directory, '--target', '//app'],
                   lambda server: exercise(server, root, api, caller))
+        await android(root)
 
 
 if __name__ == '__main__':

@@ -10,9 +10,12 @@ import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+import incremental
 
 PORT = Path(__file__).resolve().parent
 ROOT = PORT.parents[1]
@@ -38,10 +41,13 @@ def text_dir(abi):
     return TEXT_ROOT / ('text' if abi == ARM else 'text-x86_64')
 
 
-def text_flags(abi):
+def text_libraries(abi):
     root = text_dir(abi)
-    return ['-DRATTLE_NATIVE_TEXT', '-I', root / 'include', '-Wl,--gc-sections,--exclude-libs,ALL',
-            PORT / 'text.c', root / 'harfbuzz.o', root / 'bidi.o', root / 'libfreetype.a', '-lm']
+    return ['-Wl,--gc-sections,--exclude-libs,ALL', root / 'harfbuzz.o', root / 'bidi.o', root / 'libfreetype.a', '-lm']
+
+
+def text_flags(abi):
+    return ['-DRATTLE_NATIVE_TEXT', '-I', text_dir(abi) / 'include', PORT / 'text.c', *text_libraries(abi)]
 
 
 def apk_suffix(abi, activity, llvm, native_text, vulkan=False):
@@ -88,8 +94,13 @@ def llvm_object(tool, abi, graph, folder, imports):
 
 
 def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None, native_text=False, abi=ARM,
-           vulkan=False):
+           vulkan=False, cache=False):
     dev = arm64.dev
+    # A low-level probe must always exercise both emitters, never a saved object.
+    cached = cache and activity and not probe and not c_sources
+    variant = abi + apk_suffix(ARM, activity, llvm, native_text, vulkan)
+    objects_dir = OUT / 'objects' / variant if cached else None
+    cache_files = incremental.Objects(objects_dir, (Path(__file__), Path(incremental.__file__), Path(arm64.__file__)))
     ui = dev._label('//sdk/ui:ui')
     standalone = project if project.is_file() else None
     if standalone:
@@ -110,12 +121,26 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
     flags = ['-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden']
 
     def compile_units(graph, folder, source=None, backend=llvm):
+        # Re-resolve every source with Rattle. Only the compiler knows the
+        # complete input set, including macro-expanded modules and include_str!.
+        mode = 'aarch64-llvm-imports' if backend else target
+        command, bodies = arm64.prepare_link(ROOT, graph, mode, folder, source_file=source)
+        paths = [dev.SDK / path.removeprefix('/sdk/') if path.startswith('/sdk/') else folder / path
+                 for path in bodies]
+        tools = [arm64.OUT / 'arm64-link', cc, NDK / 'clang']
         if backend:
-            imports = arm64.build(ROOT, graph, 'aarch64-llvm-imports', folder, source_file=source)
-            return llvm_object(backend, abi, graph, folder, imports)
-        asm = arm64.build(ROOT, graph, target, folder, source_file=source).rename(folder / 'app.s')
-        run(clang(ARM), '-c', asm, '-o', folder / 'app.o')
-        return folder / 'app.o'
+            tools.extend([backend, NDK / 'llvm-nm', NDK / 'llvm-objcopy'])
+        obj = folder / 'app.o'
+        flags = [abi, mode, graph[-1][0].name, *bodies]
+        with cache_files.compiling(obj, tools=tools, flags=flags, inputs=paths) as needed:
+            if needed:
+                run(*command, *bodies)
+                program = folder / 'program'
+                if backend:
+                    llvm_object(backend, abi, graph, folder, program)
+                else:
+                    run(clang(ARM), '-c', program.rename(folder / 'app.s'), '-o', obj)
+        return obj
 
     def shared(name, *inputs):
         lib = work / name
@@ -186,16 +211,46 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
     if activity:
         units.extend([renderer, (dev.Target('', 'native_activity'), '/src/ports/android/src/native.rt',
                                  [dev.CORE, dev.STD, entry, gpu])])
-        code = compile_units(units, draw, standalone)
         glue = NDK_ROOT / 'sources/android/native_app_glue'
-        run(cc, '-O2', '-fPIC', '-fvisibility=hidden', '-DNDEBUG', '-DANativeActivity_onCreate=rattle_glue_start',
-            '-I', glue, '-c',
-            glue / 'android_native_app_glue.c', '-o', work / 'glue.o')
-        text = text_flags(abi) if native_text else []
-        vk = ['-DRATTLE_VULKAN', PORT / 'vulkan.c'] if vulkan else []
-        return [shared('librattle.so', code, *support, work / 'glue.o', '-I', glue,
-                       PORT / 'activity.c', PORT / 'masks.c', PORT / 'editor.c', PORT / 'images.c', PORT / 'jobs.c',
-                       *vk, *text, '-ljnigraphics', '-lz')]
+        sources = [glue / 'android_native_app_glue.c', PORT / 'activity.c', PORT / 'masks.c',
+                   PORT / 'editor.c', PORT / 'images.c', PORT / 'jobs.c']
+        defines = ['-I', glue]
+        if vulkan:
+            defines.append('-DRATTLE_VULKAN')
+            sources.append(PORT / 'vulkan.c')
+        text = []
+        if native_text:
+            defines.extend(['-DRATTLE_NATIVE_TEXT', '-I', text_dir(abi) / 'include'])
+            sources.append(PORT / 'text.c')
+            text = text_libraries(abi)
+
+        def host_object(path):
+            if path.parent == glue:
+                compiler = cc
+                options = ['-O2', '-fPIC', '-fvisibility=hidden']
+                headers = ['-DNDEBUG', '-DANativeActivity_onCreate=rattle_glue_start', '-I', glue]
+            else:
+                compiler = clang(abi, 29) if native_text else cc
+                options, headers = flags, defines
+            obj = work / (path.stem + '.o')
+            if not cached:
+                run(compiler, *options, *headers, '-c', path, '-o', obj)
+                return obj
+            # Hash and compile exactly the same preprocessed bytes, including
+            # transitive NDK headers, target macros and any include overrides.
+            source = obj.with_suffix('.i')
+            run(compiler, *options, *headers, '-E', path, '-o', source)
+            with cache_files.compiling(obj, tools=[compiler, NDK / 'clang'], flags=[*options, *headers],
+                                       inputs=[source]) as needed:
+                if needed:
+                    run(compiler, *options, '-x', 'cpp-output', '-c', source, '-o', obj)
+            return obj
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            host = workers.map(host_object, sources)
+            code = compile_units(units, draw, standalone)
+            glue_obj, *platform = host
+        return [shared('librattle.so', code, *support, glue_obj, *platform, *text, '-ljnigraphics', '-lz')]
 
     # Keep EGL out of the startup path of ordinary widget applications.
     return [shared('librattle.so', model, *support),
@@ -243,14 +298,18 @@ def compile_spirv(work):
     assets = work / 'spirv'
     assets.mkdir()
     compiler = NDK_ROOT / 'shader-tools/linux-x86_64/glslc'
-    for program in ('scene', 'blur'):
-        for stage in ('vert', 'frag'):
-            stem = program + '_' + stage
-            # Share the GLES sources. glslc defines VULKAN for this target.
-            shader = (PORT / 'res/raw' / (stem + '.glsl')).read_bytes()
-            subprocess.run([compiler, '-O', '--target-env=vulkan1.0', '-fauto-map-locations',
-                            '-fauto-bind-uniforms', '-fshader-stage=' + stage, '-o', assets / (stem + '.spv'), '-'],
-                           input=shader.replace(b'#version 300 es', b'#version 310 es', 1), check=True)
+
+    def compile_shader(stem):
+        # Share the GLES sources. glslc defines VULKAN for this target.
+        shader = (PORT / 'res/raw' / (stem + '.glsl')).read_bytes()
+        stage = stem.split('_')[1]
+        subprocess.run([compiler, '-O', '--target-env=vulkan1.0', '-fauto-map-locations',
+                        '-fauto-bind-uniforms', '-fshader-stage=' + stage, '-o', assets / (stem + '.spv'), '-'],
+                       input=shader.replace(b'#version 300 es', b'#version 310 es', 1), check=True)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        for _ in workers.map(compile_shader, ('scene_vert', 'scene_frag', 'blur_vert', 'blur_frag')):
+            pass
     return assets
 
 
@@ -345,7 +404,7 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
 
 def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, native_text=False, vulkan=False,
           images=None, probe=None, optimize=True, c_sources=(), version=None, release=False, signing=None,
-          output=None):
+          output=None, cache=False):
     for path in (ANDROID, TOOLS / 'aapt2', clang(abi), NDK / 'llvm-objcopy'):
         if not path.is_file():
             raise ValueError(f'missing {path}; check ANDROID_HOME and the Android SDK packages')
@@ -363,7 +422,7 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
         fcntl.flock(lock, fcntl.LOCK_EX)
         stage = Path(folder)
         libs = native(stage, project, probe, optimize, c_sources, activity=activity, llvm=llvm,
-                      native_text=native_text, abi=abi, vulkan=vulkan)
+                      native_text=native_text, abi=abi, vulkan=vulkan, cache=cache)
         package(stage, libs, name, package_id, activity=activity, llvm=bool(llvm), native_text=native_text,
                 abi=abi, vulkan=vulkan, images=assets, version=version, release=release, signing=signing, output=output)
 

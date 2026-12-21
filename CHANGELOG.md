@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- [Move the Android SDK](docs/installation.md#move-the-android-sdk-to-another-machine) between Linux x86-64 hosts, analyze `rattle new` projects with the bundled language server and reuse unchanged native objects across builds. `--no-cache` forces clean code generation.
+
 - Create and run a Rattle Android project with `rattle new my-app`, `cd my-app` and `rattle run android`. See [native screen updates](docs/platforms.md#native-screen-updates) for the starter, flexible layouts, targeted redraws, animated meters, retained groups and settings. NativeActivity supports [background jobs](docs/platforms.md#background-jobs) and inline system text input.
 - The experimental ARM64 backend uses NEON for byte operations and emits shorter code for fixed-size copies and branches. Rebuild it with `./ports/arm64/setup.sh`.
 

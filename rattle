@@ -116,7 +116,7 @@ def android(args):
         fcntl.flock(lock, fcntl.LOCK_EX)
         apk.build(Path.cwd() / 'main.rt', name, package, activity=True, abi=abi, llvm=llvm, version=version,
                   native_text=args.native_text, vulkan=args.vulkan, images=args.images,
-                  release=args.release, signing=signing, output=output)
+                  release=args.release, signing=signing, output=output, cache=not args.no_cache)
         if args.command == 'run':
             subprocess.run([*adb, 'install', '--no-incremental', '-r', output], check=True, timeout=120)
             result = subprocess.check_output([*adb, 'shell', 'am', 'start', '-W', '-S', '-n',
@@ -146,6 +146,7 @@ def main():
     run.add_argument('--serial', help='adb serial if multiple devices are connected')
     run.set_defaults(release=False, keystore=None, alias=None)
     for command in (run, build):
+        command.add_argument('--no-cache', action='store_true', help='recompile all native objects without using the cache')
         command.add_argument('--llvm', type=Path, help='path to the patched Android rattle-arm64 translator')
         command.add_argument('--vulkan', action='store_true', help='use Vulkan instead of GLES 3')
         command.add_argument('--native-text', action='store_true', help='use the optional API 29+ text libraries')

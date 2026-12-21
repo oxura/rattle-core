@@ -73,7 +73,31 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
     check('debug', 'dev.example.reader.debug', 'Rattle local debug')
     release = ['build', 'apk', '--release']
     cli(*release)
-    check('release-unsigned', 'dev.example.reader', None)
+    unsigned = check('release-unsigned', 'dev.example.reader', None)
+    original = hashlib.sha256(unsigned.read_bytes()).digest()
+    cli(*release, '--no-cache')
+    if hashlib.sha256(unsigned.read_bytes()).digest() != original:
+        raise AssertionError('warm and clean native builds differ')
+
+    # An edit can preserve file length and mtime. Metadata alone cannot
+    # authorize a hit, and bad input must not silently reuse a good APK.
+    source = folder / 'main.rt'
+    before = source.read_bytes()
+    timestamp = source.stat().st_mtime_ns
+    source.write_bytes(before.replace(b'Reading log', b'Reading now'))
+    os.utime(source, ns=(timestamp, timestamp))
+    cli(*release)
+    edited = hashlib.sha256(unsigned.read_bytes()).digest()
+    if edited == original:
+        raise AssertionError('a changed screen returned the previous application')
+    cli(*release, '--no-cache')
+    if hashlib.sha256(unsigned.read_bytes()).digest() != edited:
+        raise AssertionError('incremental and clean APKs differ after a screen edit')
+    source.write_bytes(before + b'\\npub fn broken() -> bool { 7u32 }\\n')
+    cli(*release, reject='bool')
+    if hashlib.sha256(unsigned.read_bytes()).digest() != edited:
+        raise AssertionError('invalid Rattle input replaced a working APK')
+    source.write_bytes(before)
     cli(*release, '--keystore', apk.OUT / 'debug.p12', '--alias', 'debug', reject='debug keystore')
     key = folder.parent / 'release.p12'
     password = secrets.token_hex(16)
@@ -88,4 +112,4 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
     cli(*release, password=secrets.token_hex(16), reject='apksigner failed')
     if before != hashlib.sha256(signed.read_bytes()).digest():
         raise AssertionError('failed signing replaced a previous release')
-    print('Passed: external project, manifest validation, debug and release signing, failure isolation')
+    print('Passed: external project, manifest validation, incremental builds, signing and failure isolation')

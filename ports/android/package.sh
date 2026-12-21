@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Package a trusted Linux x86-64 build. Never fetch or rebuild missing inputs.
+set -euo pipefail
+[[ $# == 0 ]] || { echo "usage: $0" >&2; exit 2; }
+cd "$(dirname "$0")/../.."
+source lsp/tools/inputs.sh
+export LC_ALL=C
+unset TAR_OPTIONS GZIP
+umask 022
+read -r _ version _ < <(lsp/dev.py --version)
+name=rattle-android-sdk-$version-linux-x86_64
+dest=build/android/package
+mkdir -p "$dest"
+stage=$(mktemp -d "$dest/.package.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+pkg=$stage/$name
+
+# Keep checkout-relative paths, not checkout permissions or extra files.
+include() {
+    local mode=$1 file
+    shift
+    for file; do
+        [[ -f $file && -s $file && ! -L $file ]] || {
+            echo "Expected a regular, nonempty file: $file" >&2
+            exit 1
+        }
+        install -Dm"$mode" "$file" "$pkg/$file"
+    done
+}
+
+pack() {
+    tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+        --mode='u+rwX,go+rX,go-w' -C "$1" -cf - "${@:2}"
+}
+
+# The only recursive input is the pinned notice bundle. A default checkout
+# has it in the already downloaded SDK; a local bootstrap generates it.
+sdk=lsp/.toolchain/rattle
+include 644 "$sdk"/lib/{core,os,access,heap,global,alloc,std}.{rti,rtc,rtb}
+if [[ -d language/rattle/build/notices ]]; then
+    cp -R language/rattle/build/notices/. "$pkg/notices"
+else
+    verify "$sdk_sha" lsp/.toolchain/sdk.tar.gz
+    tar --no-same-owner -xzf lsp/.toolchain/sdk.tar.gz -C "$pkg" --strip-components=1 rattle/notices
+fi
+mkdir "$pkg/notices/xymoxy"
+install -m644 -t "$pkg/notices/xymoxy" build/arm64/{LICENSE,NOTICE}
+runtime=$(pack "$pkg" "$sdk/lib" notices | sha256sum)
+[[ ${runtime%% *} == f18318e97399ee99a63f3bf83d8fa7174c44dffa7dc400a08b2d969c69d34abc ]] || {
+    echo 'SDK interfaces, layouts, bodies or notices differ from the pinned Android SDK inputs' >&2
+    exit 1
+}
+
+include 755 rattle "$sdk/bin/rattle" build/arm64/arm64-link lsp/{dev.py,build/rattle-lsp,setup-proof.sh} \
+    ports/android/setup-text.sh
+verify "$compiler_sha" "$pkg/$sdk/bin/rattle"
+include 644 LICENSE NOTICE examples/reading.rt lsp/{proof_host.py,tools/inputs.sh} \
+    ports/arm64/build.py build/arm64/listings.rt sdk/ui/BUILD.bazel \
+    sdk/ui/src/{lib,controls,gesture,host,navigation,scene,screen,search,state}.rt
+include 644 ports/android/{apk.py,incremental.py,NativeManifest.xml} \
+    ports/android/{activity,bridge,editor,images,jobs,llvm,masks,text,vulkan}.c ports/android/{activity,editor,jobs,vulkan}.h \
+    ports/android/src/{display,egl,entry,frame,geometry,gles,gpu,native,vulkan}.rt \
+    ports/android/res/{values,values-night}/theme.xml ports/android/res/raw/{scene,blur}_{vert,frag}.glsl \
+    ports/android/res/drawable/ic_{account_balance_wallet,airplanemode_active,arrow_back_ios_new,chevron_right}.xml \
+    ports/android/res/drawable/ic_{history,photo_camera,security,tune}.xml
+
+pack "$stage" "$name" | gzip -n > "$stage/$name.tar.gz"
+(cd "$stage" && sha256sum "$name.tar.gz" > SHA256SUMS)
+mv "$stage/$name.tar.gz" "$stage/SHA256SUMS" "$dest/"
+cat "$dest/SHA256SUMS"

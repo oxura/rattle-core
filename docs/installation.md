@@ -70,6 +70,8 @@ rattle run android
 
 `new` creates a directory, never overwriting an existing one. Edit `main.rt` to change the [reading log](../examples/reading.rt). The builder supplies `core`, `std` and `ui` to this single Rattle file. Use the [lower-level APK builder](platforms.md#android-apps-experimental) for multi-crate targets, C extensions or the mixed widget host.
 
+From your app directory, use the checkout's `lsp/dev.py diagnostics --workspace .` (with the full path to the script) or configure your editor to start it with `--stdio --workspace /path/to/my-app`. The [project loader](architecture.md#project-selection) recognizes the app as a library with UI dependencies. This checks Rattle source, not Android packaging, the device or a formal proof. The standalone language server archive does not include the UI SDK.
+
 `run` chooses the device's primary ABI, builds a debug APK, installs it with `adb install -r` and starts `android.app.NativeActivity`. Give `--serial emulator-5554` if several devices are attached. An x86-64 emulator needs the [patched translator](platforms.md#optional-android-llvm-experiment): pass `--llvm /path/to/rattle-arm64` or install it as `build/arm64/llvm/rattle-arm64` in the SDK checkout. This is native x86-64 code, not a test of ARM64 execution.
 
 For an offline build without a device:
@@ -92,6 +94,36 @@ rattle build apk --release --keystore /secure/path/upload.p12 --alias upload
 ```
 
 The builder verifies signed APKs, checks 16 KiB alignment and prints a SHA-256 digest. Failed builds leave any previous APK intact. [Run the host-side packaging test](../ports/android/tests/cli.py) with `./ports/android/tests/cli.py` from the checkout; it creates a temporary project and test key without using a device.
+
+### Rebuilding an app
+
+`run android` and `build apk` always run the Rattle frontend. If its compiled bodies, their order, the target and the code generators match, the builder can reuse the native app object. The Android host is cached separately per translation unit using Clang's preprocessed input. Changing a shared header invalidates the affected objects. Linking the shared library, packaging images and checking signatures still run on every build.
+
+Use `--no-cache` on either command to bypass native object reads and writes. The SDK's private `build/android/objects/` directory contains compiled code from the last build of each configuration. Remove it between builds to clear the cache. Keep the SDK user-writable and private: the checksums detect accidental corruption, not tampering by someone with write access to your tools.
+
+### Move the Android SDK to another machine
+
+After the [source setup](#build-from-source) and `./ports/arm64/setup.sh`, run the following in a trusted checkout. Packaging does not fetch dependencies or rebuild the compiler. It uses the local bootstrap notices or the pinned SDK archive already downloaded by setup.
+
+```sh
+./ports/android/package.sh
+cd build/android/package
+sha256sum -c SHA256SUMS
+```
+
+Transfer the archive to a compatible Linux x86-64 host. Verify its SHA-256 against a trusted copy before extraction. From the directory containing just that SDK archive:
+
+```sh
+mkdir -p "$HOME/.local/opt/rattle"
+tar --strip-components=1 -xzf rattle-android-sdk-*-linux-x86_64.tar.gz -C "$HOME/.local/opt/rattle"
+export PATH="$HOME/.local/opt/rattle:$PATH"
+rattle new my-app
+cd my-app
+"$HOME/.local/opt/rattle/lsp/dev.py" diagnostics --workspace .
+rattle build apk --release
+```
+
+Use an empty installation directory. The kit contains the Rattle compiler, ARM64 cross-linker, UI library, native host, starter and language server. It does not contain Android Studio, Google's SDK/NDK, a JDK, signing keys, optional native text libraries, the x86-64 LLVM translator or proof inputs. Install the [host prerequisites](platforms.md#android-apps-experimental), including Python 3.11+ and bubblewrap, separately. This is a local experimental distribution, not a published release.
 
 ## Build the SDK locally
 
