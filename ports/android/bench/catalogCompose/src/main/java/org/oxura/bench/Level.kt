@@ -25,13 +25,8 @@ class Level : ComponentActivity() {
             var filtered by remember { mutableStateOf(false) }
             val (count, rows, micros) = remember(filtered) {
                 val start = System.nanoTime()
-                val matches = ArrayList<String>(512)
-                var hits = 0
-                for (label in parcels) {
-                    if (filtered && !label.contains("42")) continue
-                    if (hits++ < 512) matches.add(label)
-                }
-                Triple(hits, matches, (System.nanoTime() - start) / 1000)
+                val matches = if (filtered) parcels.filter { it.contains("42") } else parcels.asList()
+                Triple(matches.size, matches, (System.nanoTime() - start) / 1000)
             }
             val ink = Color(0xff122925)
             Column(Modifier.fillMaxSize().background(Color(0xfff2f5f4)).padding(24.dp, 12.dp)) {

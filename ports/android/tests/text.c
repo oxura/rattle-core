@@ -52,7 +52,10 @@ JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *activity, void *state, 
     free(visual);
     CHECK(!text_mask(&h, (const uint8_t *)"ellipsis", 8, 2, 36, 7));
     CHECK(!text_mask(&h, (const uint8_t *)"a\nb", 3, 2, 36, 200));
+    // Switch away from the original size, reuse it, then force eviction.
+    CHECK(render(&h, "Café", 36) == first && !memcmp(copy, h.pixels, size));
     for (int i = 8; i <= 128; ++i) render(&h, "0123456789", i);
+    CHECK(render(&h, "Café", 36) == first && !memcmp(copy, h.pixels, size));
     release_text(&h);
     CHECK(render(&h, "Café", 36) == first && !memcmp(copy, h.pixels, size));
     release_text(&h);

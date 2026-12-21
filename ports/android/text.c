@@ -120,14 +120,25 @@ static AFont *match(struct text *t, const uint16_t *chars, unsigned n, unsigned 
     return NULL;
 }
 
+// FTC activates the exact size on lookup. Its finalizer releases the
+// shaper on eviction, even when the face survives at a different size.
+static void destroy_font(void *size) {
+    hb_font_destroy(((FT_Size)size)->generic.data);
+}
+
 static bool shape(struct text *t, struct line *line, const uint16_t *chars, int length,
                   const struct span *s, unsigned begin, unsigned end, bool rtl, unsigned size) {
     FTC_ScalerRec scale = {s->font, 0, size, 0, 72, 72};
     FT_Size ft;
     if (FTC_Manager_LookupSize(t->manager, &scale, &ft)) return false;
-    hb_font_t *font = hb_ft_font_create(ft->face, NULL);
     int flags = FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP;
-    hb_ft_font_set_load_flags(font, flags);
+    hb_font_t *font = ft->generic.data;
+    if (!font) {
+        font = hb_ft_font_create(ft->face, NULL);
+        if (font == hb_font_get_empty()) return false;
+        hb_ft_font_set_load_flags(font, flags);
+        ft->generic = (FT_Generic){font, destroy_font};
+    }
     hb_buffer_t *b = t->buffer;
     hb_buffer_reset(b);
     hb_buffer_add_utf16(b, chars, length, begin, end - begin);
@@ -135,7 +146,6 @@ static bool shape(struct text *t, struct line *line, const uint16_t *chars, int 
     hb_buffer_set_script(b, s->script);
     hb_buffer_set_language(b, t->language);
     hb_shape(font, b, NULL, 0);
-    hb_font_destroy(font);
     unsigned n;
     hb_glyph_info_t *info = hb_buffer_get_glyph_infos(b, &n);
     hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(b, NULL);

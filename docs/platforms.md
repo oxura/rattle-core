@@ -140,7 +140,9 @@ This variant is based in part on the work of the FreeType Team. Portions of this
 
 ### Optional Android LLVM experiment
 
-The default build needs neither Rust nor an LLVM translator. To compare backends, build a separate copy of [roscopeco's translator](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos/rattle-arm64) with a Rust toolchain supporting edition 2024. Run these commands from the repository root, after the ordinary ARM64 setup:
+The default build needs neither Rust nor an LLVM translator. `--llvm` selects the experimental backend for both the Rattle model and the GPU renderer. It works with the standard Android host (`-llvm.apk`) and with `--native` (`-native-llvm.apk`). The host determines whether the APK contains DEX, not the compiler backend.
+
+To compare backends, build a separate copy of [roscopeco's translator](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos/rattle-arm64) with a Rust toolchain supporting edition 2024. Run these commands from the repository root, after the ordinary ARM64 setup:
 
 ```sh
 work=$(mktemp -d)
@@ -152,12 +154,13 @@ port="$work/upstream/port-macos/rattle-arm64"
 patch --fuzz=0 -d "$port" -p1 < ports/android/llvm.patch
 cargo build --frozen --manifest-path "$port/Cargo.toml"
 translator="$port/target/debug/rattle-arm64"
+./ports/android/apk.py --llvm "$translator" ports/android/bench/catalog.rt --probe ports/android/tests/catalog.c
 ./ports/android/apk.py --native --llvm "$translator" examples/pocket.rt --probe ports/android/tests/pocket.c
 adb install -r build/android/pocket-native-llvm.apk
 adb shell am start -n org.oxura.rattle.scene.pocket/android.app.NativeActivity
 ```
 
-Both builds use the same package ID, signing key and app data. Installing the LLVM APK **replaces** the direct build on the device. To exercise both input and restoration, build `ports/android/bench/level.rt` and `ports/android/bench/catalog.rt` with the same flags (omit the Pocket probe), then run `python3 ports/android/tests/native.py emulator-5554 --llvm`.
+For a given host, both backends use the same package ID, signing key and app data. Installing the LLVM APK **replaces** the direct build on the device. To exercise NativeActivity input and restoration, build `ports/android/bench/level.rt` and `ports/android/bench/catalog.rt` with `--native --llvm "$translator"`, then run `python3 ports/android/tests/native.py emulator-5554 --llvm`.
 
 With `--llvm --probe`, both the LLVM and the direct model must pass the probe under QEMU and produce identical standard output. Keep custom probes deterministic. The included probes compare event arguments, replies and returned frame or snapshot bytes, not private model memory. The catalog normalizes the variable elapsed time in its benchmark labels. This comparison covers only exercised inputs, not the Android host, GPU or all possible programs.
 
@@ -200,7 +203,9 @@ The APK includes both the model (`librattle.so`) and the renderer (`libscene.so`
 
 For a large read-only list, end a full page with `ui.text_list(count, height_dp)` and implement `Application::list_row(index)` for the current ordering. Don't combine it with a navigation bar, overlay or `PATCH`. Only visible rows and a small prefetch window are materialized. Up to 64 length-prefixed UTF-8 labels per request must fit in 64 KiB. The full height in pixels must fit Android's signed scroll coordinates. Home, End and Page Up/Down work without traversing intervening rows.
 
-[TextList](../sdk/ui/src/search.rt) stores UTF-8 labels contiguously. Literal, case-sensitive searches preserve row order and duplicates. Extending a query can reuse previous hits. Call `index_pairs()` to trade memory (256 KiB plus posting lists) and a pass over the data for faster repeated searches. For queries of at least two bytes, the shortest posting list supplies candidates. Longer queries still require a full match inside each candidate. Appending a label updates both the index and the current result.
+[TextList](../sdk/ui/src/search.rt) stores UTF-8 labels contiguously. Literal, case-sensitive searches preserve row order and duplicates. Extending a query can reuse previous hits. A fresh scan of a short query screens up to 64 positions at once, verifies the interior bytes and rejects matches across rows.
+
+Call `index_pairs()` to trade memory (256 KiB plus posting lists) and a pass over the data for faster repeated searches. Each byte pair stores its first run of consecutive row IDs as a range and any remaining IDs individually. This saves space for shared fragments but offers little benefit on scattered matches. A two-byte query reads the posting directly. Longer queries still require a full match in each candidate from the shortest posting or the previous result. Appending a label updates both the index and the current result.
 
 In a `scene_only` app, opt into `scene_worker()` for background cold initialization and press events. Input is suspended during a transaction. Save and close wait for it to finish. Model restoration from an Android instance-state bundle and visible row lookup are synchronous: keep them cheap.
 
@@ -243,7 +248,7 @@ On Android, add two tasks, mark one complete, hide completed tasks, type a draft
 The optional [benchmarks](../ports/android/bench) use Java Views, Kotlin Views and Kotlin Compose reference apps built with R8 and local debug signing. Neither Gradle nor the reference apps are dependencies of Rattle. Use Gradle 8.11, JDK 17, SDK platforms 35 and 36, and an unlocked disposable API 30 emulator in portrait with the default font scale. Set `ANDROID_SERIAL` to its adb serial.
 
 - **Level** compares four implementations of a 0–100 slider, percentage and Reset action. Start at 25%, move into the 70s and reset. To add NativeActivity as a fifth case, install [Level without DEX](#nativeactivity-without-application-dex) and pass `--native` to `measure.py`. This mode locates the thumb, track and Reset button in RGBA8888 screenshots. Use portrait, light mode, default font scale and no overlays.
-- **Parcels** compares Rattle, Java Views and Compose. Each process builds 50,000 labels (`Parcel 1` through `Parcel 50000`). **Find 42** performs a fresh substring scan with 2,475 matches. The Java and Compose samples retain the first 512 for scrolling. Rattle indexes every result and fetches visible rows on demand. `scan_us` measures selection, not construction, dispatch, layout or presentation. `scroll_p95_ms` is the 95th percentile of observed presentation intervals during a swipe. These are different implementations of a task, not a comparison of equivalent compiler instructions.
+- **Parcels** compares Rattle, Java Views and Compose. Each process builds 50,000 labels (`Parcel 1` through `Parcel 50000`). **Find 42** performs a fresh substring scan. All three implementations retain all 2,475 matches in order for scrolling. Java and Kotlin keep references to strings; Rattle keeps row IDs. `scan_us` measures selection, not construction, dispatch, layout or presentation. `scroll_p95_ms` is the 95th percentile of observed presentation intervals during a swipe. Rebuild the reference APKs before comparing: earlier versions retained only 512 matches.
 - Run `python3 ports/android/bench/measure.py emulator-5554 --index` separately to measure the Rattle catalog's **Build index**, **Find 42** and **Refine to 420** actions, including PSS before and after construction. The index is optional, discarded on recreation and never built by `--catalog`. Do not compare `lookup_us` with another app's full scan as a language speedup.
 
 ```sh

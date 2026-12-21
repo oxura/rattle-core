@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #![dialect(Rust)]
-use std::fmt::Write;
-use ui::{Application, Event, Reader, Reply, Screen, TextList, Writer};
+use ui::{Application, Event, Reader, Reply, Screen, Text, TextList, Writer};
 use ui::scene::{Element::Label, Style};
 use ui::controls::Button;
 
@@ -31,11 +30,8 @@ impl Application for App {
     fn scene_worker() -> bool { true }
     fn init() -> Self {
         let mut labels = TextList::with_capacity(50000, 600000);
-        let mut label = String::with_capacity(16);
         for i in 1..=50000u32 {
-            label.clear();
-            // A String writer has no recoverable I/O error.
-            let _ = write!(&mut label, "Parcel {i}");
+            let label = Text::<12>::number("Parcel ", i, "").unwrap();
             labels.push(label.as_str());
         }
         Self { count: labels.len(), labels, query: 0, indexed: false, micros: -1 }

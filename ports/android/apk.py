@@ -92,7 +92,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         lib = work / name
         linker = TEXT_CC if native_text else cc
         run(linker, '-shared', f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
-            '-Wl,--build-id=sha1', '-s', *flags, *inputs, '-Wl,--as-needed',
+            '-Wl,--build-id=sha1,--icf=safe,--pack-dyn-relocs=android', '-s', *flags, *inputs, '-Wl,--as-needed',
             '-lGLESv3', '-lEGL', '-landroid', '-llog', '-o', lib)
         return lib
 
@@ -102,11 +102,12 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         defines = ['-DNATIVE_ACTIVITY'] if activity and not i else []
         run(cc, *flags, *defines, '-c', source, '-o', obj)
         objects.append(obj)
-    support = objects
+    adapters = []
     if llvm:
         adapter = work / 'llvm.o'
         run(cc, *flags, '-c', PORT / 'llvm.c', '-o', adapter)
-        support = [*objects, adapter]
+        adapters.append(adapter)
+    support = [*objects, *adapters]
     if not activity or probe:
         model = compile_units(units, work, standalone)
     if probe:
@@ -156,8 +157,8 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                        PORT / 'activity.c', PORT / 'masks.c', *text, '-ljnigraphics', '-lz')]
 
     # Keep EGL out of the startup path of ordinary widget applications.
-    return [shared('librattle.so', model, *objects),
-            shared('libscene.so', compile_units([renderer], draw), PORT / 'gpu.c')]
+    return [shared('librattle.so', model, *support),
+            shared('libscene.so', compile_units([renderer], draw), *adapters, PORT / 'gpu.c')]
 
 
 def runtime_dex(work, resources):
@@ -239,7 +240,9 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
             '-alias', 'debug', '-storepass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
             '-dname', 'CN=Rattle local debug', '-validity', '3650')
         (work / key.name).replace(key)
-    suffix = '-native-llvm' if llvm else '-native' if activity else ''
+    suffix = '-native' if activity else ''
+    if llvm:
+        suffix += '-llvm'
     if native_text:
         suffix += '-text'
     apk = work / f'{name}{suffix}.apk'
@@ -259,15 +262,15 @@ if __name__ == '__main__':
     parser.add_argument('--probe', type=Path, help='also link a static Bionic test and run it under QEMU')
     parser.add_argument('--native', action='store_true', help='use NativeActivity for scene-only apps (no DEX)')
     parser.add_argument('--native-text', action='store_true', help='use the optional API 29+ shaping stack with --native')
-    parser.add_argument('--llvm', type=Path, help='experimental --native comparison with the patched rattle-arm64 translator')
+    parser.add_argument('--llvm', type=Path, help='use the experimental patched rattle-arm64 translator for both model and GPU')
     parser.add_argument('--optimize', action=argparse.BooleanOptionalAction, default=True,
                         help='run upstream MIR optimization before ARM64 emission (default: enabled)')
     args = parser.parse_args()
     if args.native_text and not args.native:
         parser.error('--native-text requires --native')
     if args.llvm:
-        if not args.native or not args.optimize:
-            parser.error('--llvm requires --native and uses Clang -O2; it cannot be combined with --no-optimize')
+        if not args.optimize:
+            parser.error('--llvm uses Clang -O2; it cannot be combined with --no-optimize')
         args.llvm = args.llvm.resolve()
         if not args.llvm.is_file() or not os.access(args.llvm, os.X_OK):
             parser.error('expected an executable rattle-arm64 with the Android IR patch')

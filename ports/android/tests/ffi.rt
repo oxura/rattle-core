@@ -48,26 +48,47 @@ fn windows() -> bool {
     if labels.len() != 2 || labels.get(1) != Some("tail xy") { return false; }
     labels.filter("x");
     if labels.len() != 3 || labels.get(2) != Some("tail xy") { return false; }
-    // A real pair spanning two full blocks, a false one across rows at
-    // the next boundary, and a UTF-8 character split by the scalar tail.
-    let mut edge = TextList::with_capacity(4, 100);
-    edge.push("0123456789012345678901234567890xy");
-    edge.push("012345678901234567890123456789x");
+    // Starts at bytes 63, 127 and 191: a real split pair, a false one
+    // across rows, and a UTF-8 character split by the scalar tail.
+    let mut edge = TextList::with_capacity(4, 193);
+    let first = "012345678901234567890123456789012345678901234567890123456789012xy";
+    let last = "01234567890123456789012345678901234567890123456789012345678901я";
+    edge.push(first);
+    edge.push("01234567890123456789012345678901234567890123456789012345678901x");
     edge.push("y");
-    edge.push("012345678901234567890123456789я");
+    edge.push(last);
     edge.filter("xy");
-    if edge.len() != 1 || edge.get(0) != Some("0123456789012345678901234567890xy") { return false; }
+    if edge.len() != 1 || edge.get(0) != Some(first) { return false; }
     edge.filter("я");
-    if edge.len() != 1 || edge.get(0) != Some("012345678901234567890123456789я") { return false; }
+    if edge.len() != 1 || edge.get(0) != Some(last) { return false; }
+    // Same endpoints, different interiors. Only one 16-byte needle
+    // actually spans the first block boundary.
+    edge.filter("90123456789012xy");
+    if edge.len() != 1 || edge.get(0) != Some(first) { return false; }
+    edge.filter("90123456789011xy");
+    if edge.len() != 0 { return false; }
     // The match starts at an end offset shared by two groups of empty
     // rows. The last byte of the previous block is its only first lane.
     let mut gap = TextList::with_capacity(18, 64);
-    gap.push("0123456789012345678901234567890");
+    gap.push("012345678901234567890123456789012345678901234567890123456789012");
     for _ in 0..16 { gap.push(""); }
-    let row = "xy0123456789012345678901234567890";
+    let row = "xy012345678901234567890123456789012345678901234567890123456789012";
     gap.push(row);
     gap.filter("xy");
     gap.len() == 1 && gap.get(0) == Some(row)
+}
+
+fn postings() -> bool {
+    let mut rows = TextList::with_capacity(8, 30);
+    for s in ["", "xxx", "xx", "xx"] { rows.push(s); }
+    rows.filter("xx");
+    rows.index_pairs();
+    if rows.len() != 3 || rows.get(0) != Some("xxx") { return false; }
+    for s in ["xxxx", "", "x", "xxxxx"] { rows.push(s); }
+    if rows.len() != 5 || rows.get(3) != Some("xxxx") || rows.get(4) != Some("xxxxx")
+        || rows.get(5).is_some() { return false; }
+    rows.filter("xxx");
+    rows.len() == 3 && rows.get(1) == Some("xxxx") && rows.get(2) == Some("xxxxx")
 }
 
 // Keep the input external so the front end cannot evaluate these at build time.
@@ -77,6 +98,10 @@ fn immediates(mark: u8) -> bool {
     sum.wrapping_sub(4096) == x.wrapping_sub(1)
         && mark.wrapping_add(245) as u32 == ((x + 245) & 255)
         && mark.saturating_add(245) == 255 && mark.saturating_sub(200) == 0
+        && mark.wrapping_shl(11) == 80 && mark.wrapping_shr(x) == 10
+        && (-(mark as i16)).wrapping_shr(2) == -11
+        && (-(x as i32)).wrapping_shr(x) == -1
+        && (x as u64).wrapping_shl(x) == 0xa80000000000
 }
 
 // Check register reuse across pointer arithmetic and both directions of
@@ -115,6 +140,10 @@ fn comparisons(mark: u8) -> bool {
         let part = &a[1..65];
         let mask = u8x64::from_slice(part).simd_eq(u8x64::splat(mark));
         let actual = mask.to_bitmask();
+        let edge = Mask::<i8, 64>::from_bitmask(0x8000000000000001);
+        let inner = (mask | edge) ^ edge;
+        if inner.to_bitmask() != (actual & 0x7ffffffffffffffe)
+            || (mask & edge).to_bitmask() != (actual & 0x8000000000000001) { return false; }
         // A fused comparison must still materialize a mask used again.
         let chosen = mask.select(u8x64::splat(7), u8x64::splat(3)).to_array();
         if chosen[i-1] != 7 || chosen[i%64] != 3 { return false; }
@@ -148,7 +177,7 @@ impl Application for App {
         let small = unsafe { scale(0.5, -4.5) };
         let pointer_ok = p == result && byte == 42 && spill == 0x10000002a && wide == 19.75 && small == -2.25
             && labels(byte as u32) && immediates(byte) && transfers(byte) && comparisons(byte)
-            && windows() && search(false) && search(true);
+            && windows() && postings() && search(false) && search(true);
         let bits = unsafe { eight(1, 2, -3, 4, 5, 6, -0x100000002, 0x80000000000000a5) };
         // A live value with both the bottom and the top lane set.
         let mask = Mask::<i8, 64>::from_bitmask(bits);

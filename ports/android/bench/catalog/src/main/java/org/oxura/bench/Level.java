@@ -8,11 +8,13 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.*;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 
 public final class Level extends Activity {
     private final String[] parcels = new String[50000];
     private boolean filtered;
-    private ArrayList<String> rows;
+    private List<String> rows;
     private TextView title, timing;
     private Button filter;
     private ListView list;
@@ -30,12 +32,15 @@ public final class Level extends Activity {
 
     private void refresh() {
         long start = System.nanoTime();
-        rows = new ArrayList<>(512);
-        int count = 0;
-        for (String label : parcels) {
-            if (filtered && !label.contains("42")) continue;
-            if (count++ < 512) rows.add(label);
+        if (filtered) {
+            rows = new ArrayList<>();
+            for (String label : parcels) {
+                if (label.contains("42")) rows.add(label);
+            }
+        } else {
+            rows = Arrays.asList(parcels);
         }
+        int count = rows.size();
         long micros = (System.nanoTime() - start) / 1000;
         timing.setText("Scan: " + micros + " us");
         title.setText(count + " parcels");
@@ -60,7 +65,7 @@ public final class Level extends Activity {
         filter.setAllCaps(false);
         filter.setOnClickListener(v -> { filtered = !filtered; refresh(); });
         page.addView(filter, -1, dp(56));
-        rows = new ArrayList<>();
+        rows = Arrays.asList(parcels);
         list = new ListView(this);
         list.setDivider(null);
         list.setAdapter(new BaseAdapter() {

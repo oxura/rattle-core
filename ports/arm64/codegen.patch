@@ -738,7 +738,7 @@
                  match st {
                      Ty::Int(IntTy::U128) => {
                          self.load_128(*a, X0, X1);
-@@ -778,8 +807,22 @@
+@@ -778,8 +807,38 @@
                      }
                      _ => {
                          self.load_word(*a, X0);
@@ -756,6 +756,22 @@
 +                                sub_imm(X0, X0, imm as u32)
 +                            });
 +                            if let Ty::Int(ity) = st { mask_int(&mut self.b, X0, X0, ity); }
++                        } else if let Operand::Constant(_, imm) = *b_op
++                            && matches!(op, BinaryOp::Shl(_) | BinaryOp::Shr(_))
++                            && matches!(st, Ty::Int(_) | Ty::Usize | Ty::Isize) {
++                            // MIR checks the count separately. Fold the width mask
++                            // and shift into one bitfield extract or insert.
++                            let ity = match st { Ty::Int(t) => t, Ty::Isize => IntTy::I64, _ => IntTy::U64 };
++                            let top = int_bits(ity).wrapping_sub(1);
++                            let shift = (imm as u32) & top;
++                            if matches!(op, BinaryOp::Shl(_)) {
++                                self.b.emit(ubfm64(X0, X0, 64u32.wrapping_sub(shift), top.wrapping_sub(shift)));
++                            } else if is_int_signed(ity) {
++                                self.b.emit(sbfm64(X0, X0, shift, top));
++                                mask_int(&mut self.b, X0, X0, ity);
++                            } else {
++                                self.b.emit(ubfm64(X0, X0, shift, top));
++                            }
 +                        } else {
 +                            self.load_word(*b_op, X1);
 +                            emit_binary_scalar(&mut self.b, *op, st);
@@ -763,7 +779,7 @@
                          self.store_word(to, X0);
                      }
                  }
-@@ -1338,18 +1381,21 @@
+@@ -1338,18 +1397,21 @@
                                  self.b.sub_const(X11, FP, h.depth);
                                  self.b.add_const(X10, X11, esz);
                                  self.b.load_imm(X12, esz.wrapping_mul(count.wrapping_sub(1)));
@@ -797,7 +813,7 @@
                              }
                          }
                      }
-@@ -1665,6 +1711,74 @@
+@@ -1665,6 +1727,86 @@
          Ok(())
      }
  
@@ -828,7 +844,22 @@
 +        }
 +    }
 +
-+    fn compare_bytes(&mut self, h: Home, a: Operand, b: Operand, pack: bool) -> bool {
++    fn binary_bytes(&mut self, h: Home, vop: &VectorOp<'_>, pack: bool) -> bool {
++        // Both inputs and the destination must be byte vectors. The logical
++        // operations preserve every bit, including noncanonical sign masks.
++        let (insn, a, b) = match vop {
++            VectorOp::AllOnesIf(Rvalue::Binary(BinaryOp::Eq, _, a, b)) => (0x6e3f_8fde, *a, *b),
++            VectorOp::EachLane(Rvalue::Binary(op, _, a, b)) => {
++                let word = match op {
++                    BinaryOp::BitAnd => 0x4e3f_1fde,
++                    BinaryOp::BitOr => 0x4ebf_1fde,
++                    BinaryOp::BitXor => 0x6e3f_1fde,
++                    _ => return false,
++                };
++                (word, *a, *b)
++            }
++            _ => return false,
++        };
 +        let Some(left) = self.byte_vector(a, h.size) else { return false; };
 +        let Some(right) = self.byte_vector(b, h.size) else { return false; };
 +        let lhs = self.b.vector_base(X10, left, false);
@@ -838,7 +869,7 @@
 +            let off = i << 10;
 +            self.b.emit(0x3dc0_001e | lhs.wrapping_add(off));
 +            self.b.emit(0x3dc0_001f | rhs.wrapping_add(off));
-+            self.b.emit(0x6e3f_8fde); // CMEQ V30.16B, V30.16B, V31.16B
++            self.b.emit(insn);
 +            if pack {
 +                self.b.save_mask(dst, h.depth, i);
 +                self.pack_chunk(i);
@@ -849,22 +880,19 @@
 +        true
 +    }
 +
-+    fn byte_lanes(&mut self, h: Home, inner: &Rvalue<'_>, mask: bool) -> Result<bool, String> {
-+        match inner {
-+            Rvalue::Operand(op) if !mask => {
-+                let ty = self.operand_ty(*op)?;
-+                if !matches!(self.types.view(ty), View::Scalar(Ty::Int(IntTy::I8 | IntTy::U8))) {
-+                    return Ok(false);
-+                }
-+                self.load_word(*op, X0);
-+                self.b.emit(0x4e01_0c1e); // DUP V30.16B, W0
-+                let dst = self.b.vector_base(X10, h.depth, false);
-+                for i in 0..h.size / 16 {
-+                    self.b.emit(0x3d80_001e | dst.wrapping_add((i as u32) << 10));
-+                }
-+            }
-+            Rvalue::Binary(BinaryOp::Eq, _, a, b) if mask => return Ok(self.compare_bytes(h, *a, *b, false)),
-+            _ => return Ok(false),
++    fn byte_lanes(&mut self, h: Home, vop: &VectorOp<'_>) -> Result<bool, String> {
++        let VectorOp::EachLane(Rvalue::Operand(op)) = vop else {
++            return Ok(self.binary_bytes(h, vop, false));
++        };
++        let ty = self.operand_ty(*op)?;
++        if !matches!(self.types.view(ty), View::Scalar(Ty::Int(IntTy::I8 | IntTy::U8))) {
++            return Ok(false);
++        }
++        self.load_word(*op, X0);
++        self.b.emit(0x4e01_0c1e); // DUP V30.16B, W0
++        let dst = self.b.vector_base(X10, h.depth, false);
++        for i in 0..h.size / 16 {
++            self.b.emit(0x3d80_001e | dst.wrapping_add((i as u32) << 10));
 +        }
 +        Ok(true)
 +    }
@@ -872,7 +900,7 @@
      #[partial]
      fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), String> {
          let h = self.home(to);
-@@ -1699,6 +1813,15 @@
+@@ -1699,6 +1841,15 @@
                  let mty = self.operand_ty(*mask_op)?;
                  if let View::Simd(lane_ty, count) = self.types.view(mty) {
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
@@ -888,7 +916,7 @@
                      let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
                      let sign_shift = if is_bool {
                          0
-@@ -1709,15 +1832,9 @@
+@@ -1709,15 +1860,9 @@
                      let mut i: u64 = 0;
                      while i < count {
                          self.load_lane(*mask_op, i, X9)?;
@@ -907,19 +935,19 @@
                          i = i.wrapping_add(1);
                      }
                      self.store_word(to, X0);
-@@ -1743,6 +1860,11 @@
+@@ -1743,6 +1888,11 @@
              VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
                  let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
                  if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
 +                    if matches!(count, 16 | 32 | 64) && h.size == count
 +                        && matches!(self.types.view(lane_ty), View::Scalar(Ty::Int(IntTy::I8 | IntTy::U8)))
-+                        && self.byte_lanes(h, inner, all_ones)? {
++                        && self.byte_lanes(h, vop)? {
 +                        return Ok(());
 +                    }
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
                      let lw = Width::from_bytes(lsz);
                      let mut i: u64 = 0;
-@@ -2184,9 +2306,7 @@
+@@ -2184,9 +2334,7 @@
              }
              Mask::SetBits(op) => {
                  self.load_word(op, X0);
@@ -930,7 +958,7 @@
              }
              Mask::FirstLanes(op) => {
                  self.load_word(op, X0);
-@@ -2200,7 +2320,8 @@
+@@ -2200,7 +2348,8 @@
  
      #[partial]
      fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
@@ -940,19 +968,18 @@
              match stmt {
                  Statement::Assign(to, rval) => {
                      self.emit_assign(to, &rval)?;
-@@ -2210,6 +2331,20 @@
+@@ -2210,6 +2359,19 @@
                      self.write_operand_to(op, X10, 0)?;
                  }
                  Statement::Vector(to, vop) => {
 +                    // Stay within the same MIR body. A label, call or any
 +                    // intervening instruction disqualifies this forwarding.
-+                    if let VectorOp::AllOnesIf(Rvalue::Binary(BinaryOp::Eq, _, a, b)) = &vop
-+                        && let Some(Statement::Vector(out, VectorOp::ToBitmask(Operand::Copy(mask)))) = rest.clone().next()
++                    if let Some(Statement::Vector(out, VectorOp::ToBitmask(Operand::Copy(mask)))) = rest.clone().next()
 +                        && mask == to {
 +                        let h = self.home(to);
 +                        if matches!(h.size, 16 | 32 | 64)
 +                            && self.byte_vector(Operand::Copy(to), h.size).is_some()
-+                            && self.compare_bytes(h, *a, *b, true) {
++                            && self.binary_bytes(h, &vop, true) {
 +                            self.store_word(out, X0);
 +                            let _ = rest.next();
 +                            continue;
@@ -961,7 +988,7 @@
                      self.emit_vector(to, &vop)?;
                  }
                  Statement::Bulk(to, bop, args) => {
-@@ -2675,8 +2810,8 @@
+@@ -2675,8 +2837,8 @@
  
      ctx.emit_body(&func.body, cursor)?;
      let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
@@ -972,3 +999,51 @@
      ctx.b.resolve_labels();
      Ok(ctx.b)
  }
+--- a/rattle/compiler/backend/arm64/src/ops.rt
++++ b/rattle/compiler/backend/arm64/src/ops.rt
+@@ -1,6 +1,7 @@
+ // Copyright 2026 Anthropic PBC
+ // SPDX-License-Identifier: Apache-2.0
+ 
++// Modified by rattle-lsp contributors: use the hardware shift-count mask.
+ //! ARM64 code generation for scalar integer, 128-bit integer, floating-point, wide, and atomic operations.
+ 
+ use crate::arm64::*;
+@@ -423,23 +424,22 @@
+             b.emit(mvn_reg(X0, X0));
+             mask_int(b, X0, X0, ity);
+         }
+-        BinaryOp::Shl(_) => {
+-            mask_int(b, X0, X0, ity);
+-            b.load_imm(X9, (bits.wrapping_sub(1)) as u64);
+-            b.emit(and_reg(X1, X1, X9));
+-            b.emit(lslv(X0, X0, X1));
+-            mask_int(b, X0, X0, ity);
+-        }
+-        BinaryOp::Shr(_) => {
+-            extend_int(b, X0, X0, ity);
+-            b.load_imm(X9, (bits.wrapping_sub(1)) as u64);
+-            b.emit(and_reg(X1, X1, X9));
+-            if signed {
+-                b.emit(asrv(X0, X0, X1));
++        BinaryOp::Shl(_) | BinaryOp::Shr(_) => {
++            // Variable shifts already reduce the count modulo the register
++            // width. A W result also clears the upper half of X0.
++            let left = matches!(op, BinaryOp::Shl(_));
++            if bits == 32 {
++                b.emit(if left { lslv32(X0, X0, X1) }
++                    else if signed { asrv32(X0, X0, X1) } else { lsrv32(X0, X0, X1) });
+             } else {
+-                b.emit(lsrv(X0, X0, X1));
++                if bits < 32 {
++                    if !left { extend_int(b, X0, X0, ity); }
++                    b.emit(ubfm64(X1, X1, 0, if bits == 8 { 2 } else { 3 }));
++                }
++                b.emit(if left { lslv(X0, X0, X1) }
++                    else if signed { asrv(X0, X0, X1) } else { lsrv(X0, X0, X1) });
++                mask_int(b, X0, X0, ity);
+             }
+-            mask_int(b, X0, X0, ity);
+         }
+         BinaryOp::RotateLeft => {
+             mask_int(b, X0, X0, ity);
