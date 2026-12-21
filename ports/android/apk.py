@@ -11,7 +11,8 @@ import re
 import shutil
 import subprocess
 import sys
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -95,7 +96,6 @@ def llvm_object(tool, abi, graph, folder, imports, obj, optimize):
 
 def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None, native_text=False, abi=ARM,
            vulkan=False, cache=False, split=False):
-    from concurrent.futures import ThreadPoolExecutor
     dev = arm64.dev
     # A low-level probe must always exercise both emitters, never a saved object.
     cached = cache and activity and not probe and not c_sources and project.is_file()
@@ -325,7 +325,6 @@ def runtime_dex(work, resources):
 
 
 def compile_spirv(work):
-    from concurrent.futures import ThreadPoolExecutor
     assets = work / 'spirv'
     assets.mkdir()
     compiler = NDK_ROOT / 'shader-tools/linux-x86_64/glslc'
@@ -411,21 +410,29 @@ def debug_session(cache):
     jar = TOOLS / 'lib/apksigner.jar'
     source = PORT / 'DebugSigner.java'
     OUT.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=OUT) as folder:
-        classes = incremental.Objects(OUT / 'objects' if cache else None, [Path(__file__)])
-        with classes.compiling(Path(folder) / 'DebugSigner.class', tools=[Path(javac), jar],
-                               flags=['17'], inputs=[source]) as needed:
-            if needed:
-                run(javac, '-proc:none', '--release', '17', '-cp', jar, '-d', folder, source)
-        command = ['java', '-XX:TieredStopAtLevel=1', '-cp', os.pathsep.join((folder, str(jar))),
-                   'DebugSigner', OUT / 'debug.p12']
-        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
-            def sign(work):
-                worker.stdin.write(base64.b64encode(os.fsencode(work)) + b'\n')
-                worker.stdin.flush()
-                if worker.stdout.readline() != b'verified\n':
-                    raise RuntimeError('Android debug signer failed')
+    with TemporaryDirectory(dir=OUT) as folder, ExitStack() as session:
+        def start():
+            classes = incremental.Objects(OUT / 'objects' if cache else None, [Path(__file__)])
+            with classes.compiling(Path(folder) / 'DebugSigner.class', tools=[Path(javac), jar],
+                                   flags=['17'], inputs=[source]) as needed:
+                if needed:
+                    run(javac, '-J-XX:TieredStopAtLevel=1', '-proc:none', '--release', '17',
+                        '-cp', jar, '-d', folder, source)
+            command = ['java', '-XX:TieredStopAtLevel=1', '-cp', os.pathsep.join((folder, str(jar))),
+                       'DebugSigner', OUT / 'debug.p12']
+            return session.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
 
+        def sign(work):
+            worker = ready.result()
+            worker.stdin.write(base64.b64encode(os.fsencode(work)) + b'\n')
+            worker.stdin.flush()
+            if worker.stdout.readline() != b'verified\n':
+                raise RuntimeError('Android debug signer failed')
+
+        # A clean build must not wait for javac before starting native code.
+        # Join the starter before closing the child's pipes, even on compile errors.
+        with ThreadPoolExecutor(max_workers=1) as starter:
+            ready = starter.submit(start)
             yield sign
 
 
@@ -487,7 +494,6 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
 def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, native_text=False, vulkan=False,
           images=None, probe=None, optimize=True, c_sources=(), version=None, release=False, signing=None,
           output=None, cache=False, debug_signer=None):
-    from concurrent.futures import ThreadPoolExecutor
     for path in (ANDROID, TOOLS / 'aapt2', clang(abi), NDK / 'llvm-objcopy'):
         if not path.is_file():
             raise ValueError(f'missing {path}; check ANDROID_HOME and the Android SDK packages')
