@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Retained scene data lives outside the model's reusable scratch buffer.
+use crate::Host;
+
+pub fn word(d: &[u8]) -> u32 { u32::from_le_bytes([d[0], d[1], d[2], d[3]]) }
+
+// Screen emits [kind, key, token, byte count, payload]. A part uses the
+// two words for packed coordinates and dimensions instead.
+pub fn record<'a>(data: &mut &'a [u8]) -> Option<(u8, u32, u32, &'a [u8])> {
+    let bytes = *data;
+    let h = bytes.get(..11)?;
+    let end = 11 + u16::from_le_bytes([h[9], h[10]]) as usize;
+    let payload = bytes.get(11..end)?;
+    *data = &bytes[end..];
+    Some((h[0], word(&h[1..]), word(&h[5..]), payload))
+}
+
+pub struct Row {
+    pub kind: u8, pub key: u32, pub token: u32, pub checked: bool,
+    pub value: u32, pub max: u32,
+    pub width: u32, pub height: u32, pub column: u32, pub columns: u32,
+    pub top: i32, pub bottom: i32,
+    pub parts: Vec<u8>,
+}
+
+pub struct Page {
+    pub id: u32, pub color: u32, pub layer: u8, pub rows: Vec<Row>,
+    pub back: Option<usize>, pub bar: i32, pub scroll: i32, pub extent: i32,
+    pub padding: i32, pub count: u32, pub step: i32, pub list_top: i32,
+    pub first: u32, pub labels: Vec<Vec<u8>>,
+}
+
+impl Page {
+    pub fn new() -> Self {
+        Self { id: 0, color: 0, layer: 35, rows: Vec::new(), back: None, bar: 0, scroll: 0,
+               extent: 0, padding: 0, count: 0, step: 0, list_top: 0, first: 0, labels: Vec::new() }
+    }
+
+    pub fn read(&mut self, data: &mut &[u8], h: &Host, patch: bool) -> Option<()> {
+        let mut index = 0;
+        if !patch {
+            let old = self.id;
+            self.id = 0;
+            self.color = if h.dark != 0 { 0xff101c20 } else { 0xfffafcfb };
+            if matches!(data.first(), Some(35 | 46 | 47)) {
+                let (layer, bg, id, _) = record(data)?;
+                self.layer = layer;
+                self.id = id;
+                if bg != 0 { self.color = bg; }
+            }
+            if self.id != old { self.scroll = 0; }
+            self.bar = 0;
+            self.back = None;
+            self.count = 0;
+            self.step = 0;
+            self.labels.clear();
+            self.padding = h.px(match self.layer { 46 => 28, 47 => 16, _ => 12 });
+        } else if self.step != 0 { return None; }
+        while !matches!(data.first(), Some(0 | 46 | 47)) {
+            let (flags, key, token, extra) = record(data)?;
+            let kind = flags & 127;
+            if kind == 17 { continue; }
+            if self.step != 0 { return None; }
+            if kind == 48 {
+                if patch || self.layer != 35 || self.bar != 0 || key >= 1 << 24 || token == 0 || token > 65535 { return None; }
+                self.step = h.px(token).max(1);
+                self.count = key;
+                continue;
+            }
+            if !matches!(kind, 23 | 24 | 33 | 34 | 42..=45) { return None; }
+            let (op, size, height, _) = record(data)?;
+            if op != 25 || height == 0 || height > 65535 || size & 65535 == 0 { return None; }
+            let column = size >> 16 & 255;
+            let columns = (size >> 24) + 1;
+            let (value, max) = if kind == 42 {
+                if extra.len() < 8 { return None; }
+                (word(extra), word(&extra[4..]))
+            } else { (0, 0) };
+            let parts = *data;
+            while matches!(data.first(), Some(26..=32 | 36..=41)) { record(data)?; }
+            let parts = &parts[..parts.len() - data.len()];
+            if patch {
+                index = self.rows.iter().position(|r| r.key == key)?;
+                let old = &self.rows[index];
+                if old.kind != kind || old.columns != 1 || columns != 1 || kind == 45 { return None; }
+            } else {
+                if kind == 34 {
+                    if self.back.is_some() { return None; }
+                    self.back = Some(index);
+                }
+                if kind == 45 { self.bar = h.px(height); }
+                else if self.bar != 0 { return None; }
+            }
+            let mut row = Row { kind, key, token, checked: flags >= 128, value, max,
+                width: size & 65535, height, column, columns, top: 0, bottom: 0, parts: Vec::new() };
+            if index < self.rows.len() {
+                core::mem::swap(&mut row.parts, &mut self.rows[index].parts);
+                row.parts.clear();
+                row.parts.extend_from_slice(parts);
+                self.rows[index] = row;
+            } else {
+                row.parts.extend_from_slice(parts);
+                self.rows.push(row);
+            }
+            index += 1;
+        }
+        if !patch { self.rows.truncate(index); }
+        if self.layer != 35 && (self.back.is_none() || self.bar != 0) { return None; }
+        let mut y = self.padding;
+        let mut col = 0;
+        for row in &mut self.rows {
+            if row.column != col || row.column >= row.columns { return None; }
+            row.top = y;
+            row.bottom = y + h.px(row.height);
+            col += 1;
+            if col == row.columns {
+                col = 0;
+                if row.kind != 45 { y = row.bottom; }
+            }
+        }
+        if col != 0 { return None; }
+        self.list_top = y;
+        let end = y as i64 + self.count as i64 * self.step as i64;
+        if end > 2147418111 { return None; }
+        self.extent = end as i32 + self.padding;
+        self.scroll = self.scroll.min(self.limit(h));
+        Some(())
+    }
+
+    pub fn origin(&self, h: &Host) -> i32 {
+        let free = (h.height - self.extent).max(0);
+        match self.layer { 46 => free, 47 => free / 2, _ => 0 }
+    }
+    pub fn view(&self, h: &Host) -> i32 {
+        h.height - self.bar - self.origin(h) * if self.layer == 47 { 2 } else { 1 }
+    }
+    pub fn limit(&self, h: &Host) -> i32 { (self.extent - self.view(h)).max(0) }
+    pub fn hit(&self, h: &Host, x: i32, y: i32) -> Option<usize> {
+        let edge = h.gutter();
+        if x < edge || x >= h.width - edge { return None; }
+        let local = y - self.origin(h);
+        let view = self.view(h);
+        for (i, r) in self.rows.iter().enumerate() {
+            if r.token == 0 { continue; }
+            if r.kind == 45 {
+                if local < view { continue; }
+            } else if local < 0 || local >= view || local + self.scroll < r.top || local + self.scroll >= r.bottom { continue; }
+            if (x - edge) * r.columns as i32 / (h.width - 2 * edge) == r.column as i32 { return Some(i); }
+        }
+        None
+    }
+
+    // A list never materializes its off-screen tail. Reuse the window for
+    // sub-row moves and request no more than 64 strings per dispatch.
+    pub fn populate(&mut self, h: &Host) -> Option<()> {
+        if self.count == 0 { return Some(()); }
+        let begin = ((self.scroll - self.list_top).max(0) / self.step) as u32;
+        let stop = (((self.scroll + h.height - self.list_top).max(0) + self.step - 1) / self.step) as u32;
+        let stop = stop.min(self.count);
+        if begin >= stop || begin >= self.first && stop <= self.first + self.labels.len() as u32 { return Some(()); }
+        self.first = begin.saturating_sub(6);
+        let mut i = self.first;
+        let end = (stop + 6).min(self.count);
+        while i < end {
+            let n = (end - i).min(64);
+            let mut data = h.bytes(h.model(15, i, n) as usize)?;
+            for _ in 0..n {
+                let len = word(data.get(..4)?) as usize;
+                let text = data.get(4..4+len)?;
+                let k = (i - self.first) as usize;
+                if k == self.labels.len() { self.labels.push(Vec::new()); }
+                self.labels[k].clear();
+                self.labels[k].extend_from_slice(text);
+                data = &data[4+len..];
+                i += 1;
+            }
+        }
+        self.labels.truncate((end - self.first) as usize);
+        Some(())
+    }
+}

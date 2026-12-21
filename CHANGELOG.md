@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Build scene-only Android apps with [`--native`](docs/platforms.md#nativeactivity-without-application-dex) to use NativeActivity without application DEX. The default host remains available for widgets and accessibility. Rebuild the ARM64 tools with `./ports/arm64/setup.sh`.
+
 - Load Android scene rendering separately from the model and release temporary blur targets after transitions. Short unindexed queries now scan a single stream of UTF-8 bytes. The ARM64 emitter can combine byte comparisons with mask extraction and fold unsigned branches where the input range is known.
 
 - Run scene rendering on a dedicated thread with Rattle-managed EGL, native frame callbacks and batched geometry. Add windowed text lists, optional background scene work and a UTF-8 pair index. The ARM64 emitter now uses NEON for byte comparisons and mask packing. Rebuild with `./ports/arm64/setup.sh`.

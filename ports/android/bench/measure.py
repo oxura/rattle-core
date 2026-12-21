@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import statistics
+import struct
 import subprocess
 import xml.etree.ElementTree as ET
 
@@ -14,6 +15,9 @@ APPS = (
     'org.oxura.bench.views/org.oxura.bench.Level',
     'org.oxura.bench.compose/org.oxura.bench.Level',
 )
+
+
+NATIVE = 'org.oxura.rattle.scene.level/android.app.NativeActivity'
 
 
 CATALOGS = (
@@ -60,6 +64,18 @@ def timings(layer):
     return int(lines[0]), sorted(t for t in present if 0 < t < 2**63 - 1)
 
 
+def check_thumb(x):
+    # NativeActivity has no accessibility nodes. On the fixed benchmark
+    # viewport check the actual thumb, filled track and unfilled track.
+    raw = subprocess.check_output(['adb', '-s', args.serial, 'exec-out', 'screencap'], timeout=10)
+    if len(raw) != 16 + 750*1500*4 or struct.unpack_from('<III', raw) != (750, 1500, 1):
+        raise RuntimeError('--native requires the 750x1500 API 30 benchmark emulator')
+    row = memoryview(raw)[16+364*750*4:]
+    for column, color in ((x-34, '006953'), (x, 'ffffff'), (x+34, 'dbe5e3')):
+        if row[4*column:4*column+3] != bytes.fromhex(color):
+            raise RuntimeError(f'native slider thumb not at {x}; check density, font scale and theme')
+
+
 def measure(component):
     pkg = component.split('/')[0]
     out = shell(f'am force-stop {pkg}; cat /proc/uptime; am start -W -n {component}')
@@ -67,7 +83,8 @@ def measure(component):
         raise RuntimeError(out)
     start = float(out.split()[0])
     nodes = controls()
-    prefix = ('SurfaceView - ' if component.startswith('org.oxura.rattle.') else '') + component + '#'
+    native = component == NATIVE
+    prefix = ('SurfaceView - ' if component in (APPS[0], CATALOGS[0]) else '') + component + '#'
     layer, = [s for s in shell('dumpsys SurfaceFlinger --list').splitlines() if s.startswith(prefix)]
     period, initial = timings(layer)
     pss = pss_kib(pkg)
@@ -101,21 +118,31 @@ def measure(component):
             raise RuntimeError(f'{pkg}: list did not scroll')
         return dict(period_ns=period, pss_kib=pss, scan_us=micros, intervals=len(intervals),
                     scroll_p95_ms=round(statistics.quantiles(intervals, n=20, method='inclusive')[18], 2))
-    if '25%' not in nodes or 'Reset' not in nodes:
-        raise RuntimeError(nodes)
-    left, top, right, bottom = nodes['Level control']
-    x = (right - left) * 27 // 100
+    if native:
+        check_thumb(225)
+        down, move_to, y = 224, 526, 364
+    else:
+        if '25%' not in nodes or 'Reset' not in nodes:
+            raise RuntimeError(nodes)
+        left, top, right, bottom = nodes['Level control']
+        x = (right - left) * 27 // 100
+        down, move_to, y = left + x, right - x, (top + bottom) // 2
     stamps = shell('CLASSPATH=/data/local/tmp/pulse.jar app_process /system/bin Pulse '
-                   f'{left + x} {right - x} {(top + bottom) // 2}')
+                   f'{down} {move_to} {y}')
     _, move, up = map(int, stamps.split())
     _, presented = timings(layer)
     frames = [t for t in presented if move <= t < up]
-    if not frames or not any(re.fullmatch(r'7\d%', s) for s in controls()):
-        raise RuntimeError(f'{pkg}: no slider response before release or unexpected value')
-    left, top, right, bottom = nodes['Reset']
-    shell(f'input tap {(left + right) // 2} {(top + bottom) // 2}')
-    if '25%' not in controls():
-        raise RuntimeError(f'{pkg}: reset failed')
+    if not frames:
+        raise RuntimeError(f'{pkg}: no slider response before release')
+    if native:
+        check_thumb(move_to)
+        shell('input tap 375 478')
+        check_thumb(225)
+    else:
+        if not any(re.fullmatch(r'7\d%', s) for s in controls()):
+            raise RuntimeError(f'{pkg}: unexpected slider value')
+        if '25%' not in tap(nodes, 'Reset'):
+            raise RuntimeError(f'{pkg}: reset failed')
     return dict(period_ns=period, activity_ms=int(re.search(r'TotalTime: (\d+)', out)[1]),
                 first_surface_ms=round(initial[0] / 1e6 - start * 1000), pss_kib=pss,
                 move_present_ms=round((frames[0] - move) / 1e6, 2))
@@ -125,12 +152,17 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('serial')
     parser.add_argument('--runs', type=int, default=5)
+    parser.add_argument('--native', action='store_true', help='include NativeActivity in the Level comparison')
     parser.add_argument('--catalog', action='store_true', help='filter 50,000 labels and scroll the results')
     parser.add_argument('--index', action='store_true', help='measure optional index construction, lookup and refinement separately')
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('--runs must be positive')
     apps = CATALOGS[:1] if args.index else CATALOGS if args.catalog else APPS
+    if args.native:
+        if args.catalog or args.index:
+            parser.error('--native is only available for Level')
+        apps = (*APPS, NATIVE)
     samples = {app: [] for app in apps}
     for i in range(args.runs):
         for j in range(len(apps)):

@@ -239,7 +239,8 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
                 // The SDK allocator's ledger and allocator handle have stable addresses.
                 // User state stays session-local, not in process-global writable statics.
                 let path = item.name().as_str();
-                if name != "android_entry" || !(path.starts_with("alloc::") || path.starts_with("android_entry::")) {
+                if !matches!(name, "android_entry" | "native_activity")
+                    || !(path.starts_with("alloc::") || path.starts_with("android_entry::")) {
                     return Err(format!("scalar: writable static `{path}` is unsupported"));
                 }
                 ".data"

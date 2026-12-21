@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Native scene recorder. Both Android hosts target the same GPU command
+//! interpreter and use the same 44-byte geometry records and GLES shaders.
+use crate::Host;
+use crate::frame::{Page, Row, record, word};
+
+unsafe extern "C" {
+    fn rattle_assets(h: *const Host) -> *mut u8;
+    fn rattle_mask(h: *const Host, text: *const u8, length: u32, style: u32, width: i32) -> u32;
+    fn rattle_upload(h: *const Host, texture: u32, x: i32, y: i32) -> i32;
+    fn AAssetManager_open(manager: *mut u8, name: *const u8, mode: i32) -> *mut u8;
+    fn AAsset_getBuffer(asset: *mut u8) -> *const u8;
+    fn AAsset_getLength64(asset: *mut u8) -> i64;
+    fn AAsset_close(asset: *mut u8);
+    fn glCreateShader(kind: u32) -> u32;
+    fn glShaderSource(id: u32, count: i32, strings: *const *const u8, lengths: *const i32);
+    fn glCompileShader(id: u32);
+    fn glGetShaderiv(id: u32, what: u32, value: *mut i32);
+    fn glDeleteShader(id: u32);
+    fn glCreateProgram() -> u32;
+    fn glAttachShader(id: u32, shader: u32);
+    fn glLinkProgram(id: u32);
+    fn glGetProgramiv(id: u32, what: u32, value: *mut i32);
+    fn glGetUniformLocation(id: u32, name: *const u8) -> i32;
+}
+
+fn program(h: &Host, vert: &[u8], frag: &[u8]) -> Option<u32> {
+    unsafe {
+        let id = glCreateProgram();
+        let mut ok = 0;
+        for (kind, file) in [(0x8b31, vert), (0x8b30, frag)] {
+            let asset = AAssetManager_open(rattle_assets(h), file.as_ptr(), 3);
+            if asset.is_null() { return None; }
+            let text = AAsset_getBuffer(asset);
+            let len = AAsset_getLength64(asset) as i32;
+            let shader = glCreateShader(kind);
+            if !text.is_null() { glShaderSource(shader, 1, &text, &len); }
+            AAsset_close(asset);
+            glCompileShader(shader);
+            glGetShaderiv(shader, 0x8b81, &mut ok);
+            if ok == 0 { return None; }
+            glAttachShader(id, shader);
+            glDeleteShader(shader);
+        }
+        glLinkProgram(id);
+        glGetProgramiv(id, 0x8b82, &mut ok);
+        if ok == 0 { None } else { Some(id) }
+    }
+}
+
+struct Mask {
+    style: u32, width: i32, text: Vec<u8>, xy: u32, size: u32,
+}
+
+const HEADER: usize = 7;
+const BATCH: usize = 128;
+
+pub struct Display {
+    handles: [*mut u8; 4],
+    program: u32, viewport: u32, shift: u32, blur: u32, step: u32,
+    commands: Vec<u32>, start: usize, basis: [u32; 11], need_basis: bool,
+    masks: Vec<Mask>, x: i32, y: i32, line: i32, width: i32, height: i32,
+    transition: Option<u32>, direction: f32,
+}
+
+impl Display {
+    pub fn new() -> Self {
+        Self { handles: [core::ptr::null_mut(); 4], program: 0, viewport: 0, shift: 0, blur: 0, step: 0,
+            commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, basis: [0; 11], need_basis: true,
+            masks: Vec::new(), x: 0, y: 0, line: 0, width: 0, height: 0, transition: None, direction: 1.0 }
+    }
+    fn egl(&mut self, op: u64) -> u64 {
+        unsafe { scene_gpu::rattle_entry(self.handles.as_mut_ptr() as *mut u8, op, 0, 0) }
+    }
+    pub fn live(&self) -> bool { self.program != 0 }
+    pub fn close(&mut self) {
+        if !self.handles[0].is_null() { self.egl(12); }
+        self.handles = [core::ptr::null_mut(); 4];
+        self.program = 0;
+        self.blur = 0;
+        self.transition = None;
+        self.start = 0;
+        self.commands.clear();
+        self.masks.clear();
+    }
+    pub fn open(&mut self, h: &Host) -> Option<()> {
+        self.handles[0] = h.window;
+        if self.egl(10) == 0 { return None; }
+        self.program = program(h, b"scene_vert.glsl\0", b"scene_frag.glsl\0")?;
+        unsafe {
+            self.viewport = glGetUniformLocation(self.program, b"viewport\0".as_ptr()) as u32;
+            self.shift = glGetUniformLocation(self.program, b"shift\0".as_ptr()) as u32;
+        }
+        self.commands.extend_from_slice(&[0; HEADER]);
+        self.command(0, 0, &[if h.dark != 0 { 0xff101c20 } else { 0xff132e38 }]);
+        self.width = h.width.clamp(512, 2048);
+        self.height = h.px(120).clamp(192, 2048);
+        self.allocate()
+    }
+    fn allocate(&mut self) -> Option<()> {
+        self.command(4, 0, &[self.width as u32, self.height as u32]);
+        self.flush()?;
+        self.reset_masks();
+        Some(())
+    }
+    fn reset_masks(&mut self) {
+        self.masks.clear();
+        self.x = 0;
+        self.y = 0;
+        self.line = 0;
+    }
+    fn seal(&mut self) {
+        if self.start != 0 {
+            let size = (self.commands.len() - self.start) * 4;
+            self.commands[self.start - 1] = size as u32;
+            self.start = 0;
+            self.need_basis = true;
+        }
+    }
+    fn flush(&mut self) -> Option<()> {
+        self.seal();
+        let size = self.commands.len() as u32 * 4;
+        let p = self.commands.as_mut_slice().as_mut_ptr() as *mut u8;
+        if unsafe { scene_gpu::rattle_entry(p, 1, 0, size) } == 0 { return None; }
+        self.commands.truncate(HEADER);
+        Some(())
+    }
+    fn command(&mut self, op: u32, object: u32, args: &[u32]) {
+        self.seal();
+        self.commands.extend_from_slice(&[op, object, args.len() as u32 * 4]);
+        self.commands.extend_from_slice(args);
+    }
+    fn mask(&mut self, h: &Host, text: &[u8], style: u32, available: i32) -> Option<(u32, u32)> {
+        let width = available.clamp(1, self.width - 2);
+        for old in self.masks.iter().rev() {
+            if old.style == style && old.width == width && old.text.as_slice() == text { return Some((old.xy, old.size)); }
+        }
+        let size = unsafe { rattle_mask(h, text.as_ptr(), text.len() as u32, style, width) };
+        if size == 0 { return None; }
+        let w = (size & 65535) as i32 + 2;
+        let rows = (size >> 16) as i32 + 2;
+        if self.x + w > self.width { self.x = 0; self.y += self.line; self.line = 0; }
+        if self.y + rows > self.height {
+            // Submit every user of the old pixels before replacing them.
+            self.flush()?;
+            let limit = h.px(256).clamp(512, 2048).max(rows);
+            if self.height < limit {
+                self.height = (self.height * 2).min(limit).max(rows);
+                self.allocate()?;
+            } else { self.reset_masks(); }
+        }
+        if unsafe { rattle_upload(h, self.commands[0], self.x, self.y) } == 0 { return None; }
+        let xy = (self.x + 1) as u32 | (((self.y + 1) as u32) << 16);
+        self.x += w;
+        self.line = self.line.max(rows);
+        self.masks.push(Mask { style, width, text: text.to_vec(), xy, size });
+        Some((xy, size))
+    }
+    fn draw(&mut self, kind: u32, rect: [f32; 4], color: u32, end: u32, radius: f32, shadow: f32,
+            mask: (u32, u32)) -> Option<()> {
+        let extra = if self.need_basis && kind != 0 { 22 } else { 11 };
+        if self.start != 0 && self.commands.len() - self.start + extra > BATCH * 11 { self.flush()?; }
+        if self.start == 0 {
+            self.command(1, 0, &[]);
+            self.start = self.commands.len();
+        }
+        if self.need_basis && kind != 0 {
+            self.commands.extend_from_slice(&self.basis);
+            self.need_basis = false;
+        }
+        self.commands.extend_from_slice(&[kind, rect[0].to_bits(), rect[1].to_bits(), rect[2].to_bits(),
+            rect[3].to_bits(), mask.0, mask.1, color, end, radius.to_bits(), shadow.to_bits()]);
+        Some(())
+    }
+    fn solid(&mut self, rect: [f32; 4], color: u32, radius: f32) -> Option<()> {
+        self.draw(0, rect, color, color, radius, 0.0, (0, 0))
+    }
+    fn row(&mut self, h: &Host, y: i32, column: u32, columns: u32, width: u32, height: u32) -> f32 {
+        let content = (h.width - 2 * h.gutter()) as f32 / columns as f32;
+        self.basis = [1, (h.gutter() as f32).to_bits(), (y as f32).to_bits(), content.to_bits(), h.dp().to_bits(),
+            (column as f32).to_bits(), 1.0f32.to_bits(), (width as f32).to_bits(), (height as f32).to_bits(), 0, 0];
+        self.need_basis = true;
+        content / width as f32
+    }
+    fn item(&mut self, h: &Host, r: &Row, y: i32, selected: bool) -> Option<()> {
+        let scale = self.row(h, y, r.column, r.columns, r.width, r.height);
+        let mut data = r.parts.as_slice();
+        let mut inverse = false;
+        while !data.is_empty() {
+            let (op, xy, size, p) = record(&mut data)?;
+            let rect = [(xy & 65535) as f32, (xy >> 16) as f32, (size & 65535) as f32, (size >> 16) as f32];
+            if op == 32 {
+                if p.len() != 12 { return None; }
+                let effect = word(&p[8..]);
+                let radius = (effect & 65535) as f32;
+                if effect >> 16 != 0 {
+                    self.draw(3, rect, 0x35061723, 0x35061723, radius, (effect >> 16) as f32, (0, 0))?;
+                }
+                self.draw(2, rect, word(p), word(&p[4..]), radius, 0.0, (0, 0))?;
+            } else if op == 30 || op == 31 {
+                let color = if op == 30 { if inverse { 0x52ffffff } else { (h.ink() & 0xffffff) | 0x26000000 } }
+                    else if inverse { 0xff86ebc9 } else { h.accent() };
+                self.draw(4, rect, color, color, 0.0, 0.0, (0, 0))?;
+            } else {
+                inverse = (36..=38).contains(&op);
+                let (style, align, color, text) = if op == 39 {
+                    if p.len() < 8 { return None; }
+                    let spec = word(&p[4..]);
+                    if spec & 65536 != 0 {
+                        let mask = self.mask(h, &[], 256 + (spec & 255), h.px(26))?;
+                        self.draw(5, rect, word(p), word(p), 0.0, 0.0, mask)?;
+                        continue;
+                    }
+                    (spec & 255, spec >> 8, word(p), &p[8..])
+                } else {
+                    let style = if op >= 40 { op - 33 } else if inverse { op - 32 } else { op - 26 };
+                    let color = if inverse { 0xffffffff } else if style == 2 { h.muted() }
+                        else if style == 3 { h.accent() } else { h.ink() };
+                    (style as u32, if op == 29 && r.kind != 34 { 2 } else { 0 }, color, p)
+                };
+                if text.is_empty() { continue; }
+                let font = if style >= 7 { style - 3 } else if style >= 4 { style - 4 } else { style };
+                let mask = self.mask(h, text, font, (scale * rect[2] + 0.5) as i32)?;
+                self.draw(6 + align, rect, color, color, 0.0, 0.0, mask)?;
+            }
+        }
+        if r.kind == 24 || selected {
+            let rect = [0.0, 0.0, r.width as f32, r.height as f32];
+            let c = (h.accent() & 0xffffff) | 0x35000000;
+            self.draw(if selected { 9 } else { 10 }, rect, c, c, 0.0, 0.0, (0, 0))?;
+        }
+        Some(())
+    }
+    fn page(&mut self, h: &Host, p: &Page, selected: u32, shift: f32, pull: i32) -> Option<()> {
+        let w = h.width as f32;
+        let height = h.height as f32;
+        self.command(2, self.program, &[self.viewport, h.width as u32, h.height as u32, self.shift, shift.to_bits()]);
+        let origin = p.origin(h) + pull;
+        let view = p.view(h);
+        if p.layer != 35 {
+            let inset = if p.layer == 46 { 0.0 } else { h.gutter() as f32 / 2.0 };
+            let round = 24.0 * h.dp();
+            let alpha = (126 * (view - pull).max(0) / view.max(1)) as u32;
+            self.solid([0.0, 0.0, w, height], (alpha << 24) | 0x05121c, 0.0)?;
+            self.solid([inset, origin as f32, w - 2.0*inset, view as f32 + if p.layer == 46 { round } else { 0.0 }], p.color, round)?;
+            if p.layer == 46 {
+                self.solid([w/2.0 - 19.0*h.dp(), origin as f32 + 10.0*h.dp(), 38.0*h.dp(), 4.0*h.dp()], h.muted(), 2.0*h.dp())?;
+            }
+            let handle = if p.layer == 46 { p.padding as u32 } else { 0 };
+            self.command(7, h.width as u32, &[h.height as u32 + h.bottom, origin as u32, view as u32, handle, h.left]);
+        } else { self.solid([0.0, 0.0, w, height], p.color, 0.0)?; }
+        for row in &p.rows {
+            let top = if row.kind == 45 {
+                if row.column == 0 {
+                    self.solid([0.0, view as f32, w, p.bar as f32], p.color, 0.0)?;
+                    self.solid([0.0, view as f32, w, 1.0], (h.ink() & 0xffffff) | 0x28000000, 0.0)?;
+                }
+                view
+            } else {
+                if row.bottom <= p.scroll || row.top >= p.scroll + view { continue; }
+                origin + row.top - p.scroll
+            };
+            self.item(h, row, top, selected == row.key)?;
+        }
+        for (i, text) in p.labels.iter().enumerate() {
+            let y = p.list_top + (p.first as i32 + i as i32)*p.step - p.scroll;
+            if y >= view || y + p.step <= 0 || text.is_empty() { continue; }
+            let scale = self.row(h, y, 0, 1, 1, 1);
+            let mask = self.mask(h, text, 1, scale as i32)?;
+            self.draw(6, [0.0, 0.0, 1.0, p.step as f32/h.dp()], h.ink(), h.ink(), 0.0, 0.0, mask)?;
+        }
+        if p.layer != 35 { self.command(8, 0, &[]); }
+        Some(())
+    }
+    pub fn capture(&mut self, h: &Host, previous: &Page) -> Option<()> {
+        if self.blur == 0 {
+            self.blur = program(h, b"blur_vert.glsl\0", b"blur_frag.glsl\0")?;
+            self.step = unsafe { glGetUniformLocation(self.blur, b"stepUV\0".as_ptr()) as u32 };
+        }
+        let size = [h.width as u32, h.height as u32];
+        self.command(5, 1, &size);
+        self.command(6, 0, &[]);
+        self.page(h, previous, 0, 0.0, 0)?;
+        self.command(5, 2, &size);
+        self.command(3, self.blur, &[self.step, 0]);
+        self.direction = if previous.back.is_some() { -1.0 } else { 1.0 };
+        self.transition = Some(h.now);
+        Some(())
+    }
+    pub fn present(&mut self, h: &Host, page: &Page, modal: Option<&Page>, selected: u32, pull: i32) -> Option<u64> {
+        self.command(5, 0, &[h.width as u32, h.height as u32, h.left, h.bottom]);
+        if modal.is_some() || h.animate == 0 { self.transition = None; }
+        let mut shift = 0.0;
+        if let Some(start) = self.transition {
+            let time = h.now.wrapping_sub(start) as i32;
+            if time < 220 {
+                let left = 1.0 - time.max(0) as f32 / 220.0;
+                shift = self.direction * h.width as f32 * left * left * left;
+                self.command(6, 0, &[]);
+                self.command(3, self.blur, &[self.step, 1]);
+            } else { self.transition = None; }
+        }
+        if self.transition.is_none() { self.command(6, 1, &[]); }
+        self.page(h, page, if modal.is_some() { 0 } else { selected }, shift, 0)?;
+        if let Some(top) = modal { self.page(h, top, selected, 0.0, pull)?; }
+        self.flush()?;
+        Some(self.egl(11))
+    }
+    pub fn animating(&self) -> bool { self.transition.is_some() }
+}

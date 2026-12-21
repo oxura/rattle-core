@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check a slider and a virtual list on the disposable API 30 benchmark AVD."""
+import argparse
+import re
+import struct
+import subprocess
+import time
+from pathlib import Path
+from zipfile import ZipFile
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('serial')
+args = parser.parse_args()
+if not re.fullmatch(r'emulator-\d+', args.serial):
+    parser.error('use a disposable emulator')
+adb = ['adb', '-s', args.serial]
+output = Path(__file__).resolve().parents[3] / 'build/android'
+
+
+def shell(command):
+    return subprocess.check_output([*adb, 'shell', command], text=True, timeout=15).strip()
+
+
+def launch(package):
+    shell(f'am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER '
+          f'-f 0x10200000 -n {package}/android.app.NativeActivity')
+
+
+def start(name):
+    package = 'org.oxura.rattle.scene.' + name
+    apk = output / (name + '-native.apk')
+    with ZipFile(apk) as archive:
+        if any(path.endswith('.dex') for path in archive.namelist()):
+            raise AssertionError('unexpected DEX in NativeActivity package')
+    subprocess.run([*adb, 'install', '--no-incremental', '-r', apk], check=True, timeout=30)
+    shell(f'am force-stop {package}')
+    launch(package)
+    return package
+
+
+def restart(package):
+    pid = shell(f'pidof {package}')
+    shell('input keyevent HOME')
+    shell('uiautomator dump /dev/tty > /dev/null')
+    shell(f'am kill {package}')
+    launch(package)
+    if shell(f'pidof {package}') == pid:
+        raise AssertionError('Android kept the original process alive')
+
+
+def pixels():
+    raw = subprocess.check_output([*adb, 'exec-out', 'screencap'], timeout=8)
+    w, h, fmt = struct.unpack_from('<III', raw)
+    if (w, h, fmt) != (750, 1500, 1) or len(raw) != 16 + w*h*4:
+        raise AssertionError('expected API 30, 750x1500 RGBA8888 portrait')
+    return memoryview(raw)[16:]
+
+
+def level(high):
+    # Read the actual fill rather than a counter in the code under test.
+    # The first frame can arrive after ActivityManager reports the launch.
+    # Wait for system transitions before comparing glyphs. In particular
+    # an animating launch can already expose part of the slider track.
+    shell('uiautomator dump /dev/tty > /dev/null')
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        frame = pixels()
+        row = frame[364*750*4:365*750*4]
+        accent, track = bytes.fromhex('006953'), bytes.fromhex('dbe5e3')
+        middle = accent if high else track
+        if row[100*4:100*4+3] == accent and row[400*4:400*4+3] == middle and row[660*4:660*4+3] == track:
+            return bytes(frame[180*750*4:315*750*4])
+    raise AssertionError(f'expected slider fill above midpoint: {high}')
+
+
+def list_position():
+    shell('uiautomator dump /dev/tty > /dev/null')
+    frame = pixels()
+    # Compare the ink baselines, not antialiasing differences between
+    # independently packed atlases. Ignore the system status bar.
+    lines = []
+    previous = False
+    for y in range(52, 1500):
+        ink = min(frame[(y*750+60)*4:(y*750+400)*4:4]) < 128
+        if ink and not previous:
+            lines.append(y)
+        previous = ink
+    if len(lines) < 10 or any(b-a != 112 for a, b in zip(lines, lines[1:])):
+        raise AssertionError(('expected consecutive 56 dp parcel rows', lines))
+    return lines
+
+
+package = start('level')
+initial = level(False)
+shell('input swipe 225 364 560 364 350')
+changed = level(True)
+if initial == changed:
+    raise AssertionError('the dependent percentage label did not update')
+restart(package)
+if level(True) != changed:
+    raise AssertionError('slider and label were not restored in a new process')
+shell('input tap 375 478')
+if level(False) != initial:
+    raise AssertionError('Reset failed to restore the original label')
+print('Passed: no DEX, native input, keyed label, process death, reset')
+
+package = start('catalog')
+shell('uiautomator dump /dev/tty > /dev/null')
+shell('input keyevent KEYCODE_MOVE_END')
+bottom = list_position()
+restart(package)
+if list_position() != bottom:
+    raise AssertionError('restored list position shifted under the status bar')
+print('Passed: last page retained below system bars in a new process')

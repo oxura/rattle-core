@@ -96,6 +96,30 @@ To write another app, copy `examples/counter.rt` to `demo.rt` and run `./ports/a
 
 The APK builder runs the original compiler's MIR optimizer and checks that its rewrites match the input bodies before generating ARM64 code. This does not use the x86-only optimizing machine-code backend. Compare with `./ports/android/apk.py examples/tasks.rt --no-optimize` when investigating size or code generation; both commands replace the same output APK. Rebuild the cross-linker with `./ports/arm64/setup.sh` if coming from an older checkout.
 
+### NativeActivity without application DEX
+
+For a scene-only application, build the same Rattle source with `--native` after running `./ports/arm64/setup.sh`. The resulting package can coexist with the default app. It has its own data directory; installing one does not migrate the other's data.
+
+```sh
+./ports/android/apk.py --native examples/pocket.rt
+adb install -r build/android/pocket-native.apk
+adb shell am start -n org.oxura.rattle.scene.pocket/android.app.NativeActivity
+```
+
+The [native host](../ports/android/src/native.rt) uses Android's `NativeActivity` and the NDK's `android_native_app_glue`. One looper owns the model, input, EGL surface and frame callbacks. It applies keyed changes, scrolls windowed lists and submits the same GPU commands as the default host. Tap or drag a slider, press Back to dismiss a sheet, or drag its handle down. Tab and the arrow keys move focus; Home, End and Page Up/Down scroll.
+
+The APK contains one ARM64 library and no application Java classes. This does **not** remove the Android framework or ART. A [JNI adapter](../ports/android/masks.c) uses platform text shaping, font fallback and vector drawables on coverage-cache misses. Rattle caches complete masks, not individual glyphs. The shader sources ship as assets.
+
+This mode is experimental. Set `Application::scene_only()` to true and emit only scenes. A widget app launched this way quits with a `Rattle` logcat error. Use the default host for a screen reader's virtual view hierarchy, editable fields, IME, mixed screens or background scene work. Model updates and durable saves run on the native looper; blocking work delays input. `--probe` tests a separate static build of the same model, not the window or renderer.
+
+For the [input and process-death check](../ports/android/tests/native.py), use an unlocked, disposable Android 11 emulator in portrait at 750×1500, 320 dpi, light mode and default font scale. The test installs Level and Catalog, kills their background processes and checks the restored slider, label, Reset button and last page of parcels.
+
+```sh
+./ports/android/apk.py --native ports/android/bench/level.rt
+./ports/android/apk.py --native ports/android/bench/catalog.rt
+python3 ports/android/tests/native.py emulator-5554
+```
+
 ### Rattle UI application model
 
 - Export `pub struct App` and implement `ui::Application`. `init` creates a fresh model. The model may own `Vec` and `String`; only messages must be `Copy`. The shared entry point installs a Rattle allocator backed by Android libc and drops the model when the activity is destroyed.
@@ -174,7 +198,7 @@ On Android, add two tasks, mark one complete, hide completed tasks, type a draft
 
 The optional [benchmarks](../ports/android/bench) use Java Views, Kotlin Views and Kotlin Compose reference apps built with R8 and local debug signing. Neither Gradle nor the reference apps are dependencies of Rattle. Use Gradle 8.11, JDK 17, SDK platforms 35 and 36, and an unlocked disposable API 30 emulator in portrait with the default font scale. Set `ANDROID_SERIAL` to its adb serial.
 
-- **Level** compares all four implementations of a 0–100 slider, percentage and Reset action. Start at 25%, move into the 70s and reset.
+- **Level** compares four implementations of a 0–100 slider, percentage and Reset action. Start at 25%, move into the 70s and reset. To add NativeActivity as a fifth case, install [Level without DEX](#nativeactivity-without-application-dex) and pass `--native` to `measure.py`. This mode checks thumb pixels instead of accessibility nodes for the native app and requires the same 750×1500, 320 dpi light-mode emulator as the process-death check.
 - **Parcels** compares Rattle, Java Views and Compose. Each process builds 50,000 labels (`Parcel 1` through `Parcel 50000`). **Find 42** performs a fresh substring scan with 2,475 matches. The Java and Compose samples retain the first 512 for scrolling. Rattle indexes every result and fetches visible rows on demand. `scan_us` measures selection, not construction, dispatch, layout or presentation. `scroll_p95_ms` is the 95th percentile of observed presentation intervals during a swipe. These are different implementations of a task, not a comparison of equivalent compiler instructions.
 - Run `python3 ports/android/bench/measure.py emulator-5554 --index` separately to measure the Rattle catalog's **Build index**, **Find 42** and **Refine to 420** actions, including PSS before and after construction. The index is optional, discarded on recreation and never built by `--catalog`. Do not compare `lookup_us` with another app's full scan as a language speedup.
 

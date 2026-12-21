@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One Android looper owns the model, retained scene and EGL context. It
+//! never needs a lock or an immutable copy to hand a frame to another thread.
+#![dialect(Rust)]
+mod frame;
+mod display;
+use frame::Page;
+use display::Display;
+
+const OK: u64 = 1;
+const FRAME: u64 = 3;
+const FINISH: u64 = 5;
+const PASS: u64 = 9;
+
+// Prefix of struct host in activity.h. The C owner allocates engine storage
+// using SIZE, and keeps it and the aligned model alive through STOP.
+#[repr(C)]
+struct Host {
+    engine: *mut Runtime, model: *mut u8, window: *mut u8,
+    width: i32, height: i32, dpi: u32, font: u32, dark: u32, animate: u32, now: u32,
+    left: u32, bottom: u32,
+}
+
+unsafe extern "C" {
+    fn rattle_snapshot(host: *const Host, mode: i32, size: u32, scroll: u32) -> i64;
+}
+
+impl Host {
+    fn dp(&self) -> f32 { self.dpi as f32 / 160.0 }
+    fn px(&self, dp: u32) -> i32 { ((dp * self.dpi + 80) / 160) as i32 }
+    fn gutter(&self) -> i32 { self.px(24).max((self.width - self.px(580)) / 2).min(self.width / 4) }
+    fn ink(&self) -> u32 { if self.dark != 0 { 0xffeff9f6 } else { 0xff132e38 } }
+    fn accent(&self) -> u32 { if self.dark != 0 { 0xff65d7b1 } else { 0xff08775e } }
+    fn muted(&self) -> u32 { if self.dark != 0 { 0xffbed2d5 } else { 0xff4c6270 } }
+    fn model(&self, op: u64, token: u32, value: u32) -> u64 {
+        unsafe { android_entry::rattle_entry(self.model, op, token, value) }
+    }
+    fn bytes(&self, n: usize) -> Option<&[u8]> {
+        if n == 0 || n > 65536 { return None; }
+        Some(unsafe { core::slice::from_raw_parts(self.model, n) })
+    }
+    fn save(&self, durable: bool, scroll: i32) -> Option<()> {
+        let n = self.model(if durable { 7 } else { 4 }, 0, 0) as u32;
+        if n == 0 || unsafe { rattle_snapshot(self, if durable { 2 } else { 1 }, n, scroll as u32) } < 0 { return None; }
+        Some(())
+    }
+}
+
+struct Runtime {
+    display: Display,
+    page: Page, modal: Option<Page>,
+    viewport: u32, initial: i64, persistent: bool, active: bool,
+    handle: Option<i32>, pull: i32, entering: Option<u32>,
+    pointer: bool, pressed: u32, focused: u32, slide: Option<i32>, outside: bool,
+    velocity: i32, last: u32,
+}
+
+impl Runtime {
+    fn new() -> Self {
+        Self { display: Display::new(), page: Page::new(), modal: None, viewport: 0, initial: 0,
+            handle: None, pull: 0, entering: None,
+            active: false, persistent: false, pointer: false, pressed: 0, focused: 0, slide: None,
+            outside: false, velocity: 0, last: 0 }
+    }
+    fn top(&self) -> &Page { self.modal.as_ref().unwrap_or(&self.page) }
+    fn top_mut(&mut self) -> &mut Page {
+        if let Some(ref mut page) = self.modal { page } else { &mut self.page }
+    }
+    fn cancel(&mut self) {
+        self.pointer = false;
+        self.pressed = 0;
+        self.slide = None;
+        self.velocity = 0;
+        self.outside = false;
+        self.handle = None;
+        self.pull = 0;
+    }
+    fn apply(&mut self, h: &Host, result: u64, opening: bool) -> Option<()> {
+        let flags = (result >> 32) as u32;
+        if result == 0 || opening && flags != 0 { return None; }
+        if flags & (1 << 25) == 0 {
+            let mut data = h.bytes(result as u32 as usize)?;
+            if flags & (1 << 28) != 0 {
+                self.top_mut().read(&mut data, h, true)?;
+            } else {
+                if !opening && self.modal.is_none() && h.animate != 0 && self.display.live()
+                    && data[0] == 35 && frame::word(data.get(5..9)?) != self.page.id {
+                    self.display.capture(h, &self.page)?;
+                }
+                self.page.read(&mut data, h, false)?;
+                if matches!(data.first(), Some(46 | 47)) {
+                    if self.page.step != 0 { return None; }
+                    let entering = self.modal.is_none() && !opening && h.animate != 0;
+                    let mut modal = self.modal.take().unwrap_or_else(Page::new);
+                    modal.read(&mut data, h, false)?;
+                    if entering && modal.layer == 46 { self.entering = Some(h.now); }
+                    self.modal = Some(modal);
+                } else {
+                    self.modal = None;
+                    self.entering = None;
+                }
+                self.focused = 0;
+            }
+            if data != [0] { return None; }
+        }
+        if self.persistent && flags & (1 << 26) != 0 { h.save(true, 0)?; }
+        Some(())
+    }
+    fn window(&mut self, h: &Host) -> Option<()> {
+        if h.width <= 0 || h.height <= 0 { return Some(()); }
+        let dp = (((h.width - 2*h.gutter()) as u32 * 160 + h.dpi/2) / h.dpi).max(1);
+        let viewport = dp | (h.font << 16) | (h.dark << 31);
+        if self.viewport != viewport {
+            let n = if self.viewport == 0 {
+                // The initial snapshot stays in model scratch until OPEN.
+                self.initial as u32
+            } else {
+                let n = h.model(4, 0, 0) as u32;
+                if n == 0 { return None; }
+                n
+            };
+            self.cancel();
+            self.apply(h, h.model(0, viewport, n), true)?;
+            if self.viewport == 0 {
+                self.page.scroll = (self.initial >> 32) as i32;
+            }
+            self.viewport = viewport;
+        }
+        self.page.scroll = self.page.scroll.min(self.page.limit(h));
+        if let Some(ref mut modal) = self.modal { modal.scroll = modal.scroll.min(modal.limit(h)); }
+        if !self.display.live() { self.display.open(h)?; }
+        Some(())
+    }
+    fn action(&mut self, h: &Host, i: usize, value: u32) -> Option<()> {
+        let row = &self.top().rows[i];
+        let result = match row.kind {
+            42 => {
+                if value == row.value { return Some(()); }
+                h.model(14, row.token, value)
+            }
+            24 | 43 => h.model(2, row.token, (!row.checked) as u32),
+            _ => h.model(1, row.token, 0),
+        };
+        self.apply(h, result, false)
+    }
+    fn back(&mut self, h: &Host) -> Option<u64> {
+        self.cancel();
+        let Some(i) = self.top().back else { return Some(FINISH); };
+        self.action(h, i, 0)?;
+        Some(FRAME)
+    }
+    fn slider(&mut self, h: &Host, x: i32) -> Option<()> {
+        let i = self.top().rows.iter().position(|r| r.key == self.pressed && r.kind == 42)?;
+        let edge = h.gutter() + h.px(14);
+        let width = (h.width - 2*edge).max(1) as u32;
+        let pos = (x - edge).clamp(0, width as i32) as u32;
+        let value = (pos * self.top().rows[i].max + width/2) / width;
+        self.action(h, i, value)
+    }
+    fn scroll(&mut self, h: &Host, distance: i32) {
+        let page = self.top_mut();
+        let next = page.scroll.saturating_add(distance).clamp(0, page.limit(h));
+        page.scroll = next;
+        if next == 0 || next == page.limit(h) { self.velocity = 0; }
+    }
+    fn touch(&mut self, h: &Host, op: u64, x: i32, y: i32) -> Option<u64> {
+        if op == 10 {
+            self.cancel();
+            self.pointer = true;
+            self.focused = 0;
+            self.entering = None;
+            let page = self.top();
+            let origin = page.origin(h);
+            let outside = self.modal.is_some() && (y < origin || y >= origin + page.view(h)
+                || page.layer == 47 && (x < h.gutter()/2 || x >= h.width-h.gutter()/2));
+            if page.layer == 46 && y >= origin && y < origin + page.padding {
+                self.handle = Some(y);
+                return Some(OK);
+            }
+            if let Some(i) = page.hit(h, x, y) {
+                let slider = page.rows[i].kind == 42;
+                self.pressed = page.rows[i].key;
+                if slider { self.slide = Some(x); return Some(FRAME); }
+            }
+            self.outside = outside;
+        } else if !self.pointer { return Some(OK); }
+        if let Some(start) = self.handle {
+            self.pull = (y - start).clamp(0, self.top().view(h));
+            if op == 12 {
+                if self.pull >= h.px(48) { return self.back(h); }
+                self.cancel();
+            }
+            return Some(FRAME);
+        }
+        if self.slide.is_some() {
+            if op == 12 {
+                self.slider(h, x)?;
+                self.cancel();
+            } else { self.slide = Some(x); }
+            return Some(FRAME);
+        }
+        unsafe {
+            let coords = h.model as *mut i32;
+            *coords = x;
+            *coords.add(1) = y;
+        }
+        let result = h.model(op, h.now, h.px(8) as u32);
+        match result >> 32 {
+            1 => { self.pressed = 0; self.scroll(h, result as i32); }
+            2 if h.animate != 0 => {
+                self.velocity = (result as i32).clamp(-16000, 16000);
+                self.last = h.now;
+            }
+            3 => {
+                if self.outside { return self.back(h); }
+                if let Some(i) = self.top().hit(h, x, y) && self.top().rows[i].key == self.pressed {
+                    self.action(h, i, 0)?;
+                }
+            }
+            4 if self.top().back.is_some() => return self.back(h),
+            5 => self.pressed = 0,
+            _ => {}
+        }
+        if op == 12 { self.pointer = false; self.pressed = 0; }
+        Some(FRAME)
+    }
+    fn key(&mut self, h: &Host, key: u32, action: u32) -> Option<u64> {
+        if !matches!(key, 4 | 19..=23 | 61 | 62 | 66 | 92 | 93 | 111 | 122 | 123) { return Some(PASS); }
+        if action != 0 { return Some(OK); }
+        self.cancel();
+        if key == 4 || key == 111 { return self.back(h); }
+        if matches!(key, 92 | 93 | 122 | 123) {
+            let step = self.top().view(h);
+            self.scroll(h, match key { 92 => -step, 93 => step, 122 => i32::MIN, _ => i32::MAX });
+            return Some(FRAME);
+        }
+        let page = self.top();
+        let current = page.rows.iter().position(|r| r.key == self.focused);
+        if let Some(i) = current {
+            let row = &page.rows[i];
+            if row.kind == 42 && (key == 21 || key == 22) {
+                let next = if key == 21 { row.value.saturating_sub(1) } else { (row.value+1).min(row.max) };
+                self.action(h, i, next)?;
+                return Some(FRAME);
+            }
+            if matches!(key, 23 | 62 | 66) {
+                if row.kind != 42 { self.action(h, i, 0)?; }
+                return Some(FRAME);
+            }
+        }
+        let n = page.rows.len();
+        let reverse = key == 19 || key == 21;
+        let from = current.unwrap_or(if reverse { 0 } else { n.saturating_sub(1) });
+        for j in 1..=n {
+            let row = &page.rows[if reverse { (from+n-j)%n } else { (from+j)%n }];
+            if row.token != 0 {
+                let id = row.key;
+                let delta = if row.kind == 45 { 0 } else if row.top < page.scroll { row.top - page.scroll }
+                    else { (row.bottom - page.view(h) - page.scroll).max(0) };
+                self.scroll(h, delta);
+                self.focused = id;
+                break;
+            }
+        }
+        Some(FRAME)
+    }
+    fn frame(&mut self, h: &Host) -> Option<u64> {
+        if !self.active || !self.display.live() || h.width <= 0 || h.height <= 0 { return Some(OK); }
+        if let Some(x) = self.slide { self.slider(h, x)?; }
+        if self.velocity != 0 {
+            let elapsed = (h.now.wrapping_sub(self.last) as i32).clamp(0, 40);
+            self.last = h.now;
+            self.scroll(h, self.velocity * elapsed / 1000);
+            self.velocity = self.velocity * (200 - elapsed) / 200;
+            if self.velocity.abs() < 80 { self.velocity = 0; }
+        }
+        self.page.populate(h)?;
+        let selected = if self.slide.is_some() { 0 } else { self.pressed.max(self.focused) };
+        if let Some(start) = self.entering {
+            let elapsed = (h.now.wrapping_sub(start) as i32).max(0);
+            let left = (190 - elapsed).max(0) as f32 / 190.0;
+            self.pull = (self.top().view(h) as f32 * left * left * left) as i32;
+            if self.pull == 0 { self.entering = None; }
+        }
+        let status = self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull)?;
+        if status == 0x300e || status == 0x300d {
+            self.display.close();
+            self.display.open(h)?;
+            if self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull)? != 1 { return None; }
+        } else if status != 1 { return None; }
+        Some(if self.display.animating() || self.velocity != 0 || self.entering.is_some() { FRAME } else { OK })
+    }
+    fn event(&mut self, h: &Host, op: u64, a: u32, b: u32) -> Option<u64> {
+        match op {
+            1 => {
+                let config = h.model(6, 0, 0);
+                if config & 2 == 0 { return Some(16); }
+                self.persistent = config & 1 != 0;
+                self.initial = unsafe { rattle_snapshot(h, 0, self.persistent as u32, 0) };
+                if self.initial < 0 { return Some(32); }
+            }
+            2 => { self.window(h)?; return Some(FRAME); }
+            3 => { self.cancel(); self.display.close(); }
+            4 => { self.active = true; return Some(FRAME); }
+            5 => { self.active = false; self.cancel(); }
+            6 => return self.frame(h),
+            7 if self.viewport != 0 => { h.save(false, self.page.scroll)?; }
+            9 if self.active && self.display.live() => return self.key(h, a, b),
+            10..=12 if self.active && self.display.live() => return self.touch(h, op, a as i32, b as i32),
+            13 => { self.cancel(); return Some(FRAME); }
+            _ => {}
+        }
+        Some(OK)
+    }
+}
+
+pub unsafe fn rattle_entry(data: *mut u8, op: u64, a: u32, b: u32) -> u64 {
+    if op == 0 { return core::mem::size_of::<Runtime>() as u64; }
+    unsafe {
+        let host = &*(data as *const Host);
+        if op == 1 { host.engine.write(Runtime::new()); }
+        if op == 8 {
+            (*host.engine).display.close();
+            host.model(5, 0, 0);
+            core::ptr::drop_in_place(host.engine);
+            return OK;
+        }
+        (*host.engine).event(host, op, a, b).unwrap_or(0)
+    }
+}

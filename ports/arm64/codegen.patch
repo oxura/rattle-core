@@ -350,7 +350,21 @@
              if *word & 0xffff_0000 == 0xd340_0000 {
                  let width = ((*word >> 10) & 63).wrapping_add(1);
                  let src = (*word >> 5) & 31;
-@@ -150,7 +167,10 @@
+@@ -138,7 +155,12 @@
+             }
+             if use_of & LEFT != 0 { *word = operand(*word, 5, &mut regs, start); }
+             if use_of & RIGHT != 0 { *word = operand(*word, 16, &mut regs, start); }
+-            if use_of & DATA != 0 { *word = operand(*word, 0, &mut regs, start); }
++            if use_of & DATA != 0 {
++                // Register 31 is ZR in the store data field, but SP in its
++                // address. Leave the zero materialization live for other users.
++                if known_bits(&regs, rd, start) == 0 { *word |= XZR; }
++                else { *word = operand(*word, 0, &mut regs, start); }
++            }
+             if rd != XZR && use_of & DEST != 0 {
+                 let bits = result_bits(*word, &regs, start);
+                 if let Some(value) = regs.get_mut(rd as usize) {
+@@ -150,7 +172,10 @@
                      }
                      value.set = stamp;
                      value.source = if copy { (*word >> 16) & 31 } else { XZR };
@@ -362,7 +376,7 @@
                  }
              }
          }
-@@ -179,6 +199,15 @@
+@@ -179,6 +204,15 @@
                  pc = pc.wrapping_sub(1);
                  if remove.get(pc).copied().unwrap_or(false) { continue; }
                  let Some(&word) = self.words.get(pc) else { break; };
@@ -378,7 +392,7 @@
                  if word & 0xffff_0fff == 0x9a9f_07e0 {
                      let code = (word >> 12) & 15;
                      patch.kind = BranchKind::Flags(if nonzero { code ^ 1 } else { code });
-@@ -215,6 +244,7 @@
+@@ -215,6 +249,7 @@
          while let Some(branch) = self.patches.get(index).copied() {
              index = index.wrapping_add(1);
              let pc = branch.word_idx;
@@ -396,6 +410,15 @@
  //! Monomorphizing ARM64 MIR function code generator.
  
  use crate::arm64::*;
+@@ -13,7 +14,7 @@
+ use layout::{Concrete, Environment, Types, View};
+ use mir::{
+     AbortKind, BinaryOp, Body, BulkOp, Declaration, Entry, Format, Function, FunctionRef,
+-    GenericArg, ImplConstant, IntTy, Intrinsic, Local, Mask, Operand, Place, Projection, Rvalue,
++    GenericArg, ImplConstant, IntTy, Intrinsic, Local, Mask, Mode, Operand, Place, Projection, Rvalue,
+     Statement, Ty, UnaryOp, VectorOp,
+ };
+ use std::collections::HashMap;
 @@ -29,6 +30,15 @@
      is_word: bool,
  }
@@ -475,7 +498,32 @@
                  match st {
                      Ty::Int(IntTy::U128) => {
                          self.load_128(*a, X0, X1);
-@@ -1338,18 +1367,18 @@
+@@ -778,8 +807,22 @@
+                     }
+                     _ => {
+                         self.load_word(*a, X0);
+-                        self.load_word(*b_op, X1);
+-                        emit_binary_scalar(&mut self.b, *op, st);
++                        // Same narrow result as emit_binary_int. Saturating ops
++                        // need the original operands and flags, not just a sum.
++                        if let Operand::Constant(_, imm) = *b_op && imm < 4096
++                            && matches!(st, Ty::Int(_) | Ty::Usize | Ty::Isize)
++                            && matches!(op, BinaryOp::Add(_) | BinaryOp::Sub(_))
++                            && !matches!(op, BinaryOp::Add(Mode::Saturating) | BinaryOp::Sub(Mode::Saturating)) {
++                            self.b.emit(if matches!(op, BinaryOp::Add(_)) {
++                                add_imm(X0, X0, imm as u32)
++                            } else {
++                                sub_imm(X0, X0, imm as u32)
++                            });
++                            if let Ty::Int(ity) = st { mask_int(&mut self.b, X0, X0, ity); }
++                        } else {
++                            self.load_word(*b_op, X1);
++                            emit_binary_scalar(&mut self.b, *op, st);
++                        }
+                         self.store_word(to, X0);
+                     }
+                 }
+@@ -1338,18 +1381,18 @@
                                  self.b.sub_const(X11, FP, h.depth);
                                  self.b.add_const(X10, X11, esz);
                                  self.b.load_imm(X12, esz.wrapping_mul(count.wrapping_sub(1)));
@@ -506,7 +554,7 @@
                              }
                          }
                      }
-@@ -1665,6 +1694,74 @@
+@@ -1665,6 +1708,74 @@
          Ok(())
      }
  
@@ -581,7 +629,7 @@
      #[partial]
      fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), String> {
          let h = self.home(to);
-@@ -1699,6 +1796,15 @@
+@@ -1699,6 +1810,15 @@
                  let mty = self.operand_ty(*mask_op)?;
                  if let View::Simd(lane_ty, count) = self.types.view(mty) {
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
@@ -597,7 +645,7 @@
                      let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
                      let sign_shift = if is_bool {
                          0
-@@ -1709,15 +1815,9 @@
+@@ -1709,15 +1829,9 @@
                      let mut i: u64 = 0;
                      while i < count {
                          self.load_lane(*mask_op, i, X9)?;
@@ -616,7 +664,7 @@
                          i = i.wrapping_add(1);
                      }
                      self.store_word(to, X0);
-@@ -1743,6 +1843,11 @@
+@@ -1743,6 +1857,11 @@
              VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
                  let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
                  if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
@@ -628,7 +676,7 @@
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
                      let lw = Width::from_bytes(lsz);
                      let mut i: u64 = 0;
-@@ -2184,9 +2289,7 @@
+@@ -2184,9 +2303,7 @@
              }
              Mask::SetBits(op) => {
                  self.load_word(op, X0);
@@ -639,7 +687,7 @@
              }
              Mask::FirstLanes(op) => {
                  self.load_word(op, X0);
-@@ -2200,7 +2303,8 @@
+@@ -2200,7 +2317,8 @@
  
      #[partial]
      fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
@@ -649,7 +697,7 @@
              match stmt {
                  Statement::Assign(to, rval) => {
                      self.emit_assign(to, &rval)?;
-@@ -2210,6 +2314,20 @@
+@@ -2210,6 +2328,20 @@
                      self.write_operand_to(op, X10, 0)?;
                  }
                  Statement::Vector(to, vop) => {

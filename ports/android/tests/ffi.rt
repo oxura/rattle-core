@@ -70,6 +70,15 @@ fn windows() -> bool {
     gap.len() == 1 && gap.get(0) == Some(row)
 }
 
+// Keep the input external so the front end cannot evaluate these at build time.
+fn immediates(mark: u8) -> bool {
+    let x = mark as u32;
+    let sum = x.wrapping_add(4095);
+    sum.wrapping_sub(4096) == x.wrapping_sub(1)
+        && mark.wrapping_add(245) as u32 == ((x + 245) & 255)
+        && mark.saturating_add(245) == 255 && mark.saturating_sub(200) == 0
+}
+
 fn comparisons(mark: u8) -> bool {
     let mut a = [0u8; 67];
     let b = [0u8; 67];
@@ -101,7 +110,7 @@ impl Application for App {
                                 10.25, 11.5, 12.5, -13.25, 14.5, 15, -16) };
         let small = unsafe { scale(0.5, -4.5) };
         let pointer_ok = p == result && byte == 42 && spill == 0x10000002a && wide == 19.75 && small == -2.25
-            && comparisons(byte) && windows() && search(false) && search(true);
+            && immediates(byte) && comparisons(byte) && windows() && search(false) && search(true);
         let bits = unsafe { eight(1, 2, -3, 4, 5, 6, -0x100000002, 0x80000000000000a5) };
         // A live value with both the bottom and the top lane set.
         let mask = Mask::<i8, 64>::from_bitmask(bits);

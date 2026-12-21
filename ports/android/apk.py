@@ -19,7 +19,8 @@ ROOT = PORT.parents[1]
 OUT = ROOT / 'build/android'
 SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'Android/Sdk')).resolve()
 TOOLS = SDK / 'build-tools/36.0.0'
-NDK = SDK / 'ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin'
+NDK_ROOT = SDK / 'ndk/28.2.13676358'
+NDK = NDK_ROOT / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
 ANDROID = SDK / 'platforms/android-36/android.jar'
 sys.path.insert(0, str(ROOT / 'ports/arm64'))
 import build as arm64
@@ -29,7 +30,7 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
-def native(work, project, probe, optimize, c_sources=()):
+def native(work, project, probe, optimize, c_sources=(), *, activity=False):
     dev = arm64.dev
     ui = dev._label('//sdk/ui:ui')
     standalone = project if project.is_file() else None
@@ -42,38 +43,55 @@ def native(work, project, probe, optimize, c_sources=()):
         units = list(arm64.sources(ROOT, str(app), False, scalar=True))
         if ui not in units[-1][2]:
             raise ValueError(f'{app} must depend on {ui}')
-    units.append((dev.Target('', 'android_entry'), '/src/ports/android/src/entry.rt', [dev.CORE, dev.STD, ui, app]))
+    entry, gpu = dev.Target('', 'android_entry'), dev.Target('', 'scene_gpu')
+    units.append((entry, '/src/ports/android/src/entry.rt', [dev.CORE, dev.STD, ui, app]))
+    renderer = (gpu, '/src/ports/android/src/gpu.rt', [dev.CORE])
     target = 'aarch64-scalar-opt' if optimize else 'aarch64-scalar'
-    asm = arm64.build(ROOT, units, target, work, source_file=standalone).rename(work / 'app.s')
     cc = NDK / 'aarch64-linux-android26-clang'
-    objects = [work / 'app.o', work / 'bridge.o']
-    run(cc, '-c', asm, '-o', objects[0])
-    run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden',
-        '-c', PORT / 'bridge.c', '-o', objects[1])
-    for i, source in enumerate(c_sources):
+    flags = ['-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden']
+
+    def compile_units(graph, folder, source=None):
+        asm = arm64.build(ROOT, graph, target, folder, source_file=source).rename(folder / 'app.s')
+        run(cc, '-c', asm, '-o', folder / 'app.o')
+        return folder / 'app.o'
+
+    def shared(name, *inputs):
+        lib = work / name
+        run(cc, '-shared', f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
+            '-Wl,--build-id=sha1', '-s', *flags, *inputs, '-Wl,--as-needed',
+            '-lGLESv3', '-lEGL', '-landroid', '-llog', '-o', lib)
+        return lib
+
+    objects = []
+    for i, source in enumerate([PORT / 'bridge.c', *c_sources]):
         obj = work / f'extension{i}.o'
-        run(cc, '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden', '-c', source, '-o', obj)
+        defines = ['-DNATIVE_ACTIVITY'] if activity and not i else []
+        run(cc, *flags, *defines, '-c', source, '-o', obj)
         objects.append(obj)
-    # Loading the model must not pull in EGL, GLES or the native window
-    # stack for widget applications. Each DSO has its own hidden entry.
-    gpu = work / 'gpu'
-    gpu.mkdir()
-    units = [(dev.Target('', 'scene_gpu'), '/src/ports/android/src/gpu.rt', [dev.CORE])]
-    draw = arm64.build(ROOT, units, target, gpu).rename(gpu / 'draw.s')
-    run(cc, '-c', draw, '-o', gpu / 'draw.o')
-    libs = work / 'librattle.so', work / 'libscene.so'
-    for lib, inputs in zip(libs, (objects, (gpu / 'draw.o', PORT / 'gpu.c'))):
-        run(cc, '-shared', f'-Wl,-soname,{lib.name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
-            '-Wl,--build-id=sha1', '-s', *inputs,
-            '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden',
-            '-Wl,--as-needed', '-lGLESv3', '-lEGL', '-landroid', '-llog', '-o', lib)
+    if not activity or probe:
+        model = compile_units(units, work, standalone)
     if probe:
         test = work / 'probe'
-        run(cc, '-O2', '-static', probe, *objects, '-o', test)
+        run(cc, '-O2', '-static', probe, model, *objects, '-o', test)
         subprocess.run(arm64.dev.SANDBOX + ['--ro-bind', shutil.which('qemu-aarch64-static'), '/qemu',
                        '--ro-bind', test, '/test', '/qemu', '-cpu', 'cortex-a53', '/test'], check=True, timeout=20)
-        print(f'Passed: {probe} with the APK native objects')
-    return libs
+        print(f'Passed: {probe} with the application model')
+
+    draw = work / 'draw'
+    draw.mkdir()
+    if activity:
+        units.extend([renderer, (dev.Target('', 'native_activity'), '/src/ports/android/src/native.rt',
+                                 [dev.CORE, dev.STD, entry, gpu])])
+        code = compile_units(units, draw, standalone)
+        glue = NDK_ROOT / 'sources/android/native_app_glue'
+        run(cc, '-O2', '-fPIC', '-DNDEBUG', '-I', glue, '-c',
+            glue / 'android_native_app_glue.c', '-o', work / 'glue.o')
+        return [shared('librattle.so', code, *objects, work / 'glue.o', '-I', glue,
+                       PORT / 'activity.c', PORT / 'masks.c', '-ljnigraphics', '-lz')]
+
+    # Keep EGL out of the startup path of ordinary widget applications.
+    return [shared('librattle.so', model, *objects),
+            shared('libscene.so', compile_units([renderer], draw), PORT / 'gpu.c')]
 
 
 def runtime_dex(work, resources):
@@ -113,21 +131,32 @@ def runtime_dex(work, resources):
     return data
 
 
-def package(work, libs, name, package_id):
+def package(work, libs, name, package_id, *, activity=False):
     res, gen = work / 'resources.zip', work / 'gen'
     gen.mkdir()
     unsigned, aligned = work / 'unsigned.apk', work / 'aligned.apk'
     manifest = work / 'AndroidManifest.xml'
-    manifest.write_text((PORT / manifest.name).read_text().replace('@string/app_name', name.title()))
-    run(TOOLS / 'aapt2', 'compile', '--dir', PORT / 'res', '-o', res)
+    template = PORT / ('NativeManifest.xml' if activity else manifest.name)
+    manifest.write_text(template.read_text().replace('@string/app_name', name.title()))
+    resources = PORT / 'res'
+    if activity:
+        # The native host reads GLSL through AAssetManager, not generated R IDs.
+        resources = work / 'res'
+        shutil.copytree(PORT / 'res', resources, ignore=shutil.ignore_patterns('raw'))
+    run(TOOLS / 'aapt2', 'compile', '--dir', resources, '-o', res)
+    options = ['-A', PORT / 'res/raw', '--rename-resources-package', package_id] if activity else ['--java', gen]
     run(TOOLS / 'aapt2', 'link', '-I', ANDROID, '--manifest', manifest,
         '--rename-manifest-package', package_id, '--custom-package', 'org.oxura.rattle',
-        '--java', gen, '-o', unsigned, res)
-    dex = runtime_dex(work, gen / 'org/oxura/rattle/R.java')
+        *options, '-o', unsigned, res)
     with ZipFile(unsigned, 'a') as archive:
         for notice in ('LICENSE', 'NOTICE'):
             archive.writestr(ZipInfo('assets/' + notice), (ROOT / notice).read_bytes(), ZIP_DEFLATED)
-        archive.writestr(ZipInfo('classes.dex'), dex)
+        if activity:
+            notice = NDK_ROOT / 'sources/android/native_app_glue/NOTICE'
+            archive.writestr(ZipInfo('assets/NOTICE.android_native_app_glue'), notice.read_bytes(), ZIP_DEFLATED)
+        else:
+            dex = runtime_dex(work, gen / 'org/oxura/rattle/R.java')
+            archive.writestr(ZipInfo('classes.dex'), dex)
         for lib in libs:
             archive.writestr(ZipInfo(f'lib/arm64-v8a/{lib.name}'), lib.read_bytes())
     run(TOOLS / 'zipalign', '-P', '16', '4', unsigned, aligned)
@@ -139,7 +168,7 @@ def package(work, libs, name, package_id):
             '-alias', 'debug', '-storepass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
             '-dname', 'CN=Rattle local debug', '-validity', '3650')
         (work / key.name).replace(key)
-    apk = work / (name + '.apk')
+    apk = work / (name + ('-native.apk' if activity else '.apk'))
     run(TOOLS / 'apksigner', 'sign', '--ks', key, '--ks-pass', 'pass:android',
         '--v4-signing-enabled', 'false', '--out', apk, aligned)
     run(TOOLS / 'apksigner', 'verify', '--verbose', apk)
@@ -154,6 +183,7 @@ if __name__ == '__main__':
     parser.add_argument('--c-source', action='append', type=Path, default=[],
                         help='compile a trusted C source with the NDK and link it into the app (repeatable)')
     parser.add_argument('--probe', type=Path, help='also link a static Bionic test and run it under QEMU')
+    parser.add_argument('--native', action='store_true', help='use NativeActivity for scene-only apps (no DEX)')
     parser.add_argument('--optimize', action=argparse.BooleanOptionalAction, default=True,
                         help='run upstream MIR optimization before ARM64 emission (default: enabled)')
     args = parser.parse_args()
@@ -182,8 +212,10 @@ if __name__ == '__main__':
         with (OUT / '.lock').open('w') as lock, TemporaryDirectory(dir=OUT) as folder:
             fcntl.flock(lock, fcntl.LOCK_EX)
             stage = Path(folder)
-            libs = native(stage, project, args.probe, args.optimize, [p.resolve() for p in args.c_source])
-            package(stage, libs, name, 'org.oxura.rattle.' + name)
+            libs = native(stage, project, args.probe, args.optimize, [p.resolve() for p in args.c_source],
+                          activity=args.native)
+            prefix = 'org.oxura.rattle.scene.' if args.native else 'org.oxura.rattle.'
+            package(stage, libs, name, prefix + name, activity=args.native)
     except subprocess.CalledProcessError as error:
         sys.exit(f'Android build failed at {Path(error.cmd[0]).name} (exit {error.returncode})')
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:

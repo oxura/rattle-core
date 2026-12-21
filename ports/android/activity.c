@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: Apache-2.0
+// Android calls C function pointers. App, scene, gesture and lifetime policy
+// live in native.rt; this adapter owns only OS handles and callback plumbing.
+#include "activity.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <zlib.h>
+
+extern uint64_t rattle_entry(uint8_t *, uint64_t, uint32_t, uint32_t);
+enum { SIZE, START, WINDOW, TERM, RESUME, PAUSE, FRAME, SAVE, STOP, KEY, DOWN, MOVE, UP, CANCEL };
+enum { OK = 1, REDRAW = 2, FINISH = 4, PASS = 8 };
+
+// Same envelope as LocalStore: big-endian length, CRC32, model bytes.
+// A failed read must not silently initialize a new journal over the old one.
+int64_t rattle_snapshot(struct host *h, int mode, uint32_t size, uint32_t scroll) {
+    struct android_app *app = h->app;
+    if (mode == 0 && app->savedState) {
+        // Only Android instance state includes a transient scroll position.
+        if (app->savedStateSize > 65540 || app->savedStateSize < 8) return -1;
+        memcpy(&scroll, app->savedState, 4);
+        size = app->savedStateSize - 4;
+        memcpy(h->model, (uint8_t *)app->savedState + 4, size);
+        return ((uint64_t)scroll << 32) | size;
+    }
+    if (mode == 0 && !size) return 0;
+    if (mode && (size < 4 || size > 65536)) return -1;
+    if (mode == 1) {
+        uint8_t *copy = malloc(size + 4);
+        if (!copy) return -1;
+        memcpy(copy, &scroll, 4);
+        memcpy(copy + 4, h->model, size);
+        app->savedState = copy;
+        app->savedStateSize = size + 4;
+        return 1;
+    }
+    int dir = open(app->activity->internalDataPath, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+    if (dir < 0) return -1;
+    const char *name = "rattle.data", *tmp = "rattle.pending";
+    uint32_t header[2];
+    int result = -1;
+    if (!mode) {
+        int fd = openat(dir, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0 && errno == ENOENT) result = 0;
+        if (fd >= 0) {
+            uint8_t extra;
+            if (read(fd, header, sizeof header) == sizeof header) {
+                size = ntohl(header[0]);
+                if (size >= 4 && size <= 65536 && read(fd, h->model, size) == size &&
+                    read(fd, &extra, 1) == 0 && crc32(0, h->model, size) == ntohl(header[1])) result = size;
+            }
+            close(fd);
+        }
+    } else {
+        int fd = openat(dir, tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            header[0] = htonl(size);
+            header[1] = htonl(crc32(0, h->model, size));
+            bool written = write(fd, header, sizeof header) == sizeof header &&
+                           write(fd, h->model, size) == size && fsync(fd) == 0;
+            if (close(fd) == 0 && written && renameat(dir, tmp, dir, name) == 0) result = 1;
+            else unlinkat(dir, tmp, 0);
+        }
+    }
+    close(dir);
+    return result;
+}
+
+static void frame(long ns, void *opaque);
+
+static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
+    // Even after finish(), release EGL before the framework takes the window back.
+    if (h->failed && op != TERM) return 0;
+    int status = (int)rattle_entry((uint8_t *)h, op, a, b);
+    // A move after idle should not pay an extra vsync. Keep a one-tick
+    // gate afterwards so bursts coalesce and the looper can service input.
+    bool leading = op == MOVE && (status & REDRAW) && !h->pending;
+    if (leading) status = (int)rattle_entry((uint8_t *)h, FRAME, 0, 0);
+    if (!(status & OK) || (status & FINISH)) {
+        if (status == 16) ERROR("--native requires Application::scene_only(); use the default host for widgets");
+        else if (status == 32) ERROR("Cannot open saved data; the original file has not been changed");
+        else if (!(status & OK)) ERROR("Native scene failed at event %u (status %d)", op, status);
+        h->failed = true;
+        ANativeActivity_finish(h->app->activity);
+    } else {
+        h->dirty |= (status & REDRAW) != 0;
+        if (!h->pending && (h->dirty || leading || op == FRAME)) {
+            h->pending = true;
+            // On arm64 long is already 64-bit, including on API 26–28.
+            AChoreographer_postFrameCallback(h->clock, frame, h);
+        }
+    }
+    return !(status & PASS);
+}
+
+static void frame(long ns, void *opaque) {
+    struct host *h = opaque;
+    h->pending = false;
+    if (!h->dirty) return;
+    h->dirty = false;
+    h->now = ns / 1000000;
+    dispatch(h, FRAME, 0, 0);
+}
+
+static int32_t input(struct android_app *app, AInputEvent *event) {
+    struct host *h = app->userData;
+    if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
+        h->now = AKeyEvent_getEventTime(event) / 1000000;
+        return dispatch(h, KEY, AKeyEvent_getKeyCode(event), AKeyEvent_getAction(event));
+    }
+    if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
+    int action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
+    if (AMotionEvent_getPointerCount(event) != 1 || action == AMOTION_EVENT_ACTION_CANCEL)
+        return dispatch(h, CANCEL, 0, 0);
+    if (action > AMOTION_EVENT_ACTION_MOVE) return 0;
+    h->now = AMotionEvent_getEventTime(event) / 1000000;
+    return dispatch(h, action == 0 ? DOWN : action == 1 ? UP : MOVE,
+                    (int32_t)AMotionEvent_getX(event, 0) - h->left, (int32_t)AMotionEvent_getY(event, 0) - h->top);
+}
+
+static void command(struct android_app *app, int32_t cmd) {
+    struct host *h = app->userData;
+    switch (cmd) {
+        case APP_CMD_INIT_WINDOW:
+        case APP_CMD_WINDOW_RESIZED:
+        case APP_CMD_WINDOW_REDRAW_NEEDED:
+        case APP_CMD_CONTENT_RECT_CHANGED:
+            if (!app->window) break;
+            h->window = app->window;
+            int w = ANativeWindow_getWidth(h->window), height = ANativeWindow_getHeight(h->window);
+            // The NDK glue writes this on the Android UI thread. Coordinates
+            // of input and the drawable include system bars; layout must not.
+            pthread_mutex_lock(&app->mutex);
+            ARect r = app->contentRect;
+            pthread_mutex_unlock(&app->mutex);
+            // INIT_WINDOW can precede NativeActivity's first global layout.
+            // Opening against the whole surface here would clamp a restored
+            // scroll position against the wrong height (including the bars).
+            if (r.left < 0 || r.top < 0 || r.right > w || r.bottom > height ||
+                r.right <= r.left || r.bottom <= r.top) break;
+            h->width = r.right - r.left;
+            h->height = r.bottom - r.top;
+            h->left = r.left;
+            h->top = r.top;
+            h->bottom = height - r.bottom;
+            dispatch(h, WINDOW, 0, 0);
+            break;
+        case APP_CMD_TERM_WINDOW:
+            dispatch(h, TERM, 0, 0);
+            h->window = NULL;
+            break;
+        case APP_CMD_RESUME:
+            settings(h);
+            dispatch(h, RESUME, 0, 0);
+            break;
+        case APP_CMD_PAUSE: dispatch(h, PAUSE, 0, 0); break;
+        case APP_CMD_LOST_FOCUS:
+        case APP_CMD_INPUT_CHANGED: dispatch(h, CANCEL, 0, 0); break;
+        case APP_CMD_SAVE_STATE: dispatch(h, SAVE, 0, 0); break;
+    }
+}
+
+void android_main(struct android_app *app) {
+    struct host h = {.app = app, .clock = AChoreographer_getInstance()};
+    JavaVM *vm = app->activity->vm;
+    bool attached = (*vm)->AttachCurrentThread(vm, &h.env, NULL) == JNI_OK;
+    h.model = calloc(1, 81920);
+    h.engine = calloc(1, rattle_entry(NULL, SIZE, 0, 0));
+    app->userData = &h;
+    bool initialized = attached && h.clock && h.engine && h.model && init_masks(&h);
+    if (initialized) {
+        app->onAppCmd = command;
+        app->onInputEvent = input;
+        dispatch(&h, START, 0, 0);
+    } else {
+        ERROR("Could not initialize NativeActivity");
+        ANativeActivity_finish(app->activity);
+    }
+    // Drain teardown even after finish; the UI thread waits for the glue's
+    // acknowledgement. No callback can run outside this thread's looper.
+    while (!app->destroyRequested) {
+        struct android_poll_source *source = NULL;
+        int events;
+        int id = ALooper_pollOnce(-1, NULL, &events, (void **)&source);
+        if (id >= 0 && source) source->process(app, source);
+    }
+    if (initialized) rattle_entry((uint8_t *)&h, STOP, 0, 0);
+    free(h.engine);
+    free(h.model);
+    if (attached) (*vm)->DetachCurrentThread(vm);
+}
