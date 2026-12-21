@@ -61,6 +61,20 @@ _start:
     and x0,x0,#255
     mov x8,#93
     svc #0
+
+// LLVM can lower aggregate returns and array copies to a library call.
+// This executable has no libc. Preserve the destination in x0.
+.global memcpy
+memcpy:
+    mov x3, x0
+    cbz x2, 2f
+1:
+    ldrb w4, [x1], #1
+    strb w4, [x3], #1
+    subs x2, x2, #1
+    b.ne 1b
+2:
+    ret
 ''', check=True)
     binary = folder / 'llvm'
     subprocess.run(['ld.lld', '-static', start, obj, '-o', binary], check=True)

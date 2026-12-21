@@ -28,6 +28,18 @@ unsafe extern "C" {
 }
 
 impl Window {
+    pub fn new() -> Self {
+        let nil = core::ptr::null_mut();
+        Self { native: nil, display: nil, context: nil, surface: nil }
+    }
+
+    pub fn attached(&self) -> bool { !self.surface.is_null() }
+
+    pub unsafe fn attach(&mut self, native: Handle) -> bool {
+        self.native = native;
+        unsafe { self.open() }
+    }
+
     pub unsafe fn open(&mut self) -> bool {
         let nil = core::ptr::null_mut();
         unsafe {

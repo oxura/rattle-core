@@ -3,6 +3,10 @@
 // live in native.rt; this adapter owns only OS handles and callback plumbing.
 #include "activity.h"
 #include <arpa/inet.h>
+#include <android/api-level.h>
+#ifndef RATTLE_VULKAN
+#include <EGL/egl.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -69,6 +73,47 @@ int64_t rattle_snapshot(struct host *h, int mode, uint32_t size, uint32_t scroll
     close(dir);
     return result;
 }
+
+// NativeActivity still receives MOVE through ViewRootImpl on the UI thread.
+// Opt the attached window out of Android's input batching. We already merge
+// motion on the render looper. The glue callback is constant for this DSO;
+// both installing it and dispatching focus are confined to the main thread.
+extern ANativeActivity_createFunc rattle_glue_start;
+static void (*glue_focus)(ANativeActivity *, int);
+
+static void focus(ANativeActivity *a, int focused) {
+    if (focused) {
+        JNIEnv *e = a->env;
+        jclass activity = (*e)->GetObjectClass(e, a->clazz);
+        jmethodID window = (*e)->GetMethodID(e, activity, "getWindow", "()Landroid/view/Window;");
+        jobject w = (*e)->CallObjectMethod(e, a->clazz, window);
+        jmethodID decor = (*e)->GetMethodID(e, (*e)->GetObjectClass(e, w), "getDecorView", "()Landroid/view/View;");
+        jobject view = (*e)->CallObjectMethod(e, w, decor);
+        jmethodID request = (*e)->GetMethodID(e, (*e)->GetObjectClass(e, view), "requestUnbufferedDispatch", "(I)V");
+        (*e)->CallVoidMethod(e, view, request, AINPUT_SOURCE_CLASS_POINTER);
+    }
+    glue_focus(a, focused);
+}
+
+JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *a, void *state, size_t bytes) {
+    rattle_glue_start(a, state, bytes);
+    if (android_get_device_api_level() >= 30) {
+        glue_focus = a->callbacks->onWindowFocusChanged;
+        a->callbacks->onWindowFocusChanged = focus;
+    }
+}
+
+#ifndef RATTLE_VULKAN
+// Overlap driver loading with Activity and window setup. No GL context,
+// surface, model or JNI handle crosses threads. eglInitialize and all
+// ownership of the display stay on the render thread.
+static void *load_driver(void *unused) {
+    (void)unused;
+    eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    eglReleaseThread();
+    return NULL;
+}
+#endif
 
 static void frame(long ns, void *opaque);
 
@@ -176,6 +221,10 @@ static void command(struct android_app *app, int32_t cmd) {
 
 void android_main(struct android_app *app) {
     struct host h = {.app = app, .clock = AChoreographer_getInstance()};
+#ifndef RATTLE_VULKAN
+    pthread_t driver;
+    bool loading = pthread_create(&driver, NULL, load_driver, NULL) == 0;
+#endif
     JavaVM *vm = app->activity->vm;
     bool attached = (*vm)->AttachCurrentThread(vm, &h.env, NULL) == JNI_OK;
     h.model = calloc(1, 81920);
@@ -198,6 +247,9 @@ void android_main(struct android_app *app) {
         int id = ALooper_pollOnce(-1, NULL, &events, (void **)&source);
         if (id >= 0 && source) source->process(app, source);
     }
+#ifndef RATTLE_VULKAN
+    if (loading) pthread_join(driver, NULL);
+#endif
     if (initialized) rattle_entry((uint8_t *)&h, STOP, 0, 0);
 #ifdef RATTLE_NATIVE_TEXT
     release_text(&h);

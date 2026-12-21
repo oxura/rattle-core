@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Native GLES resources. The widget host supplies its own program bindings.
+use crate::egl::Window;
+
+unsafe extern "C" {
+    fn AAssetManager_open(manager: *mut u8, name: *const u8, mode: i32) -> *mut u8;
+    fn AAsset_getBuffer(asset: *mut u8) -> *const u8;
+    fn AAsset_getLength64(asset: *mut u8) -> i64;
+    fn AAsset_close(asset: *mut u8);
+    fn glCreateShader(kind: u32) -> u32;
+    fn glShaderSource(id: u32, count: i32, strings: *const *const u8, lengths: *const i32);
+    fn glCompileShader(id: u32);
+    fn glGetShaderiv(id: u32, what: u32, value: *mut i32);
+    fn glDeleteShader(id: u32);
+    fn glCreateProgram() -> u32;
+    fn glAttachShader(id: u32, shader: u32);
+    fn glLinkProgram(id: u32);
+    fn glGetProgramiv(id: u32, what: u32, value: *mut i32);
+    fn glGetUniformLocation(id: u32, name: *const u8) -> i32;
+}
+
+fn program(assets: *mut u8, vert: &[u8], frag: &[u8]) -> Option<u32> {
+    unsafe {
+        let id = glCreateProgram();
+        let mut ok = 0;
+        for (kind, file) in [(0x8b31, vert), (0x8b30, frag)] {
+            let asset = AAssetManager_open(assets, file.as_ptr(), 3);
+            if asset.is_null() { return None; }
+            let text = AAsset_getBuffer(asset);
+            let len = AAsset_getLength64(asset) as i32;
+            let shader = glCreateShader(kind);
+            if !text.is_null() { glShaderSource(shader, 1, &text, &len); }
+            AAsset_close(asset);
+            glCompileShader(shader);
+            glGetShaderiv(shader, 0x8b81, &mut ok);
+            if ok == 0 { return None; }
+            glAttachShader(id, shader);
+            glDeleteShader(shader);
+        }
+        glLinkProgram(id);
+        glGetProgramiv(id, 0x8b82, &mut ok);
+        if ok == 0 { None } else { Some(id) }
+    }
+}
+
+pub struct Renderer {
+    window: Window, assets: *mut u8,
+    scene: u32, viewport: u32, shift: u32, blur: u32, step: u32,
+}
+
+impl Renderer {
+    pub fn new() -> Self {
+        Self { window: Window::new(), assets: core::ptr::null_mut(),
+            scene: 0, viewport: 0, shift: 0, blur: 0, step: 0 }
+    }
+
+    pub fn live(&self) -> bool { self.scene != 0 && self.window.attached() }
+
+    pub fn detach(&mut self) -> bool { unsafe { self.window.detach() } }
+
+    pub fn close(&mut self) {
+        unsafe { self.window.close(); }
+        *self = Self::new();
+    }
+
+    pub unsafe fn open(&mut self, _host: *const u8, native: *mut u8, assets: *mut u8) -> Option<()> {
+        self.assets = assets;
+        unsafe {
+            if !self.window.attach(native) { return None; }
+            if self.scene == 0 {
+                self.scene = program(assets, b"scene_vert.glsl\0", b"scene_frag.glsl\0")?;
+                self.viewport = glGetUniformLocation(self.scene, b"viewport\0".as_ptr()) as u32;
+                self.shift = glGetUniformLocation(self.scene, b"shift\0".as_ptr()) as u32;
+            }
+        }
+        Some(())
+    }
+
+    // Program and uniform slots are reserved in the native command stream.
+    // They are already populated in the widget host's command buffers.
+    pub(crate) fn bind(&mut self, op: u32, args: &mut [u32]) -> Option<u32> {
+        if op == 2 && args.len() == 5 {
+            args[0] = self.viewport;
+            args[3] = self.shift;
+            Some(self.scene)
+        } else if op == 3 && args.len() == 2 {
+            if self.blur == 0 {
+                self.blur = program(self.assets, b"blur_vert.glsl\0", b"blur_frag.glsl\0")?;
+                self.step = unsafe { glGetUniformLocation(self.blur, b"stepUV\0".as_ptr()) as u32 };
+            }
+            args[0] = self.step;
+            Some(self.blur)
+        } else { None }
+    }
+
+    pub fn texture(&self, atlas: u32) -> u64 { atlas as u64 }
+
+    pub fn submit(&mut self, commands: &mut [u32]) -> bool {
+        let size = commands.len() as u32 * 4;
+        unsafe { crate::submit(commands.as_mut_ptr() as *mut u8, size, Some(self)) != 0 }
+    }
+
+    pub fn present(&self) -> u64 {
+        match unsafe { self.window.present() } {
+            1 => 1,
+            0x300e | 0x300d => 2, // context lost or bad surface: reattach
+            _ => 0,
+        }
+    }
+}

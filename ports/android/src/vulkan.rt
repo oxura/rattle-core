@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+//! NativeActivity Vulkan backend. A context belongs to exactly one surface.
+#![dialect(Rust)]
+pub mod geometry;
+
+unsafe extern "C" {
+    fn rattle_vk_open(host: *const u8) -> *mut u8;
+    fn rattle_vk_submit(context: *mut u8, words: *const u32, bytes: u32) -> u64;
+    fn rattle_vk_present(context: *mut u8) -> u64;
+    fn rattle_vk_close(context: *mut u8);
+}
+
+pub struct Renderer { context: *mut u8 }
+
+impl Renderer {
+    pub fn new() -> Self { Self { context: core::ptr::null_mut() } }
+    pub fn live(&self) -> bool { !self.context.is_null() }
+
+    pub unsafe fn open(&mut self, host: *const u8, _native: *mut u8, _assets: *mut u8) -> Option<()> {
+        self.context = unsafe { rattle_vk_open(host) };
+        if self.live() { Some(()) } else { None }
+    }
+
+    pub fn close(&mut self) {
+        if self.live() {
+            unsafe { rattle_vk_close(self.context); }
+            self.context = core::ptr::null_mut();
+        }
+    }
+
+    pub fn detach(&mut self) -> bool {
+        self.close();
+        false // The swapchain and atlas were both released.
+    }
+
+    pub fn texture(&self, _atlas: u32) -> u64 { self.context as u64 }
+
+    pub fn submit(&mut self, commands: &mut [u32]) -> bool {
+        unsafe { rattle_vk_submit(self.context, commands.as_ptr(), commands.len() as u32 * 4) == 1 }
+    }
+
+    pub fn present(&self) -> u64 { unsafe { rattle_vk_present(self.context) } }
+}

@@ -44,12 +44,14 @@ def text_flags(abi):
             PORT / 'text.c', root / 'harfbuzz.o', root / 'bidi.o', root / 'libfreetype.a', '-lm']
 
 
-def apk_suffix(abi, activity, llvm, native_text):
+def apk_suffix(abi, activity, llvm, native_text, vulkan=False):
     suffix = '-native' if activity else ''
     if llvm:
         suffix += '-llvm'
     if native_text:
         suffix += '-text'
+    if vulkan:
+        suffix += '-vulkan'
     return suffix if abi == ARM else suffix + '-' + abi
 
 
@@ -85,7 +87,8 @@ def llvm_object(tool, abi, graph, folder, imports):
     return obj
 
 
-def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None, native_text=False, abi=ARM):
+def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None, native_text=False, abi=ARM,
+           vulkan=False):
     dev = arm64.dev
     ui = dev._label('//sdk/ui:ui')
     standalone = project if project.is_file() else None
@@ -100,7 +103,8 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
             raise ValueError(f'{app} must depend on {ui}')
     entry, gpu = dev.Target('', 'android_entry'), dev.Target('', 'scene_gpu')
     units.append((entry, '/src/ports/android/src/entry.rt', [dev.CORE, dev.STD, ui, app]))
-    renderer = (gpu, '/src/ports/android/src/gpu.rt', [dev.CORE])
+    backend = 'vulkan' if vulkan else 'gpu'
+    renderer = (gpu, f'/src/ports/android/src/{backend}.rt', [dev.CORE])
     target = 'aarch64-scalar-opt' if optimize else 'aarch64-scalar'
     cc = clang(abi)
     flags = ['-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden']
@@ -116,9 +120,10 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
     def shared(name, *inputs):
         lib = work / name
         linker = clang(abi, 29) if native_text else cc
+        graphics = ['-lvulkan'] if vulkan else ['-lGLESv3', '-lEGL']
         run(linker, '-shared', f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
             '-Wl,--build-id=sha1,--icf=safe,--pack-dyn-relocs=android', '-s', *flags, *inputs, '-Wl,--as-needed',
-            '-lGLESv3', '-lEGL', '-landroid', '-llog', '-o', lib)
+            *graphics, '-landroid', '-llog', '-o', lib)
         return lib
 
     def extensions(folder, arch):
@@ -183,11 +188,13 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                                  [dev.CORE, dev.STD, entry, gpu])])
         code = compile_units(units, draw, standalone)
         glue = NDK_ROOT / 'sources/android/native_app_glue'
-        run(cc, '-O2', '-fPIC', '-DNDEBUG', '-I', glue, '-c',
+        run(cc, '-O2', '-fPIC', '-fvisibility=hidden', '-DNDEBUG', '-DANativeActivity_onCreate=rattle_glue_start',
+            '-I', glue, '-c',
             glue / 'android_native_app_glue.c', '-o', work / 'glue.o')
         text = text_flags(abi) if native_text else []
+        vk = ['-DRATTLE_VULKAN', PORT / 'vulkan.c'] if vulkan else []
         return [shared('librattle.so', code, *support, work / 'glue.o', '-I', glue,
-                       PORT / 'activity.c', PORT / 'masks.c', *text, '-ljnigraphics', '-lz')]
+                       PORT / 'activity.c', PORT / 'masks.c', *vk, *text, '-ljnigraphics', '-lz')]
 
     # Keep EGL out of the startup path of ordinary widget applications.
     return [shared('librattle.so', model, *support),
@@ -231,7 +238,22 @@ def runtime_dex(work, resources):
     return data
 
 
-def package(work, libs, name, package_id, *, activity=False, llvm=False, native_text=False, abi=ARM):
+def compile_spirv(work):
+    assets = work / 'spirv'
+    assets.mkdir()
+    compiler = NDK_ROOT / 'shader-tools/linux-x86_64/glslc'
+    for program in ('scene', 'blur'):
+        for stage in ('vert', 'frag'):
+            stem = program + '_' + stage
+            # Share the GLES sources. glslc defines VULKAN for this target.
+            shader = (PORT / 'res/raw' / (stem + '.glsl')).read_bytes()
+            subprocess.run([compiler, '-O', '--target-env=vulkan1.0', '-fauto-map-locations',
+                            '-fauto-bind-uniforms', '-fshader-stage=' + stage, '-o', assets / (stem + '.spv'), '-'],
+                           input=shader.replace(b'#version 300 es', b'#version 310 es', 1), check=True)
+    return assets
+
+
+def package(work, libs, name, package_id, *, activity=False, llvm=False, native_text=False, abi=ARM, vulkan=False):
     res, gen = work / 'resources.zip', work / 'gen'
     gen.mkdir()
     unsigned, aligned = work / 'unsigned.apk', work / 'aligned.apk'
@@ -240,6 +262,9 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
     xml = template.read_text().replace('@string/app_name', name.title())
     if native_text:
         xml = xml.replace('android:minSdkVersion="26"', 'android:minSdkVersion="29"')
+    if vulkan:
+        xml = xml.replace('android:glEsVersion="0x00030000"',
+                          'android:name="android.hardware.vulkan.version" android:version="4194304"')
     manifest.write_text(xml)
     resources = PORT / 'res'
     if activity:
@@ -247,7 +272,8 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
         resources = work / 'res'
         shutil.copytree(PORT / 'res', resources, ignore=shutil.ignore_patterns('raw'))
     run(TOOLS / 'aapt2', 'compile', '--dir', resources, '-o', res)
-    options = ['-A', PORT / 'res/raw', '--rename-resources-package', package_id] if activity else ['--java', gen]
+    shaders = compile_spirv(work) if vulkan else PORT / 'res/raw'
+    options = ['-A', shaders, '--rename-resources-package', package_id] if activity else ['--java', gen]
     run(TOOLS / 'aapt2', 'link', '-I', ANDROID, '--manifest', manifest,
         '--rename-manifest-package', package_id, '--custom-package', 'org.oxura.rattle',
         *options, '-o', unsigned, res)
@@ -273,7 +299,7 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
             '-alias', 'debug', '-storepass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
             '-dname', 'CN=Rattle local debug', '-validity', '3650')
         (work / key.name).replace(key)
-    apk = work / f'{name}{apk_suffix(abi, activity, llvm, native_text)}.apk'
+    apk = work / f'{name}{apk_suffix(abi, activity, llvm, native_text, vulkan)}.apk'
     run(TOOLS / 'apksigner', 'sign', '--ks', key, '--ks-pass', 'pass:android',
         '--v4-signing-enabled', 'false', '--out', apk, aligned)
     run(TOOLS / 'apksigner', 'verify', '--verbose', apk)
@@ -291,6 +317,7 @@ if __name__ == '__main__':
     parser.add_argument('--probe', type=Path, help='run a static Bionic test; compare LLVM output with direct ARM64 under QEMU')
     parser.add_argument('--native', action='store_true', help='use NativeActivity for scene-only apps (no DEX)')
     parser.add_argument('--native-text', action='store_true', help='use the optional API 29+ shaping stack with --native')
+    parser.add_argument('--vulkan', action='store_true', help='use experimental Vulkan 1.0 instead of GLES with --native')
     parser.add_argument('--llvm', type=Path, help='use the experimental patched rattle-arm64 translator for both model and GPU')
     parser.add_argument('--optimize', action=argparse.BooleanOptionalAction, default=True,
                         help='run upstream MIR optimization before ARM64 emission (default: enabled)')
@@ -299,6 +326,8 @@ if __name__ == '__main__':
         parser.error('--abi x86_64 requires --llvm with the Android x86-64 patch')
     if args.native_text and not args.native:
         parser.error('--native-text requires --native')
+    if args.vulkan and not args.native:
+        parser.error('--vulkan requires --native')
     if args.llvm:
         if not args.optimize:
             parser.error('--llvm uses Clang -O2; it cannot be combined with --no-optimize')
@@ -333,10 +362,11 @@ if __name__ == '__main__':
             if args.native_text and not (text_dir(args.abi) / 'NOTICE.text').is_file():
                 parser.error(f'run ./ports/android/setup-text.sh {args.abi} first')
             libs = native(stage, project, args.probe, args.optimize, [p.resolve() for p in args.c_source],
-                          activity=args.native, llvm=args.llvm, native_text=args.native_text, abi=args.abi)
+                          activity=args.native, llvm=args.llvm, native_text=args.native_text, abi=args.abi,
+                          vulkan=args.vulkan)
             prefix = 'org.oxura.rattle.scene.' if args.native else 'org.oxura.rattle.'
             package(stage, libs, name, prefix + name, activity=args.native, llvm=bool(args.llvm),
-                    native_text=args.native_text, abi=args.abi)
+                    native_text=args.native_text, abi=args.abi, vulkan=args.vulkan)
     except subprocess.CalledProcessError as error:
         sys.exit(f'Android build failed at {Path(error.cmd[0]).name} (exit {error.returncode})')
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:

@@ -108,11 +108,11 @@ adb install -r build/android/pocket-native.apk
 adb shell am start -n org.oxura.rattle.scene.pocket/android.app.NativeActivity
 ```
 
-The [native host](../ports/android/src/native.rt) uses Android's `NativeActivity` and the NDK's `android_native_app_glue`. One looper owns the model, input, EGL surface and frame callbacks. It applies keyed changes, scrolls windowed lists and submits the same GPU commands as the default host. Tap or drag a slider, press Back to dismiss a sheet, or drag its handle down. Tab and the arrow keys move focus; Home, End and Page Up/Down scroll.
+The [native host](../ports/android/src/native.rt) uses Android's `NativeActivity` and the NDK's `android_native_app_glue`. One looper owns the model, input, window and frame callbacks. It applies keyed changes, scrolls windowed lists and packs the same geometry for both renderers. On API 30+ the focused window requests unbuffered pointer delivery; the looper still coalesces bursts. Earlier releases keep Android's input batching. Tap or drag a slider, press Back to dismiss a sheet, or drag its handle down. Tab and the arrow keys move focus; Home, End and Page Up/Down scroll.
 
-The APK contains one ARM64 library and no application Java classes. This does **not** remove the Android framework or ART. The [renderer](../ports/android/src/display.rt) assembles short ASCII numbers, percentages and numbered labels from cached glyphs and prefix runs. By default a [JNI adapter](../ports/android/masks.c) obtains glyph coverage, fractional advances and vector drawables from Android. Shaders ship as assets.
+The APK contains one native library and no application Java classes. This does **not** remove the Android framework or ART. The [renderer](../ports/android/src/display.rt) assembles short ASCII numbers, percentages and numbered labels from cached glyphs and prefix runs. By default a [JNI adapter](../ports/android/masks.c) obtains glyph coverage, fractional advances and vector drawables from Android. Shaders ship as assets.
 
-The first buffer is submitted as soon as the window is ready. On a surface change, the renderer releases the window and its buffers but can keep an idle EGL context, shaders and atlas for the next surface. This trades some background memory for faster resume. A low-memory callback while detached, a lost context or a changed atlas width discards the cache.
+The default GLES renderer starts loading the driver while Android prepares the window. On a surface change it releases the window and its buffers but can keep an idle EGL context, shaders and atlas for the next surface. This trades some background memory for faster resume. A low-memory callback while detached, a lost context or a changed atlas width discards the cache.
 
 This mode is experimental. Set `Application::scene_only()` to true and emit only scenes. A widget app launched this way quits with a `Rattle` logcat error. Use the default host for a screen reader's virtual view hierarchy, editable fields, IME, mixed screens or background scene work. Model updates and durable saves run on the native looper; blocking work delays input. `--probe` tests a separate static build of the same model, not the window or renderer.
 
@@ -123,6 +123,21 @@ For the [input and process-death check](../ports/android/tests/native.py), use a
 ./ports/android/apk.py --native ports/android/bench/catalog.rt
 python3 ports/android/tests/native.py emulator-5554
 ```
+
+### Experimental Vulkan renderer
+
+Use `--native --vulkan` on a Vulkan 1.0 device. The APK contains the [Vulkan backend](../ports/android/vulkan.c) and SPIR-V compiled with the pinned NDK's `glslc`, **not** a second copy of the GLES renderer. Initialization errors stop the app and appear under the `Rattle` logcat tag. There is no automatic renderer fallback. On window loss this backend releases the device, swapchain and atlas. Resume costs and peak memory may differ from GLES.
+
+```sh
+for app in freight level catalog; do
+  ./ports/android/apk.py --native --vulkan "ports/android/bench/$app.rt"
+done
+adb install -r build/android/freight-native-vulkan.apk
+adb shell am start -n org.oxura.rattle.scene.freight/android.app.NativeActivity
+python3 ports/android/tests/native.py emulator-5554 --vulkan
+```
+
+[Air freight](../ports/android/bench/freight.rt) exercises 120 retained cards, vector images, multilingual labels, shadows, progress bars and animated page changes. Open a flight, drag its load through single, double and triple digits, return, then use End and Home. The changed load should persist. Repeat without `--vulkan` to compare the same scene on GLES. Both builds use the same application ID and replace each other. For x86-64 add `--abi x86_64 --llvm "$translator"` to the build and `--abi x86_64 --llvm` to the test. `--native-text` works with either renderer.
 
 ### Optional native text
 
@@ -220,7 +235,7 @@ For a large read-only list, end a full page with `ui.text_list(count, height_dp)
 
 [TextList](../sdk/ui/src/search.rt) stores UTF-8 labels contiguously. Literal, case-sensitive searches preserve row order and duplicates. Extending a query can reuse previous hits. A fresh scan of a short query screens up to 64 positions at once, verifies the interior bytes and rejects matches across rows.
 
-Call `index_pairs()` to trade memory (256 KiB plus posting lists) and a pass over the data for faster repeated searches. Each byte pair stores its first run of consecutive row IDs as a range and any remaining IDs individually. This saves space for shared fragments but offers little benefit on scattered matches. A two-byte query reads the posting directly. Longer queries still require a full match in each candidate from the shortest posting or the previous result. Appending a label updates both the index and the current result.
+Call `index_pairs()` to trade memory (256 KiB plus posting lists) and a pass over the data for faster repeated searches. Each byte pair stores its first run of consecutive row IDs as a range and any remaining IDs individually. This saves space for shared fragments but offers little benefit on scattered matches. A two-byte query reads the posting directly. Longer queries verify the full match using the shortest posting or the previous result. When both are dense, short queries can use a contiguous vector scan instead. Appending a label updates both the index and the current result.
 
 In a `scene_only` app, opt into `scene_worker()` for background cold initialization and press events. Input is suspended during a transaction. Save and close wait for it to finish. Model restoration from an Android instance-state bundle and visible row lookup are synchronous: keep them cheap.
 
@@ -289,6 +304,17 @@ The runner rotates launch order, force-stops only these apps, checks slider and 
 The `rattle_abis` field reports the installed ABI selected by Android. The runner rejects mixed Rattle architectures. An x86-64 emulator can advertise an ARM bridge even when running a native x86-64 APK. Use `--abi x86_64 --llvm "$translator"` for **all** Rattle apps in that comparison. This avoids instruction translation, not virtualization or host GPU forwarding. Repeat on hardware before drawing conclusions about device performance.
 
 For hardware runs, use a dedicated, unlocked ARM64 test phone with USB debugging, a fixed refresh rate and the same installed packages and `pulse.jar`. Run `python3 ports/android/bench/measure.py "$ANDROID_SERIAL" --native --require-arm64 --runs 5`. The runner reports device properties, rejects detected emulators, non-ARM64 ABIs and native bridges, and requires a unique SurfaceFlinger buffer stream with presentation timestamps. These checks are not hardware attestation. Some Android builds restrict shell input injection or do not expose layer timings. Do not compare runs across different devices or refresh rates.
+
+#### Measure device energy
+
+On a dedicated phone with [ODPM power rails](https://perfetto.dev/docs/data-sources/battery-counters#odpm), rebuild `pulse.jar` as above and install the [Perfetto trace processor](https://perfetto.dev/docs/analysis/trace-processor) on the host. Use a fixed brightness, refresh rate and thermal starting point. Pause background work and compare runs under the same charging conditions.
+
+```sh
+python3 ports/android/bench/measure.py "$ANDROID_SERIAL" --native --require-arm64 \
+  --power /path/to/trace_processor --runs 5
+```
+
+After each normal Level trial, the runner records a separate five-second sweep (250 MOVE events, five passes). It streams the local `android.power` trace to the host and queries it with `trace_processor query --format csv` (tested with v60). The `power` records report device-wide energy in µJ and mean power in mW per rail, not application energy. Compare the **same** rail and duration; rails may overlap, so don't add them. The runner rejects resets, gaps over 750 ms and coverage below 80% of the sweep. `unavailable` means no usable readings, not zero energy. Emulators cannot validate hardware power use.
 
 ## WebAssembly
 

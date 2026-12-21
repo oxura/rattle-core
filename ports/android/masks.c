@@ -4,7 +4,11 @@
 // marks. No application classes are looked up on this attached thread.
 #include "activity.h"
 #include <android/bitmap.h>
+#ifdef RATTLE_VULKAN
+#include "vulkan.h"
+#else
 #include <GLES3/gl3.h>
+#endif
 
 #define CLASS(s) (*e)->FindClass(e, s)
 #define METHOD(c,n,s) (*e)->GetMethodID(e, c, n, s)
@@ -183,14 +187,25 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     return h->bitmap ? (uint64_t)advance << 32 | (uint32_t)height << 16 | (uint32_t)width : 0;
 }
 
-int rattle_upload(struct host *h, uint32_t texture, int x, int y) {
-    glBindTexture(GL_TEXTURE_2D, texture);
+static int upload(uint64_t texture, int x, int y, int w, int h, const uint8_t *pixels, int stride) {
+#ifdef RATTLE_VULKAN
+    return rattle_vk_upload((void *)(uintptr_t)texture, x, y, w, h, pixels, stride);
+#else
+    glBindTexture(GL_TEXTURE_2D, (GLuint)texture);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, stride);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_RED, GL_UNSIGNED_BYTE, pixels);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    return 1;
+#endif
+}
+
+int rattle_upload(struct host *h, uint64_t texture, int x, int y) {
 #ifdef RATTLE_NATIVE_TEXT
     if (h->pixels) {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, h->stride, h->rows, GL_RED, GL_UNSIGNED_BYTE, h->pixels);
+        int ok = upload(texture, x, y, h->stride, h->rows, h->pixels, h->stride);
         h->pixels = NULL;
-        return 1;
+        return ok;
     }
 #endif
     JNIEnv *e = h->env;
@@ -199,9 +214,7 @@ int rattle_upload(struct host *h, uint32_t texture, int x, int y) {
     int ok = AndroidBitmap_getInfo(e, h->bitmap, &info) == 0 && info.format == ANDROID_BITMAP_FORMAT_A_8 &&
              AndroidBitmap_lockPixels(e, h->bitmap, &pixels) == 0;
     if (ok) {
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, info.stride);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, info.width, info.height, GL_RED, GL_UNSIGNED_BYTE, pixels);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        ok = upload(texture, x, y, info.width, info.height, pixels, info.stride);
         AndroidBitmap_unlockPixels(e, h->bitmap);
     }
     (*e)->DeleteLocalRef(e, h->bitmap);

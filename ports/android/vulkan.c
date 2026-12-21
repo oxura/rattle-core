@@ -1,0 +1,745 @@
+// SPDX-License-Identifier: Apache-2.0
+// NativeActivity, Vulkan 1.0. One recording spans every submit and mask
+// upload up to present. No application buffer is borrowed across calls.
+#define VK_USE_PLATFORM_ANDROID_KHR
+#include <vulkan/vulkan.h>
+#include <android/asset_manager.h>
+#include <stdlib.h>
+#include <string.h>
+#include "activity.h"
+#include "vulkan.h"
+
+#define INFO(type) .sType = VK_STRUCTURE_TYPE_##type
+#define OK(call) checked((call), __LINE__)
+#define STAGES (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT)
+#define GRAPHICS VK_PIPELINE_BIND_POINT_GRAPHICS
+#define SAMPLED VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+#define COLOR VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+#define TRANSFER VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+#define PRESENT VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+
+enum { STRIDE = 40, BATCH = 128, FRAMES = 2 };
+static const VkImageSubresourceRange color_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+static bool checked(VkResult result, int line) {
+    if (result != VK_SUCCESS) ERROR("Vulkan error %d at vulkan.c:%d", result, line);
+    return result == VK_SUCCESS;
+}
+
+struct image {
+    VkImage handle;
+    VkImageView view;
+    VkExtent2D size;
+    VkImageLayout layout;
+    VkFramebuffer framebuffer;
+    VkSemaphore ready; // Presentation waits belong to swapchain images, not CPU frames.
+    VkDeviceMemory memory;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    struct image *next;
+};
+
+// Persistently mapped pages hold both instance data and tightly packed R8
+// rectangles. Reuse the pages and their copy lists only after the frame fence.
+struct page {
+    struct page *next;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    void *map;
+    size_t size, used;
+    VkBufferImageCopy *copies;
+    uint32_t count, capacity;
+};
+
+struct frame {
+    VkFence done;
+    VkSemaphore available;
+    VkCommandBuffer cmd;
+    struct page *pages;
+    struct image *retired;
+};
+
+struct renderer {
+    ANativeWindow *window;
+    AAssetManager *assets;
+    VkInstance instance;
+    VkPhysicalDevice gpu;
+    VkPhysicalDeviceMemoryProperties memory;
+    VkDevice device;
+    VkSurfaceKHR surface;
+    VkQueue queue;
+    VkSwapchainKHR swapchain;
+    VkFormat format;
+    VkExtent2D extent;
+    uint32_t count, index;
+    struct image *windows, *atlas, *layers[2], *target;
+    VkRenderPass load, clear;
+    VkDescriptorSetLayout binding;
+    VkPipelineLayout layout;
+    VkPipeline scene, blur;
+    VkSampler sampler;
+    VkCommandPool commands;
+    struct frame frames[FRAMES];
+    unsigned slot;
+    VkCommandBuffer cmd;
+    struct page *page, *uploads;
+    VkClearValue background;
+    float params[3]; // viewport.xy and horizontal transition shift
+    int64_t x, bottom, width, height;
+    bool initialized, acquired, recreate, suboptimal, drawing, clearing, clipped;
+};
+
+static bool device(struct renderer *v) {
+    const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
+    // Some Android loaders expose zero devices without application metadata.
+    VkApplicationInfo app = {INFO(APPLICATION_INFO), .pApplicationName = "Rattle", .apiVersion = VK_API_VERSION_1_0};
+    VkInstanceCreateInfo instance = {INFO(INSTANCE_CREATE_INFO), .pApplicationInfo = &app,
+        .enabledExtensionCount = 2, .ppEnabledExtensionNames = extensions};
+    if (!OK(vkCreateInstance(&instance, NULL, &v->instance))) return false;
+    VkAndroidSurfaceCreateInfoKHR surface = {INFO(ANDROID_SURFACE_CREATE_INFO_KHR), .window = v->window};
+    if (!OK(vkCreateAndroidSurfaceKHR(v->instance, &surface, NULL, &v->surface))) return false;
+    uint32_t count;
+    if (!OK(vkEnumeratePhysicalDevices(v->instance, &count, NULL))) return false;
+    if (!count) {
+        ERROR("Vulkan loader reported no physical devices");
+        return false;
+    }
+    VkPhysicalDevice devices[count];
+    if (!OK(vkEnumeratePhysicalDevices(v->instance, &count, devices))) return false;
+    uint32_t family = 0;
+    for (uint32_t i = 0; i < count && !v->gpu; i++) {
+        uint32_t n;
+        vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &n, NULL);
+        VkQueueFamilyProperties queues[n];
+        vkGetPhysicalDeviceQueueFamilyProperties(devices[i], &n, queues);
+        for (family = 0; family < n; family++) {
+            VkBool32 present;
+            if ((queues[family].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
+                OK(vkGetPhysicalDeviceSurfaceSupportKHR(devices[i], family, v->surface, &present)) && present) {
+                v->gpu = devices[i];
+                break;
+            }
+        }
+    }
+    if (!v->gpu) return false;
+    vkGetPhysicalDeviceMemoryProperties(v->gpu, &v->memory);
+    float priority = 1;
+    VkDeviceQueueCreateInfo queue = {INFO(DEVICE_QUEUE_CREATE_INFO), .queueFamilyIndex = family,
+        .queueCount = 1, .pQueuePriorities = &priority};
+    const char *swap = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    VkDeviceCreateInfo info = {INFO(DEVICE_CREATE_INFO), .queueCreateInfoCount = 1,
+        .pQueueCreateInfos = &queue, .enabledExtensionCount = 1, .ppEnabledExtensionNames = &swap};
+    if (!OK(vkCreateDevice(v->gpu, &info, NULL, &v->device))) return false;
+    vkGetDeviceQueue(v->device, family, 0, &v->queue);
+    VkCommandPoolCreateInfo pool = {INFO(COMMAND_POOL_CREATE_INFO), .queueFamilyIndex = family,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
+    return OK(vkCreateCommandPool(v->device, &pool, NULL, &v->commands));
+}
+
+static bool swapchain(struct renderer *v) {
+    VkSurfaceCapabilitiesKHR caps;
+    uint32_t n;
+    if (!OK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(v->gpu, v->surface, &caps)) ||
+        !OK(vkGetPhysicalDeviceSurfaceFormatsKHR(v->gpu, v->surface, &n, NULL)) || !n) return false;
+    VkSurfaceFormatKHR formats[n];
+    if (!OK(vkGetPhysicalDeviceSurfaceFormatsKHR(v->gpu, v->surface, &n, formats))) return false;
+    // Scene colors are already encoded. An sRGB attachment would encode them twice.
+    for (uint32_t i = 0; i < n; i++) {
+        VkFormat f = formats[i].format;
+        if (formats[i].colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) continue;
+        if (f == VK_FORMAT_UNDEFINED) f = VK_FORMAT_R8G8B8A8_UNORM;
+        if (f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM) { v->format = f; break; }
+    }
+    if (!v->format) return false;
+    v->extent = caps.currentExtent;
+    if (v->extent.width == UINT32_MAX) {
+        v->extent.width = ANativeWindow_getWidth(v->window);
+        v->extent.height = ANativeWindow_getHeight(v->window);
+    }
+    if (!v->extent.width || !v->extent.height) return false;
+    n = caps.minImageCount + 1;
+    if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount;
+    VkSwapchainCreateInfoKHR info = {INFO(SWAPCHAIN_CREATE_INFO_KHR), .surface = v->surface,
+        .minImageCount = n, .imageFormat = v->format, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+        .imageExtent = v->extent, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .preTransform = caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+            ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform,
+        .compositeAlpha = caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha,
+        .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE};
+    return OK(vkCreateSwapchainKHR(v->device, &info, NULL, &v->swapchain));
+}
+
+static bool pass(struct renderer *v, VkAttachmentLoadOp load, VkRenderPass *out) {
+    VkAttachmentDescription color = {.format = v->format, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .loadOp = load, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = COLOR, .finalLayout = COLOR};
+    VkAttachmentReference ref = {0, COLOR};
+    VkSubpassDescription subpass = {.pipelineBindPoint = GRAPHICS, .colorAttachmentCount = 1,
+        .pColorAttachments = &ref};
+    VkRenderPassCreateInfo info = {INFO(RENDER_PASS_CREATE_INFO), .attachmentCount = 1,
+        .pAttachments = &color, .subpassCount = 1, .pSubpasses = &subpass};
+    return OK(vkCreateRenderPass(v->device, &info, NULL, out));
+}
+
+static bool layout(struct renderer *v) {
+    VkSamplerCreateInfo sampler = {INFO(SAMPLER_CREATE_INFO), .minFilter = VK_FILTER_LINEAR,
+        .magFilter = VK_FILTER_LINEAR, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    if (!OK(vkCreateSampler(v->device, &sampler, NULL, &v->sampler))) return false;
+    VkDescriptorSetLayoutBinding sample = {.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .descriptorCount = 1, .stageFlags = STAGES, .pImmutableSamplers = &v->sampler};
+    VkDescriptorSetLayoutCreateInfo binding = {INFO(DESCRIPTOR_SET_LAYOUT_CREATE_INFO),
+        .bindingCount = 1, .pBindings = &sample};
+    if (!OK(vkCreateDescriptorSetLayout(v->device, &binding, NULL, &v->binding))) return false;
+    VkPushConstantRange push = {STAGES, 0, sizeof v->params};
+    VkPipelineLayoutCreateInfo info = {INFO(PIPELINE_LAYOUT_CREATE_INFO), .setLayoutCount = 1,
+        .pSetLayouts = &v->binding, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
+    return OK(vkCreatePipelineLayout(v->device, &info, NULL, &v->layout));
+}
+
+static VkShaderModule shader(struct renderer *v, const char *name) {
+    AAsset *asset = AAssetManager_open(v->assets, name, AASSET_MODE_BUFFER);
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (asset) {
+        VkShaderModuleCreateInfo info = {INFO(SHADER_MODULE_CREATE_INFO),
+            .codeSize = AAsset_getLength64(asset), .pCode = AAsset_getBuffer(asset)};
+        if (info.pCode && info.codeSize && !(info.codeSize % 4))
+            OK(vkCreateShaderModule(v->device, &info, NULL, &module));
+        AAsset_close(asset);
+    }
+    if (!module) ERROR("Cannot load Vulkan shader %s", name);
+    return module;
+}
+
+static bool pipeline(struct renderer *v, bool blur) {
+    VkPipelineShaderStageCreateInfo stages[] = {
+        {INFO(PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main",
+            .module = shader(v, blur ? "blur_vert.spv" : "scene_vert.spv")},
+        {INFO(PIPELINE_SHADER_STAGE_CREATE_INFO), .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main",
+            .module = shader(v, blur ? "blur_frag.spv" : "scene_frag.spv")},
+    };
+    VkVertexInputBindingDescription binding = {0, STRIDE, VK_VERTEX_INPUT_RATE_INSTANCE};
+    VkVertexInputAttributeDescription attributes[] = {
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0}, {1, 0, VK_FORMAT_R16G16B16A16_UINT, 16},
+        {2, 0, VK_FORMAT_R8G8B8A8_UNORM, 24}, {3, 0, VK_FORMAT_R8G8B8A8_UNORM, 28},
+        {4, 0, VK_FORMAT_R32G32_SFLOAT, 32},
+    };
+    VkPipelineVertexInputStateCreateInfo input = {INFO(PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO),
+        .vertexBindingDescriptionCount = blur ? 0 : 1, .pVertexBindingDescriptions = &binding,
+        .vertexAttributeDescriptionCount = blur ? 0 : 5, .pVertexAttributeDescriptions = attributes};
+    VkPipelineInputAssemblyStateCreateInfo assembly = {INFO(PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO),
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP};
+    VkPipelineRasterizationStateCreateInfo raster = {INFO(PIPELINE_RASTERIZATION_STATE_CREATE_INFO), .lineWidth = 1};
+    VkPipelineMultisampleStateCreateInfo samples = {INFO(PIPELINE_MULTISAMPLE_STATE_CREATE_INFO),
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineColorBlendAttachmentState color = {.blendEnable = !blur, .colorWriteMask = 15,
+        .srcColorBlendFactor = VK_BLEND_FACTOR_ONE, .dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        .srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE, .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA};
+    VkPipelineColorBlendStateCreateInfo blend = {INFO(PIPELINE_COLOR_BLEND_STATE_CREATE_INFO),
+        .attachmentCount = 1, .pAttachments = &color};
+    VkPipelineViewportStateCreateInfo viewport = {INFO(PIPELINE_VIEWPORT_STATE_CREATE_INFO),
+        .viewportCount = 1, .scissorCount = 1};
+    VkDynamicState states[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic = {INFO(PIPELINE_DYNAMIC_STATE_CREATE_INFO),
+        .dynamicStateCount = 2, .pDynamicStates = states};
+    VkGraphicsPipelineCreateInfo info = {INFO(GRAPHICS_PIPELINE_CREATE_INFO), .stageCount = 2,
+        .pStages = stages, .pVertexInputState = &input, .pInputAssemblyState = &assembly,
+        .pViewportState = &viewport, .pRasterizationState = &raster, .pMultisampleState = &samples,
+        .pColorBlendState = &blend, .pDynamicState = &dynamic, .layout = v->layout, .renderPass = v->load};
+    bool ok = stages[0].module && stages[1].module && OK(vkCreateGraphicsPipelines(v->device,
+        VK_NULL_HANDLE, 1, &info, NULL, blur ? &v->blur : &v->scene));
+    for (int i = 0; i < 2; i++) vkDestroyShaderModule(v->device, stages[i].module, NULL);
+    return ok;
+}
+
+static bool allocate(struct renderer *v, VkMemoryRequirements req, VkMemoryPropertyFlags flags, VkDeviceMemory *out) {
+    for (uint32_t i = 0; i < v->memory.memoryTypeCount; i++) {
+        if (!(req.memoryTypeBits & (1u << i)) || (v->memory.memoryTypes[i].propertyFlags & flags) != flags) continue;
+        VkMemoryAllocateInfo info = {INFO(MEMORY_ALLOCATE_INFO), .allocationSize = req.size, .memoryTypeIndex = i};
+        return OK(vkAllocateMemory(v->device, &info, NULL, out));
+    }
+    return false;
+}
+
+static bool view(struct renderer *v, struct image *im, VkFormat format) {
+    VkImageViewCreateInfo info = {INFO(IMAGE_VIEW_CREATE_INFO), .image = im->handle,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format, .subresourceRange = color_range};
+    if (!OK(vkCreateImageView(v->device, &info, NULL, &im->view))) return false;
+    if (format == VK_FORMAT_R8_UNORM) return true;
+    VkFramebufferCreateInfo fb = {INFO(FRAMEBUFFER_CREATE_INFO), .renderPass = v->load, .attachmentCount = 1,
+        .pAttachments = &im->view, .width = im->size.width, .height = im->size.height, .layers = 1};
+    return OK(vkCreateFramebuffer(v->device, &fb, NULL, &im->framebuffer));
+}
+
+static bool buffers(struct renderer *v) {
+    uint32_t n;
+    if (!OK(vkGetSwapchainImagesKHR(v->device, v->swapchain, &n, NULL)) || !n) return false;
+    VkImage images[n];
+    if (!OK(vkGetSwapchainImagesKHR(v->device, v->swapchain, &n, images))) return false;
+    v->windows = calloc(n, sizeof *v->windows);
+    if (!v->windows) return false;
+    v->count = n;
+    VkSemaphoreCreateInfo sem = {INFO(SEMAPHORE_CREATE_INFO)};
+    for (uint32_t i = 0; i < n; i++) {
+        struct image *im = &v->windows[i];
+        im->handle = images[i];
+        im->size = v->extent;
+        if (!view(v, im, v->format) || !OK(vkCreateSemaphore(v->device, &sem, NULL, &im->ready))) return false;
+    }
+    VkFenceCreateInfo fence = {INFO(FENCE_CREATE_INFO), .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+    VkCommandBufferAllocateInfo cmd = {INFO(COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = v->commands,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+    for (unsigned i = 0; i < FRAMES; i++) {
+        struct frame *f = &v->frames[i];
+        if (!OK(vkCreateSemaphore(v->device, &sem, NULL, &f->available)) ||
+            !OK(vkCreateFence(v->device, &fence, NULL, &f->done)) ||
+            !OK(vkAllocateCommandBuffers(v->device, &cmd, &f->cmd))) return false;
+    }
+    return true;
+}
+
+static bool texture(struct renderer *v, struct image **out, VkExtent2D size, bool mask) {
+    struct image *im = *out = calloc(1, sizeof *im);
+    if (!im) return false;
+    im->size = size;
+    VkImageCreateInfo info = {INFO(IMAGE_CREATE_INFO), .imageType = VK_IMAGE_TYPE_2D,
+        .format = mask ? VK_FORMAT_R8_UNORM : v->format, .extent = {size.width, size.height, 1},
+        .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | (mask ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)};
+    if (!OK(vkCreateImage(v->device, &info, NULL, &im->handle))) return false;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(v->device, im->handle, &req);
+    if (!allocate(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &im->memory) ||
+        !OK(vkBindImageMemory(v->device, im->handle, im->memory, 0)) || !view(v, im, info.format)) return false;
+    // A descriptor, like the image, stays immutable until its last frame retires.
+    VkDescriptorPoolSize one = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
+    VkDescriptorPoolCreateInfo pool = {INFO(DESCRIPTOR_POOL_CREATE_INFO), .maxSets = 1,
+        .poolSizeCount = 1, .pPoolSizes = &one};
+    if (!OK(vkCreateDescriptorPool(v->device, &pool, NULL, &im->pool))) return false;
+    VkDescriptorSetAllocateInfo set = {INFO(DESCRIPTOR_SET_ALLOCATE_INFO), .descriptorPool = im->pool,
+        .descriptorSetCount = 1, .pSetLayouts = &v->binding};
+    if (!OK(vkAllocateDescriptorSets(v->device, &set, &im->set))) return false;
+    VkDescriptorImageInfo source = {.imageView = im->view, .imageLayout = SAMPLED};
+    VkWriteDescriptorSet write = {INFO(WRITE_DESCRIPTOR_SET), .dstSet = im->set, .descriptorCount = 1,
+        .descriptorType = one.type, .pImageInfo = &source};
+    vkUpdateDescriptorSets(v->device, 1, &write, 0, NULL);
+    return true;
+}
+
+static void retire(struct renderer *v, struct image **slot) {
+    struct frame *f = &v->frames[v->slot];
+    if (!*slot) return;
+    (*slot)->next = f->retired;
+    f->retired = *slot;
+    *slot = NULL;
+}
+
+static void collect(VkDevice device, struct frame *f) {
+    while (f->retired) {
+        struct image *im = f->retired;
+        f->retired = im->next;
+        vkDestroyDescriptorPool(device, im->pool, NULL);
+        vkDestroyFramebuffer(device, im->framebuffer, NULL);
+        vkDestroyImageView(device, im->view, NULL);
+        vkDestroyImage(device, im->handle, NULL);
+        vkFreeMemory(device, im->memory, NULL);
+        free(im);
+    }
+}
+
+void rattle_vk_close(void *ctx) {
+    struct renderer *v = ctx;
+    if (!v) return;
+    VkDevice d = v->device;
+    if (d) {
+        vkDeviceWaitIdle(d);
+        vkDestroyCommandPool(d, v->commands, NULL);
+        retire(v, &v->atlas);
+        retire(v, &v->layers[0]);
+        retire(v, &v->layers[1]);
+        for (unsigned i = 0; i < FRAMES; i++) {
+            struct frame *f = &v->frames[i];
+            collect(d, f);
+            while (f->pages) {
+                struct page *p = f->pages;
+                f->pages = p->next;
+                vkDestroyBuffer(d, p->buffer, NULL);
+                vkFreeMemory(d, p->memory, NULL);
+                free(p->copies);
+                free(p);
+            }
+            vkDestroyFence(d, f->done, NULL);
+            vkDestroySemaphore(d, f->available, NULL);
+        }
+        for (uint32_t i = 0; i < v->count; i++) {
+            struct image *im = &v->windows[i];
+            vkDestroySemaphore(d, im->ready, NULL);
+            vkDestroyFramebuffer(d, im->framebuffer, NULL);
+            vkDestroyImageView(d, im->view, NULL);
+        }
+        free(v->windows);
+        vkDestroyPipeline(d, v->scene, NULL);
+        vkDestroyPipeline(d, v->blur, NULL);
+        vkDestroyPipelineLayout(d, v->layout, NULL);
+        vkDestroyDescriptorSetLayout(d, v->binding, NULL);
+        vkDestroySampler(d, v->sampler, NULL);
+        vkDestroyRenderPass(d, v->load, NULL);
+        vkDestroyRenderPass(d, v->clear, NULL);
+        vkDestroySwapchainKHR(d, v->swapchain, NULL);
+        vkDestroyDevice(d, NULL);
+    }
+    if (v->instance) {
+        vkDestroySurfaceKHR(v->instance, v->surface, NULL);
+        vkDestroyInstance(v->instance, NULL);
+    }
+    free(v);
+}
+
+void *rattle_vk_open(struct host *h) {
+    if (!h || !h->window) return NULL;
+    struct renderer *v = calloc(1, sizeof *v);
+    if (!v) return NULL;
+    v->window = h->window;
+    v->assets = h->app->activity->assetManager;
+    if (device(v) && swapchain(v) && pass(v, VK_ATTACHMENT_LOAD_OP_LOAD, &v->load) &&
+        pass(v, VK_ATTACHMENT_LOAD_OP_CLEAR, &v->clear) && layout(v) && pipeline(v, false) && buffers(v)) return v;
+    ERROR("Cannot initialize Vulkan scene");
+    rattle_vk_close(v);
+    return NULL;
+}
+
+static bool begin(struct renderer *v) {
+    if (v->cmd) return true;
+    struct frame *f = &v->frames[v->slot];
+    if (!OK(vkWaitForFences(v->device, 1, &f->done, VK_TRUE, UINT64_MAX))) return false;
+    collect(v->device, f);
+    for (struct page *p = f->pages; p; p = p->next) p->used = 0;
+    v->page = f->pages;
+    VkCommandBufferBeginInfo info = {INFO(COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
+    if (!OK(vkBeginCommandBuffer(f->cmd, &info))) return false;
+    v->cmd = f->cmd;
+    return true;
+}
+
+static void *reserve(struct renderer *v, size_t bytes, VkDeviceSize *offset) {
+    struct page **slot = v->page ? &v->page : &v->frames[v->slot].pages;
+    while (*slot && (*slot)->size - (*slot)->used < bytes) slot = &(*slot)->next;
+    struct page *p = *slot;
+    if (!p) {
+        p = *slot = calloc(1, sizeof *p);
+        if (!p) return NULL;
+        p->size = bytes < 65536 ? 65536 : bytes;
+        VkBufferCreateInfo info = {INFO(BUFFER_CREATE_INFO), .size = p->size,
+            .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
+        if (!OK(vkCreateBuffer(v->device, &info, NULL, &p->buffer))) return NULL;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(v->device, p->buffer, &req);
+        if (!allocate(v, req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &p->memory) ||
+            !OK(vkBindBufferMemory(v->device, p->buffer, p->memory, 0)) ||
+            !OK(vkMapMemory(v->device, p->memory, 0, VK_WHOLE_SIZE, 0, &p->map))) return NULL;
+    }
+    v->page = p;
+    *offset = p->used;
+    p->used += bytes;
+    return (uint8_t *)p->map + *offset;
+}
+
+static VkPipelineStageFlags access_stage(VkImageLayout layout, VkAccessFlags *access) {
+    switch (layout) {
+    case TRANSFER:
+        *access = VK_ACCESS_TRANSFER_WRITE_BIT;
+        return VK_PIPELINE_STAGE_TRANSFER_BIT;
+    case COLOR:
+        *access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    case SAMPLED:
+        *access = VK_ACCESS_SHADER_READ_BIT;
+        return VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    default:
+        *access = 0;
+        return layout == PRESENT ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    }
+}
+
+static void barrier(struct renderer *v, struct image *im, VkImageLayout next) {
+    VkImageMemoryBarrier b = {INFO(IMAGE_MEMORY_BARRIER), .oldLayout = im->layout, .newLayout = next,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = im->handle, .subresourceRange = color_range};
+    VkPipelineStageFlags src = access_stage(im->layout, &b.srcAccessMask);
+    VkPipelineStageFlags dst = access_stage(next, &b.dstAccessMask);
+    // Chain the swapchain's first layout transition to the acquire wait.
+    if (im->ready && im->layout == VK_IMAGE_LAYOUT_UNDEFINED) src = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    vkCmdPipelineBarrier(v->cmd, src, dst, 0, 0, NULL, 0, NULL, 1, &b);
+    im->layout = next;
+}
+
+static void start_pass(struct renderer *v) {
+    if (v->drawing) return;
+    struct image *im = v->target;
+    barrier(v, im, COLOR);
+    VkRenderPassBeginInfo info = {INFO(RENDER_PASS_BEGIN_INFO), .renderPass = v->clearing ? v->clear : v->load,
+        .framebuffer = im->framebuffer, .renderArea.extent = im->size, .clearValueCount = 1, .pClearValues = &v->background};
+    vkCmdBeginRenderPass(v->cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
+    v->clearing = false;
+    v->drawing = true;
+}
+
+static void end_pass(struct renderer *v) {
+    if (v->drawing) vkCmdEndRenderPass(v->cmd);
+    v->drawing = false;
+}
+
+static void finish_target(struct renderer *v) {
+    if (v->clearing) start_pass(v);
+    end_pass(v);
+}
+
+int32_t rattle_vk_upload(void *ctx, int32_t x, int32_t y, int32_t w, int32_t h,
+                         const uint8_t *alpha, int32_t stride) {
+    struct renderer *v = ctx;
+    if (!v || !alpha || x < 0 || y < 0 || w <= 0 || h <= 0 || stride < w) return 0;
+    VkExtent2D limit = v->atlas ? v->atlas->size : (VkExtent2D){2048, 2048};
+    if ((uint32_t)x + w > limit.width || (uint32_t)y + h > limit.height || !begin(v)) return 0;
+    VkDeviceSize offset;
+    uint8_t *dst = reserve(v, (w * h + 3) & ~3, &offset);
+    if (!dst) return 0;
+    struct page *p = v->page;
+    if (p->count == p->capacity) {
+        uint32_t cap = p->capacity ? 2 * p->capacity : 16;
+        void *copies = realloc(p->copies, cap * sizeof *p->copies);
+        if (!copies) return 0;
+        p->copies = copies;
+        p->capacity = cap;
+    }
+    if (stride == w) memcpy(dst, alpha, w * h);
+    else for (int i = 0; i < h; i++) memcpy(dst + i * w, alpha + (size_t)i * stride, w);
+    p->copies[p->count++] = (VkBufferImageCopy){.bufferOffset = offset,
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageOffset = {x, y, 0}, .imageExtent = {w, h, 1}};
+    if (!v->uploads) v->uploads = p;
+    return 1;
+}
+
+// The recorder's skyline makes regions disjoint until the next submit.
+// Flush at that boundary, not just at present: the same pixels can be reused
+// immediately after the draw consuming the previous generation.
+static bool uploads(struct renderer *v) {
+    if (!v->uploads) return true;
+    if (!v->atlas) return false;
+    end_pass(v);
+    barrier(v, v->atlas, TRANSFER);
+    for (struct page *p = v->uploads; p; p = p->next) {
+        if (!p->count) continue;
+        vkCmdCopyBufferToImage(v->cmd, p->buffer, v->atlas->handle, TRANSFER, p->count, p->copies);
+        p->count = 0;
+    }
+    v->uploads = NULL;
+    return true;
+}
+
+static bool acquire(struct renderer *v) {
+    if (v->acquired) return true;
+    VkResult result = vkAcquireNextImageKHR(v->device, v->swapchain, UINT64_MAX,
+        v->frames[v->slot].available, VK_NULL_HANDLE, &v->index);
+    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR) {
+        v->recreate = true;
+        return false;
+    }
+    v->suboptimal = result == VK_SUBOPTIMAL_KHR;
+    if (!v->suboptimal && !OK(result)) return false;
+    v->acquired = true;
+    v->windows[v->index].layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return true;
+}
+
+static bool target(struct renderer *v, uint32_t layer, uint32_t w, uint32_t h, int32_t x, int32_t bottom) {
+    if (!w || !h) return false;
+    finish_target(v);
+    if (!layer) {
+        if (!acquire(v)) return false;
+        v->target = &v->windows[v->index];
+    } else {
+        w = w < 4 ? 1 : w / 4;
+        h = h < 4 ? 1 : h / 4;
+        struct image *first = v->layers[0];
+        if (!first || first->size.width != w || first->size.height != h) {
+            if (layer != 1) return false;
+            for (int i = 0; i < 2; i++) {
+                retire(v, &v->layers[i]);
+                if (!texture(v, &v->layers[i], (VkExtent2D){w, h}, false)) return false;
+            }
+        }
+        v->target = v->layers[layer - 1];
+    }
+    // The protocol's insets and scissor Y are measured from the bottom, as
+    // in GL. The Vulkan vertex shader maps scene coordinates from the top.
+    VkViewport viewport = {x, (float)v->target->size.height - bottom - h, w, h, 0, 1};
+    vkCmdSetViewport(v->cmd, 0, 1, &viewport);
+    return true;
+}
+
+static int32_t clamp_edge(int64_t value, uint32_t limit) {
+    return value < 0 ? 0 : value > limit ? limit : value;
+}
+
+static VkRect2D scissor(struct renderer *v) {
+    VkExtent2D size = v->target->size;
+    if (!v->clipped) return (VkRect2D){.extent = size};
+    int64_t end = size.height - v->bottom;
+    int32_t x = clamp_edge(v->x, size.width), y = clamp_edge(end - v->height, size.height);
+    return (VkRect2D){{x, y}, {clamp_edge(v->x + v->width, size.width) - x, clamp_edge(end, size.height) - y}};
+}
+
+static void clear(struct renderer *v) {
+    if (!v->clipped && !v->drawing) {
+        v->clearing = true; // Fold into the render pass, even across intervening uploads.
+        return;
+    }
+    VkClearAttachment color = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue = v->background};
+    VkClearRect area = {.rect = scissor(v), .layerCount = 1};
+    if (!area.rect.extent.width || !area.rect.extent.height) return;
+    start_pass(v);
+    vkCmdClearAttachments(v->cmd, 1, &color, 1, &area);
+}
+
+static bool draw(struct renderer *v, struct image *source, VkPipeline pipeline, const float *params, uint32_t count) {
+    if (!v->target || !source || source == v->target) return false;
+    if (source->layout != SAMPLED) {
+        end_pass(v);
+        barrier(v, source, SAMPLED);
+    }
+    start_pass(v);
+    VkRect2D clip = scissor(v);
+    vkCmdSetScissor(v->cmd, 0, 1, &clip);
+    vkCmdBindPipeline(v->cmd, GRAPHICS, pipeline);
+    vkCmdBindDescriptorSets(v->cmd, GRAPHICS, v->layout, 0, 1, &source->set, 0, NULL);
+    vkCmdPushConstants(v->cmd, v->layout, STAGES, 0, sizeof v->params, params);
+    vkCmdDraw(v->cmd, 4, count, 0, 0);
+    return true;
+}
+
+static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint32_t *p, uint32_t bytes) {
+    switch (op) {
+    case 0: {
+        if (bytes != 4 || v->initialized) return false;
+        uint32_t bg = p[0];
+        v->background.color = (VkClearColorValue){{((bg >> 16) & 255) / 255.f,
+            ((bg >> 8) & 255) / 255.f, (bg & 255) / 255.f, 1}};
+        v->initialized = true;
+        return true;
+    }
+    case 9: { // geometry::pack has already compacted this native batch.
+        if (!bytes || bytes > BATCH * STRIDE || bytes % STRIDE || !v->params[0]) return false;
+        VkDeviceSize offset;
+        void *instances = reserve(v, bytes, &offset);
+        if (!instances) return false;
+        memcpy(instances, p, bytes);
+        vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->page->buffer, &offset);
+        return draw(v, v->atlas, v->scene, v->params, bytes / STRIDE);
+    }
+    case 2:
+        if (bytes != 20 || !p[1] || !p[2]) return false;
+        v->params[0] = p[1];
+        v->params[1] = p[2];
+        memcpy(&v->params[2], p + 4, sizeof(float));
+        return true;
+    case 3: {
+        if (bytes != 8 || p[1] > 1 || !v->layers[p[1]]) return false;
+        if (!v->blur && !pipeline(v, true)) return false;
+        struct image *source = v->layers[p[1]];
+        float step[3] = {0};
+        step[p[1]] = 1.f / (p[1] ? source->size.height : source->size.width);
+        return draw(v, source, v->blur, step, 1);
+    }
+    case 4:
+        if (bytes != 8 || !p[0] || !p[1] || p[0] > 2048 || p[1] > 2048) return false;
+        // Uploads predating the initial allocation had no atlas to check against.
+        for (struct page *page = v->uploads; page; page = page->next) {
+            for (uint32_t i = 0; i < page->count; i++) {
+                VkBufferImageCopy *r = &page->copies[i];
+                if (r->imageOffset.x + r->imageExtent.width > p[0] ||
+                    r->imageOffset.y + r->imageExtent.height > p[1]) return false;
+            }
+        }
+        retire(v, &v->atlas);
+        return texture(v, &v->atlas, (VkExtent2D){p[0], p[1]}, true) && uploads(v);
+    case 5:
+        if (bytes == 8 && object <= 2) return target(v, object, p[0], p[1], 0, 0);
+        if (bytes == 16 && !object) return target(v, 0, p[0], p[1], p[2], p[3]);
+        return false;
+    case 6:
+        if (bytes || !v->target) return false;
+        if (object) {
+            if (v->target->memory) return false;
+            retire(v, &v->layers[0]);
+            retire(v, &v->layers[1]);
+        }
+        clear(v);
+        return true;
+    case 7:
+        if (bytes != 16 && bytes != 20) return false;
+        v->clipped = true;
+        v->x = bytes == 20 ? (int32_t)p[4] : 0;
+        v->width = object;
+        v->bottom = (int64_t)(int32_t)p[0] - (int32_t)p[1] - (int32_t)p[2];
+        v->height = (int64_t)(int32_t)p[2] - (int32_t)p[3];
+        if (v->height < 0) v->height = 0;
+        return true;
+    case 8:
+        if (bytes) return false;
+        v->clipped = false;
+        return true;
+    default: return false;
+    }
+}
+
+uint64_t rattle_vk_submit(void *ctx, const uint32_t *commands, uint32_t byte_count) {
+    struct renderer *v = ctx;
+    if (!v || !commands || ((uintptr_t)commands & 3) || byte_count < 28 || !begin(v)) return 0;
+    if (v->recreate) return 1; // Surface status is delivered by present, never as a bad stream.
+    if (v->atlas && !uploads(v)) return 0;
+    commands += 7; // GLES resource names are private to that backend.
+    byte_count -= 28;
+    while (byte_count) {
+        if (byte_count < 12) return 0;
+        uint32_t bytes = commands[2];
+        byte_count -= 12;
+        if (bytes > byte_count || bytes % 4) return 0;
+        if (!command(v, commands[0], commands[1], commands + 3, bytes)) return v->recreate;
+        commands += 3 + bytes / 4;
+        byte_count -= bytes;
+    }
+    return 1;
+}
+
+uint64_t rattle_vk_present(void *ctx) {
+    struct renderer *v = ctx;
+    if (!v) return 0;
+    if (v->recreate) return 2;
+    if (!v->acquired || !uploads(v)) return 0;
+    finish_target(v);
+    struct image *im = &v->windows[v->index];
+    barrier(v, im, PRESENT);
+    struct frame *f = &v->frames[v->slot];
+    VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    VkSubmitInfo submit = {INFO(SUBMIT_INFO), .waitSemaphoreCount = 1, .pWaitSemaphores = &f->available,
+        .pWaitDstStageMask = &wait, .commandBufferCount = 1, .pCommandBuffers = &v->cmd,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &im->ready};
+    if (!OK(vkEndCommandBuffer(v->cmd)) || !OK(vkResetFences(v->device, 1, &f->done)) ||
+        !OK(vkQueueSubmit(v->queue, 1, &submit, f->done))) return 0;
+    VkPresentInfoKHR present = {INFO(PRESENT_INFO_KHR), .waitSemaphoreCount = 1, .pWaitSemaphores = &im->ready,
+        .swapchainCount = 1, .pSwapchains = &v->swapchain, .pImageIndices = &v->index};
+    VkResult result = vkQueuePresentKHR(v->queue, &present);
+    v->acquired = false;
+    v->target = NULL;
+    v->cmd = VK_NULL_HANDLE;
+    v->slot = (v->slot + 1) % FRAMES;
+    // Android can also report suboptimal for a compositor rotation. Reopening
+    // an identically sized swapchain would then request recreation forever.
+    if (result == VK_SUBOPTIMAL_KHR || (result == VK_SUCCESS && v->suboptimal)) {
+        VkSurfaceCapabilitiesKHR caps;
+        result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(v->gpu, v->surface, &caps);
+        if (result == VK_SUCCESS && caps.currentExtent.width != UINT32_MAX &&
+            (caps.currentExtent.width != v->extent.width || caps.currentExtent.height != v->extent.height)) return 2;
+    }
+    if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_ERROR_SURFACE_LOST_KHR) return 2;
+    return OK(result);
+}

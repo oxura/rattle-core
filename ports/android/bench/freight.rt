@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Stress retained rows, the mask atlas, keyed updates and page transitions.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use ui::controls::{Button, Theme};
+use ui::scene::{Align::*, Cell, Element::*, Material, Style::*, Symbol};
+
+const ROUTES: u32 = 120;
+const CITIES: [&str; 8] = ["Tokyo · 東京", "München", "Oslo", "Delhi · दिल्ली", "Bogotá", "Seoul · 서울", "Zürich", "São Paulo"];
+
+pub struct App {
+    route: u32,
+    loads: [u32; ROUTES as usize],
+}
+
+impl App {
+    fn route_card(&self, ui: &mut Screen<u32>, t: Theme, id: u32) {
+        let load = self.loads[id as usize - 1];
+        let title = ui::Text::<11>::number("Flight ", 1200 + id, "").unwrap();
+        let pct = ui::Text::<4>::number("", load, "%").unwrap();
+        let destination = CITIES[(id as usize - 1) % CITIES.len()];
+        let lines = [Cell(0, Space), Cell(ui.scaled(24), Text(Body, Start, t.ink, title.as_str())),
+            Cell(ui.scaled(24), Text(Note, Start, t.muted, destination)), Cell(6, Space),
+            Cell(4, Progress(load)), Cell(0, Space)];
+        let badge = Material { from: 0xff07554c, to: 0xff208375, radius: 12, shadow: 2 };
+        let mark = [Cell(0, Space), Cell(40, Surface(badge, &Icon(Symbol::Plane, 0xffffffff))), Cell(0, Space)];
+        let cells = [Cell(40, Column(0, &mark)), Cell(0, Column(0, &lines)),
+            Cell(ui.scaled(50), Text(Action, End, t.accent, pct.as_str())), Cell(16, Icon(Symbol::Next, t.muted))];
+        ui.card(100 + id, id, t, ui.scaled(48) + 36, &Row(10, &cells));
+    }
+}
+
+impl Application for App {
+    type Message = u32;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn init() -> Self {
+        let mut loads = [0; ROUTES as usize];
+        for i in 0..ROUTES { loads[i as usize] = (i * 37 + 25) % 101; }
+        Self { route: 0, loads }
+    }
+    fn update(&mut self, event: Event<u32>) -> Reply {
+        match event {
+            Event::Press(id) if id <= ROUTES => { self.route = id; Reply::RENDER }
+            Event::Slide(_, load) if self.route != 0 => {
+                self.loads[self.route as usize - 1] = load;
+                Reply::PATCH
+            }
+            _ => Reply::QUIET,
+        }
+    }
+    fn view(&self, ui: &mut Screen<u32>) {
+        let t = ui.theme();
+        if self.route == 0 {
+            ui.themed_page(1, t);
+            ui.panel(1, ui.scaled(56), &Text(Title, Start, t.ink, "Air freight"));
+            for id in 1..=ROUTES { self.route_card(ui, t, id); }
+        } else {
+            if ui.changed_control().is_none() {
+                ui.themed_page(1 + self.route, t);
+                ui.action_button(2, 0, t, Button::Cancel, "All flights");
+                let name = ui::Text::<11>::number("Flight ", 1200 + self.route, "").unwrap();
+                ui.panel(3, ui.scaled(62), &Text(Title, Center, t.ink, name.as_str()));
+                let city = CITIES[(self.route as usize - 1) % CITIES.len()];
+                ui.panel(4, ui.scaled(32), &Text(Body, Center, t.muted, city));
+            }
+            let load = self.loads[self.route as usize - 1];
+            let pct = ui::Text::<4>::number("", load, "%").unwrap();
+            ui.panel(5, ui.scaled(88), &Text(Amount, Center, t.ink, pct.as_str()));
+            ui.slider(6, self.route, t, "Cargo load", load, 100);
+        }
+    }
+    fn save(&self, out: &mut Writer) {
+        out.word(self.route);
+        for &load in &self.loads { out.byte(load as u8); }
+    }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let route = input.word()?;
+        if route > ROUTES { return None; }
+        let mut loads = [0; ROUTES as usize];
+        for load in &mut loads {
+            *load = input.byte()? as u32;
+            if *load > 100 { return None; }
+        }
+        Some(Self { route, loads })
+    }
+}

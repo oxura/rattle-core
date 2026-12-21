@@ -2,7 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 precision highp float;
 uniform sampler2D source;
+#ifdef VULKAN
+layout(push_constant) uniform Blur { vec2 stepUV; };
+#else
 uniform vec2 stepUV;
+#endif
 in vec2 uv;
 out vec4 outColor;
 void main() {

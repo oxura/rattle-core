@@ -2,7 +2,9 @@
 //! Runs on the current EGL thread, separately from the application's mutable UI session.
 #![dialect(Rust)]
 mod egl;
-mod geometry;
+pub mod geometry;
+mod gles;
+pub use gles::Renderer;
 
 const BUFFER: u32 = 0x8892; // GL_ARRAY_BUFFER
 const STREAM: u32 = 0x88e0; // GL_STREAM_DRAW
@@ -140,8 +142,10 @@ unsafe fn command(res: &mut Resources, data: *mut u8, op: u32, object: u32, byte
                 attribute(3, 4, BYTE, 28);
                 attribute(4, 2, FLOAT, 32);
             }
-            1 if bytes <= BATCH * 44 => {
-                let used = geometry::pack(data, bytes);
+            1 | 9 if bytes <= BATCH * 44 => {
+                let used = if op == 1 { geometry::pack(data, bytes) }
+                    else if bytes <= BATCH * STRIDE && bytes % STRIDE == 0 { bytes }
+                    else { return 0; };
                 if used == 0 { return 0; }
                 glBindBuffer(BUFFER, res.vbo);
                 glBufferSubData(BUFFER, 0, used as isize, data);
@@ -193,7 +197,7 @@ unsafe fn command(res: &mut Resources, data: *mut u8, op: u32, object: u32, byte
 
 /// Resources, then [opcode, object, payload bytes] and aligned words per command.
 /// The caller owns the direct buffer for the duration of this call only.
-unsafe fn submit(mut data: *mut u8, mut bytes: u32) -> u64 {
+unsafe fn submit(mut data: *mut u8, mut bytes: u32, mut native: Option<&mut Renderer>) -> u64 {
     let header_size = core::mem::size_of::<Resources>();
     let resources = data as *mut Resources;
     if bytes < header_size as u32 || !resources.is_aligned() { return 0; }
@@ -208,7 +212,14 @@ unsafe fn submit(mut data: *mut u8, mut bytes: u32) -> u64 {
             bytes -= 12;
             if size > bytes || size % 4 != 0 { return 0; }
             data = data.add(12);
-            if command(res, data, *header, *header.add(1), size) == 0 { return 0; }
+            let op = *header;
+            let mut object = *header.add(1);
+            if (op == 2 || op == 3) && let Some(renderer) = &mut native {
+                let args = core::slice::from_raw_parts_mut(data as *mut u32, size as usize / 4);
+                let Some(program) = renderer.bind(op, args) else { return 0; };
+                object = program;
+            }
+            if command(res, data, op, object, size) == 0 { return 0; }
             data = data.add(size as usize);
             bytes -= size;
         }
@@ -219,7 +230,7 @@ unsafe fn submit(mut data: *mut u8, mut bytes: u32) -> u64 {
 pub unsafe fn rattle_entry(data: *mut u8, op: u64, _object: u32, bytes: u32) -> u64 {
     unsafe {
         match op {
-            1 => submit(data, bytes),
+            1 => submit(data, bytes, None),
             10 => (*(data as *mut egl::Window)).open() as u64,
             11 => (*(data as *mut egl::Window)).present(),
             12 => { (*(data as *mut egl::Window)).close(); 1 }

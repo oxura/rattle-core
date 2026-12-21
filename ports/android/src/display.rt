@@ -1,51 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Native scene recorder. Both Android hosts target the same GPU command
-//! interpreter and use the same 44-byte geometry records and GLES shaders.
+//! Native scene recorder. Pack the same instances for GLES and Vulkan;
+//! the build selects the scene_gpu implementation.
 use crate::Host;
 use crate::frame::{Page, Row, record, word};
 
 unsafe extern "C" {
     fn rattle_assets(h: *const Host) -> *mut u8;
     fn rattle_mask(h: *const Host, text: *const u8, length: u32, style: u32, width: i32) -> u64;
-    fn rattle_upload(h: *const Host, texture: u32, x: i32, y: i32) -> i32;
-    fn AAssetManager_open(manager: *mut u8, name: *const u8, mode: i32) -> *mut u8;
-    fn AAsset_getBuffer(asset: *mut u8) -> *const u8;
-    fn AAsset_getLength64(asset: *mut u8) -> i64;
-    fn AAsset_close(asset: *mut u8);
-    fn glCreateShader(kind: u32) -> u32;
-    fn glShaderSource(id: u32, count: i32, strings: *const *const u8, lengths: *const i32);
-    fn glCompileShader(id: u32);
-    fn glGetShaderiv(id: u32, what: u32, value: *mut i32);
-    fn glDeleteShader(id: u32);
-    fn glCreateProgram() -> u32;
-    fn glAttachShader(id: u32, shader: u32);
-    fn glLinkProgram(id: u32);
-    fn glGetProgramiv(id: u32, what: u32, value: *mut i32);
-    fn glGetUniformLocation(id: u32, name: *const u8) -> i32;
-}
-
-fn program(h: &Host, vert: &[u8], frag: &[u8]) -> Option<u32> {
-    unsafe {
-        let id = glCreateProgram();
-        let mut ok = 0;
-        for (kind, file) in [(0x8b31, vert), (0x8b30, frag)] {
-            let asset = AAssetManager_open(rattle_assets(h), file.as_ptr(), 3);
-            if asset.is_null() { return None; }
-            let text = AAsset_getBuffer(asset);
-            let len = AAsset_getLength64(asset) as i32;
-            let shader = glCreateShader(kind);
-            if !text.is_null() { glShaderSource(shader, 1, &text, &len); }
-            AAsset_close(asset);
-            glCompileShader(shader);
-            glGetShaderiv(shader, 0x8b81, &mut ok);
-            if ok == 0 { return None; }
-            glAttachShader(id, shader);
-            glDeleteShader(shader);
-        }
-        glLinkProgram(id);
-        glGetProgramiv(id, 0x8b82, &mut ok);
-        if ok == 0 { None } else { Some(id) }
-    }
+    fn rattle_upload(h: *const Host, texture: u64, x: i32, y: i32) -> i32;
 }
 
 struct Mask {
@@ -56,8 +18,7 @@ const HEADER: usize = 7;
 const BATCH: usize = 128;
 
 pub struct Display {
-    handles: [*mut u8; 4],
-    program: u32, viewport: u32, shift: u32, blur: u32, step: u32,
+    renderer: scene_gpu::Renderer,
     commands: Vec<u32>, start: usize, basis: [u32; 11], need_basis: bool,
     masks: Vec<Mask>, keys: Vec<u8>, digits: [u16; 60],
     generation: u32, skyline: [u16; 64], width: i32, height: i32,
@@ -66,47 +27,37 @@ pub struct Display {
 
 impl Display {
     pub fn new() -> Self {
-        Self { handles: [core::ptr::null_mut(); 4], program: 0, viewport: 0, shift: 0, blur: 0, step: 0,
+        Self { renderer: scene_gpu::Renderer::new(),
             commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, basis: [0; 11], need_basis: true,
             masks: Vec::new(), keys: Vec::new(), digits: [0; 60],
             generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, direction: 1.0 }
     }
-    fn egl(&mut self, op: u64) -> u64 {
-        unsafe { scene_gpu::rattle_entry(self.handles.as_mut_ptr() as *mut u8, op, 0, 0) }
-    }
-    pub fn live(&self) -> bool { self.program != 0 && !self.handles[3].is_null() }
+    pub fn live(&self) -> bool { self.renderer.live() }
     pub fn detach(&mut self) {
         // Release the window and its buffers now. Only keep a clean,
         // reusable context: never retain a transition or unsubmitted frame.
-        if !self.live() || self.transition.is_some() || self.commands.len() != HEADER || self.egl(13) == 0 {
+        if !self.live() || self.transition.is_some() || self.commands.len() != HEADER || !self.renderer.detach() {
             self.close();
         }
     }
     pub fn close(&mut self) {
-        if !self.handles[1].is_null() { self.egl(12); }
-        self.handles = [core::ptr::null_mut(); 4];
-        self.program = 0;
-        self.blur = 0;
+        self.renderer.close();
         self.transition = None;
         self.start = 0;
+        self.need_basis = true;
         self.commands.clear();
         self.masks = Vec::new();
         self.keys = Vec::new();
     }
     pub fn open(&mut self, h: &Host) -> Option<()> {
-        if self.program != 0 {
-            self.handles[0] = h.window;
-            if self.width == h.width.clamp(512, 2048) && self.egl(10) != 0 { return Some(()); }
-            // Lost context or different atlas dimensions.
+        let host = h as *const Host as *const u8;
+        let assets = unsafe { rattle_assets(h) };
+        if !self.commands.is_empty() {
+            if self.width == h.width.clamp(512, 2048)
+                && unsafe { self.renderer.open(host, h.window, assets) }.is_some() { return Some(()); }
             self.close();
         }
-        self.handles[0] = h.window;
-        if self.egl(10) == 0 { return None; }
-        self.program = program(h, b"scene_vert.glsl\0", b"scene_frag.glsl\0")?;
-        unsafe {
-            self.viewport = glGetUniformLocation(self.program, b"viewport\0".as_ptr()) as u32;
-            self.shift = glGetUniformLocation(self.program, b"shift\0".as_ptr()) as u32;
-        }
+        unsafe { self.renderer.open(host, h.window, assets)?; }
         self.commands.extend_from_slice(&[0; HEADER]);
         self.command(0, 0, &[if h.dark != 0 { 0xff101c20 } else { 0xff132e38 }]);
         self.width = h.width.clamp(512, 2048);
@@ -158,16 +109,17 @@ impl Display {
     fn seal(&mut self) {
         if self.start != 0 {
             let size = (self.commands.len() - self.start) * 4;
-            self.commands[self.start - 1] = size as u32;
+            let records = self.commands[self.start..].as_mut_ptr() as *mut u8;
+            let used = unsafe { scene_gpu::geometry::pack(records, size as u32) };
+            self.commands[self.start - 1] = used;
+            self.commands.truncate(self.start + used as usize / 4);
             self.start = 0;
             self.need_basis = true;
         }
     }
     fn flush(&mut self) -> Option<()> {
         self.seal();
-        let size = self.commands.len() as u32 * 4;
-        let p = self.commands.as_mut_slice().as_mut_ptr() as *mut u8;
-        if unsafe { scene_gpu::rattle_entry(p, 1, 0, size) } == 0 { return None; }
+        if !self.renderer.submit(self.commands.as_mut_slice()) { return None; }
         self.commands.truncate(HEADER);
         Some(())
     }
@@ -212,7 +164,8 @@ impl Display {
             } else { self.reset_masks(); }
             self.place(w, rows)?
         };
-        if unsafe { rattle_upload(h, self.commands[0], x, y) } == 0 { return None; }
+        let texture = self.renderer.texture(self.commands[0]);
+        if unsafe { rattle_upload(h, texture, x, y) } == 0 { return None; }
         let xy = (x + 1) as u32 | (((y + 1) as u32) << 16);
         let index = self.masks.len();
         let offset = self.keys.len();
@@ -283,7 +236,7 @@ impl Display {
         let extra = if self.need_basis && kind != 0 { 22 } else { 11 };
         if self.start != 0 && self.commands.len() - self.start + extra > BATCH * 11 { self.flush()?; }
         if self.start == 0 {
-            self.command(1, 0, &[]);
+            self.command(9, 0, &[]);
             self.start = self.commands.len();
         }
         if self.need_basis && kind != 0 {
@@ -304,9 +257,8 @@ impl Display {
         self.need_basis = true;
         content / width as f32
     }
-    fn item(&mut self, h: &Host, r: &Row, y: i32, selected: bool) -> Option<()> {
+    fn item(&mut self, h: &Host, r: &Row, mut data: &[u8], y: i32, selected: bool) -> Option<()> {
         let scale = self.row(h, y, r.column, r.columns, r.width, r.height);
-        let mut data = r.parts.as_slice();
         let mut inverse = false;
         while !data.is_empty() {
             let (op, xy, size, p) = record(&mut data)?;
@@ -356,7 +308,7 @@ impl Display {
     fn page(&mut self, h: &Host, p: &Page, selected: u32, shift: f32, pull: i32) -> Option<()> {
         let w = h.width as f32;
         let height = h.height as f32;
-        self.command(2, self.program, &[self.viewport, h.width as u32, h.height as u32, self.shift, shift.to_bits()]);
+        self.command(2, 0, &[0, h.width as u32, h.height as u32, 0, shift.to_bits()]);
         let origin = p.origin(h) + pull;
         let view = p.view(h);
         if p.layer != 35 {
@@ -382,7 +334,7 @@ impl Display {
                 if row.bottom <= p.scroll || row.top >= p.scroll + view { continue; }
                 origin + row.top - p.scroll
             };
-            self.item(h, row, top, selected == row.key)?;
+            self.item(h, row, p.parts(row), top, selected == row.key)?;
         }
         let mut start = 0;
         for (i, &end) in p.labels.iter().enumerate() {
@@ -397,16 +349,12 @@ impl Display {
         Some(())
     }
     pub fn capture(&mut self, h: &Host, previous: &Page) -> Option<()> {
-        if self.blur == 0 {
-            self.blur = program(h, b"blur_vert.glsl\0", b"blur_frag.glsl\0")?;
-            self.step = unsafe { glGetUniformLocation(self.blur, b"stepUV\0".as_ptr()) as u32 };
-        }
         let size = [h.width as u32, h.height as u32];
         self.command(5, 1, &size);
         self.command(6, 0, &[]);
         self.page(h, previous, 0, 0.0, 0)?;
         self.command(5, 2, &size);
-        self.command(3, self.blur, &[self.step, 0]);
+        self.command(3, 0, &[0, 0]);
         self.direction = if previous.back.is_some() { -1.0 } else { 1.0 };
         self.transition = Some(h.now);
         Some(())
@@ -421,14 +369,14 @@ impl Display {
                 let left = 1.0 - time.max(0) as f32 / 220.0;
                 shift = self.direction * h.width as f32 * left * left * left;
                 self.command(6, 0, &[]);
-                self.command(3, self.blur, &[self.step, 1]);
+                self.command(3, 0, &[0, 1]);
             } else { self.transition = None; }
         }
         if self.transition.is_none() { self.command(6, 1, &[]); }
         self.page(h, page, if modal.is_some() { 0 } else { selected }, shift, 0)?;
         if let Some(top) = modal { self.page(h, top, selected, 0.0, pull)?; }
         self.flush()?;
-        Some(self.egl(11))
+        Some(self.renderer.present())
     }
     pub fn animating(&self) -> bool { self.transition.is_some() }
 }

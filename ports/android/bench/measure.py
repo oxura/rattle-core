@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Compare Level apps and parcel catalogs on a dedicated Android test device."""
 import argparse
+import csv
+import io
 import json
 import re
 import shlex
 import statistics
 import struct
 import subprocess
+import tempfile
 import xml.etree.ElementTree as ET
 
 
@@ -116,6 +119,61 @@ def slider(high=False):
     return x, 2*center - x, y, center, button[len(button) // 2]
 
 
+def power_rails(rows, start, end):
+    # ODPM reports cumulative microjoules since boot. Only use samples
+    # inside the gesture; never extrapolate across a reset or a long gap.
+    rails = {}
+    for track, name, ts, energy in rows:
+        if start <= int(ts) <= end:
+            rails.setdefault((track, name), []).append((int(ts), float(energy)))
+    result = []
+    for (_, name), data in rails.items():
+        span = data[-1][0] - data[0][0]
+        if span < (end - start) * 0.8:
+            continue
+        if any(not 0 < t1 - t0 <= 750_000_000 or e1 < e0
+               for (t0, e0), (t1, e1) in zip(data, data[1:])):
+            continue
+        delta = data[-1][1] - data[0][1]
+        result.append(dict(rail=name, span_ms=round(span / 1e6, 2),
+                           energy_uj=delta, mean_mw=round(delta * 1e6 / span, 2)))
+    return result
+
+
+def sweep(component, down, move_to, y):
+    config = b'''buffers { size_kb: 2048 fill_policy: DISCARD }
+duration_ms: 7000
+data_sources { config { name: "android.power" android_power_config {
+  battery_poll_ms: 250 collect_power_rails: true
+} } }
+'''
+    # Stream to the host. No trace left on the device, no trace upload.
+    with tempfile.NamedTemporaryFile() as trace:
+        with subprocess.Popen(['adb', '-s', args.serial, 'shell', '-T', 'perfetto --txt -c - -o -'],
+                              stdin=subprocess.PIPE, stdout=trace) as proc:
+            proc.stdin.write(config)
+            proc.stdin.close()
+            stamps = shell('CLASSPATH=/data/local/tmp/pulse.jar app_process /system/bin Pulse '
+                           f'{down} {move_to} {y} sweep')
+            start, end, moves = map(int, stamps.split())
+            if proc.wait(timeout=12) or moves != 250 or not 4_900_000_000 <= end - start <= 5_500_000_000:
+                raise RuntimeError('incomplete Perfetto trace or sweep; rebuild pulse.jar and check device load')
+        if component == NATIVE:
+            slider(high=True)
+        elif not any(re.fullmatch(r'7\d%', node) for node in controls()):
+            raise RuntimeError('slider did not reach the requested position')
+        sql = """SELECT t.id, t.name, c.ts, c.value
+                 FROM counter c JOIN counter_track t ON c.track_id = t.id
+                 WHERE t.type = 'power_rails' ORDER BY t.id, c.ts"""
+        raw = subprocess.check_output([args.power, 'query', '--format', 'csv', trace.name, sql],
+                                      text=True, timeout=30)
+    rows = csv.reader(io.StringIO(raw))
+    next(rows, None)
+    rails = power_rails(rows, start, end)
+    return dict(moves=moves, duration_ms=round((end - start) / 1e6, 2),
+                status='measured' if rails else 'unavailable', device_rails=rails)
+
+
 def measure(component):
     pkg = component.split('/')[0]
     out = shell(f'am force-stop {pkg}; cat /proc/uptime; am start -W -n {component}')
@@ -181,6 +239,8 @@ def measure(component):
             raise RuntimeError(f'{pkg}: unexpected slider value')
         if '25%' not in tap(nodes, 'Reset'):
             raise RuntimeError(f'{pkg}: reset failed')
+    if args.power:
+        print(json.dumps({'activity': component, 'power': sweep(component, down, move_to, y)}), flush=True)
     return dict(period_ns=period, activity_ms=int(re.search(r'TotalTime: (\d+)', out)[1]),
                 first_surface_ms=round(initial[0] / 1e6 - start * 1000), pss_kib=pss,
                 move_present_ms=round((frames[0] - move) / 1e6, 2))
@@ -192,11 +252,14 @@ if __name__ == '__main__':
     parser.add_argument('--runs', type=int, default=5)
     parser.add_argument('--native', action='store_true', help='include NativeActivity in the Level comparison')
     parser.add_argument('--require-arm64', action='store_true', help='reject emulators, translated and non-arm64 hosts')
+    parser.add_argument('--power', metavar='TRACE_PROCESSOR', help='record device power rails for a separate Level sweep')
     parser.add_argument('--catalog', action='store_true', help='filter 50,000 labels and scroll the results')
     parser.add_argument('--index', action='store_true', help='measure optional index construction, lookup and refinement separately')
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('--runs must be positive')
+    if args.power and (args.catalog or args.index):
+        parser.error('--power is only available for Level')
     apps = CATALOGS[:1] if args.index else CATALOGS if args.catalog else APPS
     if args.native:
         if args.catalog or args.index:

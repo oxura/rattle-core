@@ -15,12 +15,16 @@ pub fn record<'a>(data: &mut &'a [u8]) -> Option<(u8, u32, u32, &'a [u8])> {
     Some((h[0], word(&h[1..]), word(&h[5..]), payload))
 }
 
+// Full frames share a contiguous backing store. Only a patch that outgrows
+// its slot needs independent storage; subsequent patches reuse that buffer.
+enum Parts { Shared(usize, usize), Edited(Vec<u8>) }
+
 pub struct Row {
     pub kind: u8, pub key: u32, pub token: u32, pub checked: bool,
     pub value: u32, pub max: u32,
     pub width: u32, pub height: u32, pub column: u32, pub columns: u32,
     pub top: i32, pub bottom: i32,
-    pub parts: Vec<u8>,
+    parts: Parts,
 }
 
 pub struct Page {
@@ -28,18 +32,29 @@ pub struct Page {
     pub back: Option<usize>, pub bar: i32, pub scroll: i32, pub extent: i32,
     pub padding: i32, pub count: u32, pub step: i32, pub list_top: i32,
     pub first: u32, pub labels: Vec<usize>, pub text: Vec<u8>,
+    commands: Vec<u8>,
 }
 
 impl Page {
     pub fn new() -> Self {
         Self { id: 0, color: 0, layer: 35, rows: Vec::new(), back: None, bar: 0, scroll: 0,
                extent: 0, padding: 0, count: 0, step: 0, list_top: 0, first: 0,
-               labels: Vec::new(), text: Vec::new() }
+               labels: Vec::new(), text: Vec::new(), commands: Vec::new() }
+    }
+
+    pub fn parts<'a>(&'a self, row: &'a Row) -> &'a [u8] {
+        match &row.parts {
+            Parts::Shared(start, end) => &self.commands[*start..*end],
+            Parts::Edited(bytes) => bytes.as_slice(),
+        }
     }
 
     pub fn read(&mut self, data: &mut &[u8], h: &Host, patch: bool) -> Option<()> {
+        let frame = *data;
         let mut index = 0;
         if !patch {
+            self.commands.clear();
+            self.rows.clear();
             let old = self.id;
             self.id = 0;
             self.color = if h.dark != 0 { 0xff101c20 } else { 0xfffafcfb };
@@ -78,9 +93,9 @@ impl Page {
                 if extra.len() < 8 { return None; }
                 (word(extra), word(&extra[4..]))
             } else { (0, 0) };
-            let parts = *data;
+            let start = frame.len() - data.len();
             while matches!(data.first(), Some(26..=32 | 36..=41)) { record(data)?; }
-            let parts = &parts[..parts.len() - data.len()];
+            let end = frame.len() - data.len();
             if patch {
                 index = self.rows.iter().position(|r| r.key == key)?;
                 let old = &self.rows[index];
@@ -93,21 +108,38 @@ impl Page {
                 if kind == 45 { self.bar = h.px(height); }
                 else if self.bar != 0 { return None; }
             }
-            let mut row = Row { kind, key, token, checked: flags >= 128, value, max,
-                width: size & 65535, height, column, columns, top: 0, bottom: 0, parts: Vec::new() };
-            if index < self.rows.len() {
-                core::mem::swap(&mut row.parts, &mut self.rows[index].parts);
-                row.parts.clear();
-                row.parts.extend_from_slice(parts);
-                self.rows[index] = row;
+            let storage = if !patch {
+                Parts::Shared(start, end)
             } else {
-                row.parts.extend_from_slice(parts);
-                self.rows.push(row);
-            }
+                let parts = &frame[start..end];
+                match &mut self.rows[index].parts {
+                    Parts::Shared(start, end) if parts.len() <= *end - *start => {
+                        let stop = *start + parts.len();
+                        self.commands[*start..stop].copy_from_slice(parts);
+                        Parts::Shared(*start, stop)
+                    }
+                    old => {
+                        let mut bytes = Vec::new();
+                        if let Parts::Edited(previous) = old {
+                            core::mem::swap(previous, &mut bytes);
+                            bytes.clear();
+                        }
+                        bytes.extend_from_slice(parts);
+                        Parts::Edited(bytes)
+                    }
+                }
+            };
+            let row = Row { kind, key, token, checked: flags >= 128, value, max,
+                width: size & 65535, height, column, columns, top: 0, bottom: 0, parts: storage };
+            if patch { self.rows[index] = row; } else { self.rows.push(row); }
             index += 1;
         }
-        if !patch { self.rows.truncate(index); }
         if self.layer != 35 && (self.back.is_none() || self.bar != 0) { return None; }
+        if !patch {
+            // The model reuses scratch on its next call. Retain just this
+            // page, not the following modal, in one contiguous copy.
+            self.commands.extend_from_slice(&frame[..frame.len() - data.len()]);
+        }
         let mut y = self.padding;
         let mut col = 0;
         for row in &mut self.rows {

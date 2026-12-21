@@ -8,7 +8,16 @@
  //! Fast single-pass ARM64 instruction buffer with O(1) labels, link-time fixups, and memory helpers.
  
  use crate::arm64::*;
-@@ -95,6 +96,11 @@
+@@ -65,6 +66,8 @@
+ #[derive(Clone, Copy)]
+ enum BranchKind {
+     B,
++    // Unconditional transfer between MIR statements; only homes survive.
++    Exit,
+     Cond(Cond),
+     Cbz(u32),
+     Cbnz(u32),
+@@ -95,6 +98,11 @@
      after_label: usize,
      // Frame addresses materialized by the emitter may be used indirectly.
      escaped: Vec<u64>,
@@ -20,7 +29,7 @@
      variable_sp: bool,
  }
  
-@@ -109,6 +115,8 @@
+@@ -109,6 +117,8 @@
              frame: 0,
              after_label: 0,
              escaped: Vec::new(),
@@ -29,7 +38,41 @@
              variable_sp: false,
          }
      }
-@@ -326,6 +334,40 @@
+@@ -144,6 +154,12 @@
+         });
+     }
+ 
++    pub fn exit(&mut self, label: usize) {
++        let word_idx = self.words.len();
++        self.words.push(NOP);
++        self.patches.push(BranchPatch { word_idx, label, kind: BranchKind::Exit });
++    }
++
+     pub fn b_cond(&mut self, cond: Cond, label: usize) {
+         let word_idx = self.words.len();
+         self.words.push(NOP);
+@@ -199,7 +215,7 @@
+                 if let Some(Some(target_idx)) = self.labels.get(patch.label).copied() {
+                     let delta_words = (target_idx as i64).wrapping_sub(patch.word_idx as i64);
+                     let encoded = match patch.kind {
+-                        BranchKind::B => b_rel(delta_words),
++                        BranchKind::B | BranchKind::Exit => b_rel(delta_words),
+                         BranchKind::Cond(c) => b_cond(c, delta_words),
+                         BranchKind::Cbz(rt) => cbz(rt, delta_words),
+                         BranchKind::Cbnz(rt) => cbnz(rt, delta_words),
+@@ -223,8 +239,9 @@
+         let c1 = ((val >> 16) & 0xFFFF) as u32;
+         let c2 = ((val >> 32) & 0xFFFF) as u32;
+         let c3 = ((val >> 48) & 0xFFFF) as u32;
+-        if val == u64::MAX {
+-            self.emit(movn(rd, 0, 0));
++        // One MOVN suffices when only the low halfword differs from all ones.
++        if val >= u64::MAX - 65535 {
++            self.emit(movn(rd, !val as u32, 0));
+             return;
+         }
+         // Start with the first nonzero halfword. Values like 1.0 use one MOVZ.
+@@ -326,6 +343,40 @@
                  self.variable_sp = true;
              }
          }
@@ -70,7 +113,7 @@
          if n == 0 {
              if rd != rn {
                  self.emit(mov_sp(rd, rn));
-@@ -409,7 +451,7 @@
+@@ -409,7 +460,7 @@
              self.add_const(X15, base, off as u64);
              self.emit(ldr_uoff(w, rt, X15, 0));
          } else {
@@ -79,7 +122,7 @@
              self.emit(ldr_uoff(w, rt, X15, 0));
          }
      }
-@@ -430,16 +472,16 @@
+@@ -430,16 +481,16 @@
              self.add_const(X15, base, off as u64);
              self.emit(str_uoff(w, rt, X15, 0));
          } else {
@@ -99,7 +142,7 @@
              return;
          }
          if size <= 64 {
-@@ -478,39 +520,66 @@
+@@ -478,39 +529,66 @@
          } else {
              self.sub_const(X11, src_reg, (0i64.wrapping_sub(src_off)) as u64);
          }
@@ -181,7 +224,7 @@
      pub fn emit_memmove(&mut self, dst: u32, src: u32, count: u32) {
          let l_down = self.new_label();
          let l_down_loop = self.new_label();
-@@ -525,53 +594,74 @@
+@@ -525,53 +603,74 @@
          self.bind(l_down);
          self.emit(add_reg(dst, dst, count));
          self.emit(add_reg(src, src, count));
@@ -290,26 +333,40 @@
          self.emit(ldr_uoff(Width::B8, X9, a, 0));
 --- a/rattle/compiler/backend/arm64/src/buf/promote.rt
 +++ b/rattle/compiler/backend/arm64/src/buf/promote.rt
-@@ -1,10 +1,17 @@
+@@ -1,9 +1,18 @@
  // SPDX-License-Identifier: Apache-2.0
  
-+// Modified by rattle-lsp contributors: promote direct accesses through X15 too.
++// Modified by rattle-lsp contributors: include deep homes and loop-carried values.
  // Keep frequently used, non-addressed frame locations in registers. This works
  // on the emitter's own instructions before local and image relocations are set.
  use crate::arm64::*;
- use super::CodeBuf;
- 
-+// Keep this list shared with the copy pass's liveness boundary.
-+const LOCAL: [u32; 5] = [X17, X8, X6, X7, X16];
+-use super::CodeBuf;
++use super::{CodeBuf, FixupKind};
++
++// Keep this list shared with the copy pass's liveness boundary. The
++// prologue already saves LR; the epilogue reloads it immediately before RET.
++const LOCAL: [u32; 9] = [X17, X8, X6, X7, X16, X13, X14, X15, LR];
++const REGISTERS: usize = LOCAL.len() + 7;
 +pub(super) fn local_mask() -> u32 {
 +    LOCAL.iter().fold(0, |mask, &reg| mask | (1u32 << reg))
 +}
-+
+ 
  #[derive(Clone, Copy)]
  struct Slot {
-     owner: usize,
-@@ -23,8 +30,13 @@
-            first: usize::MAX, last: 0, reads: 0, local: true, reg: 0 }
+@@ -14,17 +23,24 @@
+     first: usize,
+     last: usize,
+     reads: usize,
++    cost: usize,
+     local: bool,
++    partial: bool,
+     reg: u32,
+ }
+ 
+ fn empty() -> Slot {
+     Slot { owner: 0, escapes: false, ineligible: false, width: 0,
+-           first: usize::MAX, last: 0, reads: 0, local: true, reg: 0 }
++           first: usize::MAX, last: 0, reads: 0, cost: 0, local: true, partial: false, reg: 0 }
  }
  
 -/// Only decode the two addressing modes emitted directly by load_at/store_at.
@@ -324,7 +381,7 @@
      let base = (word >> 5) & 31;
      let width = word >> 30;
      let depth = if base == FP && (word & 0x3fA0_0c00) == 0x3800_0000 {
-@@ -32,11 +44,11 @@
+@@ -32,11 +48,11 @@
          if raw < 256 { return None; }
          512u64.wrapping_sub(raw)
      } else if base == SP && (word & 0x3f80_0000) == 0x3900_0000 {
@@ -338,53 +395,119 @@
  }
  
  fn index(depth: u64) -> usize {
-@@ -87,6 +99,7 @@
+@@ -69,16 +85,26 @@
+     slots
+ }
+ 
+-/// A fresh value defined in a loop need not occupy a register on the
+-/// back edge. Only allow this if no jump can enter the interval after
+-/// its defining store without passing through that store.
+-fn reenters(s: Slot, incoming: &[(usize, usize)]) -> bool {
++// A back edge into a live interval extends it up to that branch, not
++// necessarily to the end of an enclosing loop. Edges are in destination
++// order, so newly covered targets are visited by the same scan.
++fn extend(s: &mut Slot, loops: &[(usize, usize)], incoming: &[(usize, usize)]) {
+     let first = incoming.partition_point(|edge| edge.0 <= s.first);
+     for &(dest, source) in incoming.iter().skip(first) {
+         if dest > s.last { break; }
+-        if source < s.first || source > s.last { return true; }
++        if source < s.first {
++            // A forward jump can bypass the defining store. Conservatively
++            // retain the value throughout all overlapping loops.
++            for &(a, b) in loops {
++                if a <= s.last && s.first <= b {
++                    s.first = s.first.min(a);
++                    s.last = s.last.max(b);
++                }
++            }
++            break;
++        }
++        s.last = s.last.max(source);
+     }
+-    false
+ }
+ 
+ #[partial]
+@@ -86,7 +112,8 @@
+     slots: &mut [Slot],
      loops: &[(usize, usize)],
      incoming: &[(usize, usize)],
-     wide: bool,
-+    spare_ip: bool,
+-    wide: bool,
++    barriers: &[usize],
++    reserved: u32,
  ) -> u32 {
      let mut order: Vec<(usize, usize)> = Vec::new();
      for i in 0..slots.len() {
-@@ -103,7 +116,8 @@
+@@ -101,34 +128,30 @@
+             }
+             continue;
          }
-         // A jump that bypasses the first store might need a value left by
-         // an earlier iteration. Keep that register through the entire loop.
+-        // A jump that bypasses the first store might need a value left by
+-        // an earlier iteration. Keep that register through the entire loop.
 -        if !s.local && !loops.is_empty() && reenters(s, incoming) {
-+        if !loops.is_empty() && reenters(s, incoming) {
-+            s.local = false;
-             for &(a, b) in loops {
-                 if a <= s.last && s.first <= b {
-                     s.first = s.first.min(a);
-@@ -115,9 +129,9 @@
+-            for &(a, b) in loops {
+-                if a <= s.last && s.first <= b {
+-                    s.first = s.first.min(a);
+-                    s.last = s.last.max(b);
+-                }
+-            }
+-        }
++        // Extend the interval before checking for clobbers. A call after
++        // the last textual use may still precede the next iteration's read.
++        if !loops.is_empty() { extend(&mut s, loops, incoming); }
++        let first = barriers.partition_point(|&pc| pc < s.first);
++        s.local = !barriers.get(first).is_some_and(|&pc| pc <= s.last);
+         order.push((s.first, i));
          if let Some(slot) = slots.get_mut(i) { *slot = s; }
      }
      order.sort_unstable_by_key(|v| v.0);
 -    let mut live = [0usize; 11];
 -    let mut occupied = [0usize; 11];
 -    let mut quality = [0usize; 11];
-+    let mut live = [0usize; 12];
-+    let mut occupied = [0usize; 12];
-+    let mut quality = [0usize; 12];
++    let mut live = [0usize; REGISTERS];
++    let mut occupied = [0usize; REGISTERS];
++    let mut quality = [0usize; REGISTERS];
      let mut used = 0;
      for &(start, i) in &order {
          let Some(slot) = slots.get(i).copied() else { continue; };
-@@ -125,10 +139,10 @@
-         let value = slot.reads.wrapping_add(1).wrapping_mul(4096).checked_div(span).unwrap_or(0);
+-        let span = slot.last.wrapping_sub(start).max(6);
+-        let value = slot.reads.wrapping_add(1).wrapping_mul(4096).checked_div(span).unwrap_or(0);
++        // Charge short-lived scratch candidates for register pressure. A
++        // value spanning a call competes for just the seven saved registers;
++        // rank those by accesses, not by the size of the intervening code.
++        let penalty = if slot.local { slot.last.wrapping_sub(start).ilog2() as usize } else { 0 };
++        let value = slot.cost.wrapping_mul(256) / (2 + penalty);
          let mut low = value;
          let mut best = None;
 -        for n in 0usize..11 {
 -            // X17 and X8 are free within a straight-line section. X6 and X7
 -            // are also free if the function never generates a wide operation.
 -            if n < 4 && (!slot.local || (wide && n >= 2)) { continue; }
-+        for n in 0usize..12 {
-+            // Only use IP0 across call-free intervals if the emitter doesn't
-+            // need it for an indirect call, import or long branch.
-+            if n < 5 && (!slot.local || (wide && (n == 2 || n == 3)) || (n == 4 && !spare_ip)) { continue; }
++        for n in 0usize..REGISTERS {
++            if let Some(&r) = LOCAL.get(n) && (!slot.local || reserved & (1u32 << r) != 0) { continue; }
              if let Some(&until) = live.get(n) {
                  if until <= start {
                      best = Some(n);
-@@ -151,15 +165,9 @@
+@@ -145,21 +168,27 @@
+             if let (Some(until), Some(owner), Some(score)) =
+                 (live.get_mut(n), occupied.get_mut(n), quality.get_mut(n)) {
+                 if *until > start {
+-                    if let Some(prior) = slots.get_mut(*owner) { prior.reg = 0; }
++                    if let Some(prior) = slots.get_mut(*owner) {
++                        // Don't undo a completed loop's allocation because a
++                        // later loop needs its register. No back edge crosses
++                        // a joined loop's end. Write through in the prefix so
++                        // even exits skipping the join see up-to-date memory.
++                        let completed = loops.partition_point(|&(_, end)| end < start);
++                        if let Some(&(_, end)) = loops.get(completed.wrapping_sub(1)) && prior.first < end {
++                            prior.partial = true;
++                            prior.last = end;
++                        } else {
++                            prior.reg = 0;
++                        }
++                    }
+                 }
+                 *until = slot.last.wrapping_add(1);
                  *owner = i;
                  *score = value;
                  if let Some(here) = slots.get_mut(i) {
@@ -395,14 +518,14 @@
 -                        3 => X7,
 -                        _ => X19.wrapping_add((n as u32).wrapping_sub(4)),
 -                    };
-+                    here.reg = LOCAL.get(n).copied().unwrap_or_else(|| X19.wrapping_add((n as u32).wrapping_sub(5)));
++                    here.reg = LOCAL.get(n).copied().unwrap_or_else(|| X19.wrapping_add(n.wrapping_sub(LOCAL.len()) as u32));
                  }
 -                used = used.max((n as u32).saturating_sub(3));
-+                used = used.max((n as u32).saturating_sub(4));
++                used = used.max(n.wrapping_add(1).saturating_sub(LOCAL.len()) as u32);
              }
          }
      }
-@@ -188,19 +196,17 @@
+@@ -188,19 +217,14 @@
  
  impl CodeBuf {
      #[partial]
@@ -412,51 +535,78 @@
 +        let mut ends = Vec::new();
 +        if self.variable_sp || self.frame > 32768 || ranges.is_empty() { return ends; }
          let mut slots = slots_of(self.frame, ranges, &self.escaped);
-         let mut split = vec![false; self.words.len().wrapping_add(1)];
+-        let mut split = vec![false; self.words.len().wrapping_add(1)];
          let mut loops: Vec<(usize, usize)> = Vec::new();
 -        for label in &self.labels {
 -            if let Some(pos) = label {
 -                if let Some(flag) = split.get_mut(*pos) { *flag = true; }
 -            }
 -        }
-+        // A local branch doesn't clobber caller-saved registers. Only
-+        // calls and explicit scratch uses do. Extend re-entered lifetimes
-+        // across the whole loop before assigning them a saved register.
          let mut incoming = Vec::new();
++        let mut nesting = vec![0i32; self.words.len()];
          for edge in &self.patches {
 -            if let Some(flag) = split.get_mut(edge.word_idx.wrapping_add(1)) { *flag = true; }
              if let Some(Some(dest)) = self.labels.get(edge.label) {
                  incoming.push((*dest, edge.word_idx));
                  if *dest < edge.word_idx {
-@@ -212,14 +218,17 @@
-             if let Some(flag) = split.get_mut(fix.word_idx.wrapping_add(1)) { *flag = true; }
+@@ -208,18 +232,34 @@
+                 }
+             }
          }
-         let mut wide = false;
-+        let mut spare_ip = self.short_branches;
-         let mut block = entry;
+-        for fix in &self.fixups {
+-            if let Some(flag) = split.get_mut(fix.word_idx.wrapping_add(1)) { *flag = true; }
++        // Multiple continue statements can share a loop header.
++        for &(start, end) in loops.iter().rev() {
++            if let Some(n) = nesting.get_mut(start) && *n == 0 {
++                *n = 1;
++                if let Some(n) = nesting.get_mut(end) { *n -= 1; }
++            }
+         }
+-        let mut wide = false;
+-        let mut block = entry;
++        let mut barriers = Vec::new();
++        let mut direct = self.fixups.iter()
++            .filter(|fix| matches!(fix.kind, FixupKind::Branch { link: true })).peekable();
++        let mut level = 0i32;
++        let mut reserved = if self.short_branches { 0 } else { 1u32 << X16 };
 +        let mut far = 0;
          for (pc, &word) in self.words.iter().enumerate() {
-             if *split.get(pc).unwrap_or(&false) { block = pc; }
-             if word == blr(X16) || word == RET || (word & 31) == RES_REG {
-                 block = pc.wrapping_add(1);
-             }
-             if (word & 31) == X6 || (word & 31) == X7 { wide = true; }
+-            if *split.get(pc).unwrap_or(&false) { block = pc; }
+-            if word == blr(X16) || word == RET || (word & 31) == RES_REG {
+-                block = pc.wrapping_add(1);
+-            }
+-            if (word & 31) == X6 || (word & 31) == X7 { wide = true; }
 -            if let Some((depth, load, width)) = access(word, self.frame) {
-+            if (word & 31) == X16 || word == blr(X16) || word == br(X16) { spare_ip = false; }
++            level += *nesting.get(pc).unwrap_or(&0);
++            // A call followed immediately by BRK has no returning edge
++            // (e.g. a failed bounds check). Data fixups aren't calls.
++            let call = direct.peek().is_some_and(|fix| fix.word_idx == pc);
++            if call { let _ = direct.next(); }
++            if (word & 31) == RES_REG
++                || ((call || word == blr(X16)) && self.words.get(pc.wrapping_add(1)) != Some(&brk(3))) {
++                barriers.push(pc);
++            }
++            // X8 is occupied at hidden-result setup. For other scratch
++            // registers the emitter writes Rd before use; reserve them for
++            // the whole function, including indirect call setup through BLR.
++            if (word & 31) != RES_REG { reserved |= 1u32 << (word & 31); }
 +            if let Some((depth, load, width, extra)) = access(self, pc, word, &mut far) {
                  if depth & 7 != 0 {
                      // An unaligned store can overlap two adjacent lanes.
                      if let Some(owner) = slots.get(index(depth)).map(|s| s.owner) {
-@@ -236,7 +245,7 @@
+@@ -234,9 +274,9 @@
+                         if load { slot.ineligible = true; }
+                     }
                      if depth & 7 != 0 || width != slot.width { slot.ineligible = true; }
-                     if slot.first < block { slot.local = false; }
+-                    if slot.first < block { slot.local = false; }
++                    slot.cost = slot.cost.wrapping_add(1usize << level.min(3) as u32);
                      if load { slot.reads = slot.reads.wrapping_add(1); }
 -                    slot.last = pc;
 +                    slot.last = pc.wrapping_add(extra);
                  }
              }
          }
-@@ -253,20 +262,40 @@
+@@ -253,22 +293,46 @@
              joined.push((left, b));
          }
          if !joined.is_empty() { incoming.sort_unstable_by_key(|edge| edge.0); }
@@ -468,7 +618,7 @@
 +                if let Some(slot) = slots.get_mut(index(at)) { slot.ineligible = true; }
 +            }
 +        }
-+        let used = assign(&mut slots, &joined, &incoming, wide, spare_ip);
++        let used = assign(&mut slots, &joined, &incoming, &barriers, reserved);
          let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
          let mut out = Vec::with_capacity(self.words.len());
 +        far = 0;
@@ -491,7 +641,7 @@
 -                let rt = word & 31;
 -                if reg != 0 {
 +            if let Some((depth, load, width, extra)) = access(self, pc, word, &mut far) {
-+                if let Some(slot) = slots.get(index(depth)) && slot.reg != 0 {
++                if let Some(slot) = slots.get(index(depth)) && slot.reg != 0 && pc <= slot.last {
 +                    let reg = slot.reg;
 +                    let end = pc.wrapping_add(extra);
 +                    skip_until = end.wrapping_add(1);
@@ -502,8 +652,14 @@
 +                        if slot.local && slot.last == end { ends.push((out.len(), reg)); }
                      } else {
                          out.push(uxt(Width::from_bytes(1u64 << width), reg, rt));
++                        if slot.partial {
++                            skip_until = 0;
++                            out.push(word);
++                        }
                      }
-@@ -278,5 +307,6 @@
+                     continue;
+                 }
+@@ -278,5 +342,6 @@
          now.push(out.len());
          self.reindex(&now);
          self.words = out;
@@ -522,7 +678,33 @@
  mod doubles;
  
  use super::{BranchKind, BranchPatch, CodeBuf};
-@@ -45,6 +46,11 @@
+@@ -13,6 +14,7 @@
+ const DATA: u32 = 8;
+ const COPY: u32 = 16;
+ const NO_GPR: u32 = 32;
++const ACCUMULATOR: u32 = 64;
+ 
+ fn fields(w: u32) -> u32 {
+     if w & 0xffe0_ffe0 == mov_reg(0, 0) { return DEST | RIGHT | COPY; }
+@@ -31,13 +33,16 @@
+         || w & 0xffe0_0c00 == 0x9a80_0000 || w & 0xffff_0fe0 == 0x9a9f_07e0 {
+         return DEST | LEFT | RIGHT;
+     }
++    // MADD/MSUB use Ra as a third input, including the MUL alias Ra=ZR.
++    if w & 0xffe0_0000 == 0x9b00_0000 { return DEST | LEFT | RIGHT | ACCUMULATOR; }
+     match w & 0xffff_fc00 {
++        0xdac0_1000 | 0xdac0_0000 | 0xdac0_0c00 | 0x5ac0_0800 | 0x5ac0_0400 => return DEST | LEFT,
+         0x9e67_0000 | 0x1e27_0000 => return LEFT,
+         0x9e66_0000 | 0x1e26_0000 => return DEST,
+         _ => {}
+     }
+     match w & 0xffe0_fc00 {
+-        0x9b00_7c00 | 0x9bc0_7c00 | 0x9b40_7c00 | 0x9ac0_0800 | 0x9ac0_0c00
++        0x9bc0_7c00 | 0x9b40_7c00 | 0x9ac0_0800 | 0x9ac0_0c00
+         | 0x9ac0_2000 | 0x9ac0_2400 | 0x9ac0_2800 | 0x9ac0_2c00 => DEST | LEFT | RIGHT,
+         0x1e60_2800 | 0x1e60_3800 | 0x1e60_0800 | 0x1e60_1800 | 0x1e60_2000
+         | 0x1e20_2800 | 0x1e20_3800 | 0x1e20_0800 | 0x1e20_1800 | 0x1e20_2000 => NO_GPR,
+@@ -45,6 +50,11 @@
      }
  }
  
@@ -534,7 +716,23 @@
  #[derive(Clone, Copy)]
  struct Value {
      set: usize,
-@@ -98,9 +104,62 @@
+@@ -67,7 +77,14 @@
+         return known_bits(regs, (w >> 16) & 31, start);
+     }
+     if w & 0xffff_0fe0 == 0x9a9f_07e0 { return 1; }
+-    if w & 0xffff_0000 == 0xd340_0000 { return ((w >> 10) & 63).wrapping_add(1); }
++    if w & 0x9f80_0000 == 0x1100_0000 { return 32; }
++    if w & 0xffff_fc00 == clz(0, 0) { return 7; }
++    if w & 0xffc0_0000 == 0xd340_0000 {
++        // UBFM with immr > imms shifts left by 64 - immr.
++        let r = (w >> 16) & 63;
++        let s = (w >> 10) & 63;
++        return if r <= s { s + 1 - r } else { 64 - r + s + 1 };
++    }
+     if w & 0x3fe0_0c00 == 0x3840_0000 || w & 0x3fc0_0000 == 0x3940_0000 {
+         return 8 << (w >> 30);
+     }
+@@ -98,9 +115,68 @@
      (w & !(31u32 << shift)) | (r << shift)
  }
  
@@ -552,15 +750,21 @@
 +// instruction must consume the address exactly once, never as store data.
 +fn address(add: u32, memory: u32, live: u32) -> Option<u32> {
 +    let temp = (memory >> 5) & 31;
-+    if temp == SP || add & 31 != temp || memory & 31 == temp || live & (1u32 << temp) != 0 {
-+        return None;
-+    }
++    if temp == SP || add & 31 != temp { return None; }
++    // A load into the address register kills it; a store from that
++    // register also needs the address as data and cannot be folded.
++    if memory & 31 == temp {
++        if memory & 0x0040_0000 == 0 { return None; }
++    } else if live & (1u32 << temp) != 0 { return None; }
 +    let size = memory >> 30;
 +    let base = add & (31 << 5);
 +    let offset = (add >> 10) & 4095;
++    let displacement = (memory >> 10) & 4095;
 +    if add & 0xffc0_0000 == add_imm(0, 0, 0) && (offset >> size) << size == offset {
-+        return Some((memory & !(31 << 5)) | base | ((offset >> size) << 10));
++        let total = displacement.wrapping_add(offset >> size);
++        if total < 4096 { return Some((memory & 0xffc0_001f) | base | (total << 10)); }
 +    }
++    if displacement != 0 { return None; }
 +    // In ADD (shifted register) Rn=31 is ZR; the memory base would be SP.
 +    if add & 0xffe0_0000 == add_reg(0, 0, 0) && base != (XZR << 5) {
 +        let shift = offset & 63;
@@ -598,7 +802,7 @@
          let mut regs = [Value { set: 0, source: XZR, discardable: false, bits: 64 }; 32];
          let mut targets = vec![false; self.words.len()];
          for label in &self.labels {
-@@ -110,10 +169,37 @@
+@@ -110,10 +186,37 @@
          }
          let mut start = 1usize;
          let mut doubles = 0usize;
@@ -637,11 +841,12 @@
              if *word & 0xffff_0000 == 0xd340_0000 {
                  let width = ((*word >> 10) & 63).wrapping_add(1);
                  let src = (*word >> 5) & 31;
-@@ -138,7 +224,12 @@
+@@ -138,7 +241,13 @@
              }
              if use_of & LEFT != 0 { *word = operand(*word, 5, &mut regs, start); }
              if use_of & RIGHT != 0 { *word = operand(*word, 16, &mut regs, start); }
 -            if use_of & DATA != 0 { *word = operand(*word, 0, &mut regs, start); }
++            if use_of & ACCUMULATOR != 0 { *word = operand(*word, 10, &mut regs, start); }
 +            if use_of & DATA != 0 {
 +                // Register 31 is ZR in the store data field, but SP in its
 +                // address. Leave the zero materialization live for other users.
@@ -651,7 +856,7 @@
              if rd != XZR && use_of & DEST != 0 {
                  let bits = result_bits(*word, &regs, start);
                  if let Some(value) = regs.get_mut(rd as usize) {
-@@ -150,12 +241,13 @@
+@@ -150,12 +259,13 @@
                      }
                      value.set = stamp;
                      value.source = if copy { (*word >> 16) & 31 } else { XZR };
@@ -666,11 +871,11 @@
          let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
          let mut out = Vec::with_capacity(self.words.len());
          for (pc, &word) in self.words.iter().enumerate() {
-@@ -168,23 +260,102 @@
+@@ -168,23 +278,120 @@
          if doubles >= 2 { self.keep_doubles(); }
      }
  
-+    // A MIR conditional passes only homes to its successors. Preserve every
++    // MIR conditionals and exits pass only homes to successors. Preserve every
 +    // promoted register, including caller-saved ones. Other edges, calls and
 +    // unknown encodings are barriers: assume all GPRs live there.
 +    #[partial]
@@ -678,9 +883,10 @@
 +        let preserved = (u32::MAX << 18) | super::promote::local_mask();
 +        let mut live = u32::MAX;
 +        let mut branches = self.patches.iter_mut().rev().peekable();
++        let mut memory: Option<(usize, u32, u32)> = None;
 +        for i in (0..self.words.len()).rev() {
 +            let Some(mut w) = self.words.get(i).copied() else { continue; };
-+            let mut usage = fields(w);
++            let usage = fields(w);
 +            if branches.peek().is_some_and(|br| br.word_idx == i) && let Some(branch) = branches.next() {
 +                if let Some(prev) = previous(i, targets, remove)
 +                    && let Some(&op) = self.words.get(prev)
@@ -691,7 +897,7 @@
 +                } else {
 +                    live = match branch.kind {
 +                        BranchKind::Test(_) => preserved | (1 << X0),
-+                        BranchKind::Flags(_) => preserved,
++                        BranchKind::Flags(_) | BranchKind::Exit => preserved,
 +                        _ => u32::MAX,
 +                    };
 +                }
@@ -710,27 +916,44 @@
 +                *dest = 0;
 +            }
 +            if !remove.get(i).copied().unwrap_or(true) {
-+                if w & 0x3fbf_fc00 == 0x3900_0000
-+                    && let Some(prev) = previous(i, targets, remove)
-+                    && let Some(&add) = self.words.get(prev)
-+                    && let Some(fused) = address(add, w, live) {
-+                    if let Some(flag) = remove.get_mut(prev) { *flag = true; }
-+                    if let Some(word) = self.words.get_mut(i) { *word = fused; }
-+                    w = fused;
-+                    if w & 0x0020_0000 != 0 { usage |= RIGHT; }
++                // A write-through home and the following store often both
++                // consume the same scratch value. Store from the home so
++                // coalescing can direct the producer there.
++                if usage & COPY != 0 && rd != XZR
++                    && let Some((at, store, after)) = memory && store & 0x0040_0000 == 0 {
++                    let src = (w >> 16) & 31;
++                    if src != XZR && store & 31 == src && (store >> 5) & 31 != src
++                        && after & (1u32 << src) == 0 {
++                        if let Some(word) = self.words.get_mut(at) { *word = (store & !31u32) | rd; }
++                        memory = None;
++                        live = (live & !(1u32 << src)) | bit;
++                    }
 +                }
 +                let erasable = discardable(w, usage) || w & 0xffff_fc00 == 0x9e66_0000;
 +                if rd != XZR && ((erasable && live & bit == 0)
 +                    || (usage & COPY != 0 && Self::coalesce(&mut self.words, i, w, live, targets, remove))) {
 +                    if let Some(flag) = remove.get_mut(i) { *flag = true; }
 +                } else {
++                    // Wait until dead setup moves between ADD and the
++                    // access are gone. The old pair has the same live-in
++                    // registers as the fused memory instruction.
++                    if let Some((at, access, after)) = memory
++                        && let Some(fused) = address(w, access, after) {
++                        if let Some(flag) = remove.get_mut(i) { *flag = true; }
++                        if let Some(word) = self.words.get_mut(at) { *word = fused; }
++                    }
++                    memory = if w & 0x3f80_0000 == 0x3900_0000 { Some((i, w, live)) } else { None };
 +                    if rd != XZR && usage & DEST != 0 { live &= !bit; }
 +                    if usage & LEFT != 0 { live |= 1u32 << ((w >> 5) & 31); }
 +                    if usage & RIGHT != 0 { live |= 1u32 << ((w >> 16) & 31); }
++                    if usage & ACCUMULATOR != 0 { live |= 1u32 << ((w >> 10) & 31); }
 +                    if usage & DATA != 0 { live |= bit; }
 +                }
 +            }
-+            if targets.get(i).copied().unwrap_or(true) { live = u32::MAX; }
++            if targets.get(i).copied().unwrap_or(true) {
++                live = u32::MAX;
++                memory = None;
++            }
 +        }
 +    }
 +
@@ -767,7 +990,7 @@
 +            if word == movz(X0, 0, 0) || word == movz(X0, 1, 0) {
 +                if let Some(flag) = remove.get_mut(pc) { *flag = true; }
 +                if (word == movz(X0, 1, 0)) == nonzero {
-+                    patch.kind = BranchKind::B;
++                    patch.kind = BranchKind::Exit;
 +                } else if let Some(flag) = remove.get_mut(patch.word_idx) {
 +                    *flag = true;
                  }
@@ -779,7 +1002,16 @@
              }
          }
      }
-@@ -215,6 +386,7 @@
+@@ -200,7 +407,7 @@
+         };
+         let pc = branch.word_idx;
+         let next = *self.patches.get(index)?;
+-        let BranchKind::B = next.kind else { return None; };
++        if !matches!(next.kind, BranchKind::B | BranchKind::Exit) { return None; }
+         if next.word_idx != pc.wrapping_add(1) || *targets.get(next.word_idx)? { return None; }
+         if *self.labels.get(branch.label)? != Some(pc.wrapping_add(2)) { return None; }
+         let target = (*self.labels.get(next.label)?)?;
+@@ -215,13 +422,14 @@
          while let Some(branch) = self.patches.get(index).copied() {
              index = index.wrapping_add(1);
              let pc = branch.word_idx;
@@ -787,6 +1019,14 @@
              if let Some(shorter) = self.single_branch(branch, index, targets) {
                  if let Some(flag) = remove.get_mut(pc.wrapping_add(1)) { *flag = true; }
                  index = index.wrapping_add(1);
+                 out.push(shorter);
+                 continue;
+             }
+-            if let BranchKind::B = branch.kind {
++            if matches!(branch.kind, BranchKind::B | BranchKind::Exit) {
+                 if self.labels.get(branch.label).copied().flatten() == Some(pc.wrapping_add(1)) {
+                     if let Some(flag) = remove.get_mut(pc) { *flag = true; }
+                     continue;
 --- a/rattle/compiler/backend/arm64/src/buf/copies/doubles.rt
 +++ b/rattle/compiler/backend/arm64/src/buf/copies/doubles.rt
 @@ -1,6 +1,7 @@
@@ -876,7 +1116,7 @@
  // Copyright 2026 Anthropic PBC
  // SPDX-License-Identifier: Apache-2.0
  
-+// Modified by rattle-lsp contributors: fold constant element offsets.
++// Modified by rattle-lsp contributors: specialize integer, vector and control-flow lowering.
  //! Monomorphizing ARM64 MIR function code generator.
  
  use crate::arm64::*;
@@ -889,15 +1129,17 @@
      Statement, Ty, UnaryOp, VectorOp,
  };
  use std::collections::HashMap;
-@@ -29,6 +30,15 @@
+@@ -29,6 +30,17 @@
      is_word: bool,
  }
  
-+fn unsigned_test(op: BinaryOp) -> Option<Cond> {
++fn integer_test(op: BinaryOp, signed: bool) -> Option<Cond> {
 +    Some(match op {
 +        BinaryOp::Eq => Cond::Eq, BinaryOp::Ne => Cond::Ne,
-+        BinaryOp::Lt => Cond::Lo, BinaryOp::Le => Cond::Ls,
-+        BinaryOp::Gt => Cond::Hi, BinaryOp::Ge => Cond::Hs,
++        BinaryOp::Lt => if signed { Cond::Lt } else { Cond::Lo },
++        BinaryOp::Le => if signed { Cond::Le } else { Cond::Ls },
++        BinaryOp::Gt => if signed { Cond::Gt } else { Cond::Hi },
++        BinaryOp::Ge => if signed { Cond::Ge } else { Cond::Hs },
 +        _ => return None,
 +    })
 +}
@@ -905,7 +1147,7 @@
  fn neg_off(d: u64) -> i64 {
      0i64.wrapping_sub(d as i64)
  }
-@@ -308,6 +318,16 @@
+@@ -308,6 +320,16 @@
          Ok(())
      }
  
@@ -922,7 +1164,7 @@
      /// Compute address of `Place` into `dst_reg`, returning the final concrete `Concrete` type at that place.
      /// Clobbers X9, X11, X12, X15 (not `dst_reg` if `dst_reg` is X0..X7 or X10).
      #[partial]
-@@ -344,10 +364,7 @@
+@@ -344,10 +366,7 @@
                          .layout(elem_ty)
                          .map_err(|_| String::from("arm64: elem layout failed"))?
                          .size();
@@ -934,7 +1176,7 @@
                      cur_ty = elem_ty;
                  }
                  Projection::Further(idx_op) => {
-@@ -356,10 +373,7 @@
+@@ -356,10 +375,7 @@
                          .layout(cur_ty)
                          .map_err(|_| String::from("arm64: Further layout failed"))?
                          .size();
@@ -946,14 +1188,32 @@
                  }
                  Projection::Unaligned => {}
              }
-@@ -735,6 +749,21 @@
+@@ -735,6 +751,39 @@
              Rvalue::Binary(op, ty, a, b_op) => {
                  let c = self.resolve_ty(*ty)?;
                  let st = self.scalar_ty_of(c);
++                // CMP W uses precisely the low 32 bits for both signed and
++                // unsigned comparisons, without extending either argument.
++                if let Ty::Int(ity @ (IntTy::I32 | IntTy::U32)) = st
++                    && let Some(cond) = integer_test(*op, is_int_signed(ity)) {
++                    self.load_word(*a, X0);
++                    let cmp = if let Operand::Constant(_, n) = *b_op && (n as u32) < 4096 {
++                        cmp_imm(X0, n as u32)
++                    } else if let Operand::Constant(_, n) = *b_op && (n as u32) & !0xfff000 == 0 {
++                        cmp_imm(X0, (n as u32) >> 12) | (1 << 22)
++                    } else {
++                        self.load_word(*b_op, X1);
++                        cmp_reg(X0, X1)
++                    };
++                    self.b.emit(cmp & 0x7fff_ffff);
++                    self.b.emit(cset(X0, cond));
++                    self.store_word(to, X0);
++                    return Ok(());
++                }
 +                // An unsigned immediate never needs a second register.
 +                if let Operand::Constant(_, limit) = *b_op && limit < 4096
-+                    && matches!(st, Ty::Usize | Ty::Int(IntTy::U64 | IntTy::U32 | IntTy::U16 | IntTy::U8))
-+                    && let Some(cond) = unsigned_test(*op) {
++                    && matches!(st, Ty::Usize | Ty::Int(IntTy::U64 | IntTy::U16 | IntTy::U8))
++                    && let Some(cond) = integer_test(*op, false) {
 +                    self.load_word(*a, X0);
 +                    let mut bound = limit as u32;
 +                    if let Ty::Int(ity) = st {
@@ -968,7 +1228,7 @@
                  match st {
                      Ty::Int(IntTy::U128) => {
                          self.load_128(*a, X0, X1);
-@@ -778,8 +807,38 @@
+@@ -778,8 +827,52 @@
                      }
                      _ => {
                          self.load_word(*a, X0);
@@ -980,12 +1240,26 @@
 +                            && matches!(st, Ty::Int(_) | Ty::Usize | Ty::Isize)
 +                            && matches!(op, BinaryOp::Add(_) | BinaryOp::Sub(_))
 +                            && !matches!(op, BinaryOp::Add(Mode::Saturating) | BinaryOp::Sub(Mode::Saturating)) {
-+                            self.b.emit(if matches!(op, BinaryOp::Add(_)) {
++                            let word = if matches!(op, BinaryOp::Add(_)) {
 +                                add_imm(X0, X0, imm as u32)
 +                            } else {
 +                                sub_imm(X0, X0, imm as u32)
-+                            });
-+                            if let Ty::Int(ity) = st { mask_int(&mut self.b, X0, X0, ity); }
++                            };
++                            if matches!(st, Ty::Int(IntTy::I32 | IntTy::U32)) {
++                                self.b.emit(word & 0x7fff_ffff);
++                            } else {
++                                self.b.emit(word);
++                                if let Ty::Int(ity) = st { mask_int(&mut self.b, X0, X0, ity); }
++                            }
++                        } else if let Operand::Constant(_, mask) = *b_op && mask != u64::MAX
++                            && matches!(op, BinaryOp::BitAnd) && mask.wrapping_add(1).is_power_of_two()
++                            && matches!(st, Ty::Int(_) | Ty::Usize | Ty::Isize) {
++                            // One extract both masks the operand and clears the
++                            // high bits of a narrow result.
++                            let bits = match st { Ty::Int(t) => int_bits(t), _ => 64 };
++                            let keep = mask.trailing_ones().min(bits);
++                            if keep == 0 { self.b.emit(movz(X0, 0, 0)); }
++                            else { self.b.emit(ubfm64(X0, X0, 0, keep.wrapping_sub(1))); }
 +                        } else if let Operand::Constant(_, imm) = *b_op
 +                            && matches!(op, BinaryOp::Shl(_) | BinaryOp::Shr(_))
 +                            && matches!(st, Ty::Int(_) | Ty::Usize | Ty::Isize) {
@@ -1009,7 +1283,7 @@
                          self.store_word(to, X0);
                      }
                  }
-@@ -1338,18 +1397,21 @@
+@@ -1338,18 +1431,21 @@
                                  self.b.sub_const(X11, FP, h.depth);
                                  self.b.add_const(X10, X11, esz);
                                  self.b.load_imm(X12, esz.wrapping_mul(count.wrapping_sub(1)));
@@ -1043,7 +1317,7 @@
                              }
                          }
                      }
-@@ -1665,6 +1727,86 @@
+@@ -1665,6 +1761,86 @@
          Ok(())
      }
  
@@ -1130,7 +1404,7 @@
      #[partial]
      fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), String> {
          let h = self.home(to);
-@@ -1699,6 +1841,15 @@
+@@ -1699,6 +1875,15 @@
                  let mty = self.operand_ty(*mask_op)?;
                  if let View::Simd(lane_ty, count) = self.types.view(mty) {
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
@@ -1146,7 +1420,7 @@
                      let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
                      let sign_shift = if is_bool {
                          0
-@@ -1709,15 +1860,9 @@
+@@ -1709,15 +1894,9 @@
                      let mut i: u64 = 0;
                      while i < count {
                          self.load_lane(*mask_op, i, X9)?;
@@ -1165,7 +1439,7 @@
                          i = i.wrapping_add(1);
                      }
                      self.store_word(to, X0);
-@@ -1743,6 +1888,11 @@
+@@ -1743,6 +1922,11 @@
              VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
                  let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
                  if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
@@ -1177,7 +1451,7 @@
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
                      let lw = Width::from_bytes(lsz);
                      let mut i: u64 = 0;
-@@ -2184,9 +2334,7 @@
+@@ -2184,9 +2368,7 @@
              }
              Mask::SetBits(op) => {
                  self.load_word(op, X0);
@@ -1188,7 +1462,7 @@
              }
              Mask::FirstLanes(op) => {
                  self.load_word(op, X0);
-@@ -2200,7 +2348,8 @@
+@@ -2200,7 +2382,8 @@
  
      #[partial]
      fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
@@ -1198,7 +1472,7 @@
              match stmt {
                  Statement::Assign(to, rval) => {
                      self.emit_assign(to, &rval)?;
-@@ -2210,6 +2359,19 @@
+@@ -2210,6 +2393,19 @@
                      self.write_operand_to(op, X10, 0)?;
                  }
                  Statement::Vector(to, vop) => {
@@ -1218,7 +1492,16 @@
                      self.emit_vector(to, &vop)?;
                  }
                  Statement::Bulk(to, bop, args) => {
-@@ -2421,8 +2583,12 @@
+@@ -2383,7 +2579,7 @@
+                         let other = self.b.new_label();
+                         self.b.test(false, other);
+                         self.emit_body(&t_body, cur_depth)?;
+-                        self.b.b(end);
++                        self.b.exit(end);
+                         self.b.bind(other);
+                         self.emit_body(&f_body, cur_depth)?;
+                     }
+@@ -2421,8 +2617,12 @@
                                      self.b.b_cond(Cond::Eq, albl);
                                      self.b.bind(skip);
                                  } else {
@@ -1233,7 +1516,39 @@
                                      self.b.b_cond(Cond::Eq, albl);
                                  }
                              }
-@@ -2675,8 +2841,8 @@
+@@ -2432,14 +2632,14 @@
+ 
+                     // Fall through to `otherwise`
+                     self.emit_body(&otherwise, cur_depth)?;
+-                    self.b.b(l_end);
++                    self.b.exit(l_end);
+ 
+                     ai = 0;
+                     for arm in arms.clone() {
+                         if let Some(&albl) = arm_labels.get(ai) {
+                             self.b.bind(albl);
+                             self.emit_body(&arm.body, cur_depth)?;
+-                            self.b.b(l_end);
++                            self.b.exit(l_end);
+                         }
+                         ai = ai.wrapping_add(1);
+                     }
+@@ -2458,12 +2658,12 @@
+                     self.exits.push(l_top);
+                     self.emit_body(&inner, cur_depth)?;
+                     let _ = self.exits.pop();
+-                    self.b.b(l_top);
++                    self.b.exit(l_top);
+                 }
+                 Statement::Exit(depth) => {
+                     let idx = self.exits.len().wrapping_sub(1).wrapping_sub(depth as usize);
+                     if let Some(&target) = self.exits.get(idx) {
+-                        self.b.b(target);
++                        self.b.exit(target);
+                     }
+                 }
+                 Statement::Return(op) => {
+@@ -2675,8 +2875,8 @@
  
      ctx.emit_body(&func.body, cursor)?;
      let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();

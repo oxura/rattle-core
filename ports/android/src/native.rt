@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One Android looper owns the model, retained scene and EGL context. It
+//! One Android looper owns the model, retained scene and renderer. It
 //! never needs a lock or an immutable copy to hand a frame to another thread.
 #![dialect(Rust)]
 mod frame;
@@ -283,7 +283,7 @@ impl Runtime {
             if self.pull == 0 { self.entering = None; }
         }
         let status = self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull)?;
-        if status == 0x300e || status == 0x300d {
+        if status == 2 {
             self.display.close();
             self.display.open(h)?;
             if self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull)? != 1 { return None; }

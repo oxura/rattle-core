@@ -5,6 +5,16 @@ use inventory::{Stock, try_post};
 #[derive(Clone, Copy)]
 struct Row { word: u32, inverse: u32 }
 
+// The callee updates aliased storage and returns a pair by address.
+#[inline(never)]
+fn advance(count: &mut u32, value: u32) -> (u64, u64) {
+    *count += 1;
+    (value as u64, (value + *count) as u64)
+}
+
+#[inline(never)]
+fn window(n: i32) -> bool { n >= 0 && n < 65536 }
+
 fn main() -> u8 {
     // A repeat can read the previous element in 16-byte chunks only
     // when the initial element already contains that many bytes.
@@ -30,6 +40,22 @@ fn main() -> u8 {
         rows[i].inverse = !word;
     }
     if rows[1].word != 0x1234_5671 || rows[3].inverse != !0x1234_5673u32 { return 7; }
+    // A continue can bypass the update; subsequent iterations need the
+    // old value even though the call clobbers caller-saved registers.
+    let mut count = 0;
+    let mut total = 0;
+    for _ in 0..3 {
+        let mut partial = 0;
+        for step in 0..4 {
+            let (before, next) = advance(&mut count, partial);
+            if before != partial as u64 { return 8; }
+            if step == 1 { continue; }
+            partial = next as u32;
+        }
+        total += partial;
+    }
+    if count != 12 || total != 60 { return 9; }
+    if window(-1) || !window(65535) || window(65536) { return 10; }
     let stock = Stock { free: 4, held: 8, sent: 10 };
     let after = try_post(stock, 3);
     if after.free != 4 || after.held != 5 || after.sent != 13 { return 1; }

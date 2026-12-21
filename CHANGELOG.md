@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Try the [Vulkan renderer](docs/platforms.md#experimental-vulkan-renderer) with `--native --vulkan`. GLES remains the default. NativeActivity requests unbuffered pointer delivery on Android 11 and later.
+- Exercise retained cards and transitions with Air freight, and [measure device energy](docs/platforms.md#measure-device-energy) on phones with power rails.
+
 - Build [x86-64 Android APKs](docs/platforms.md#optional-android-llvm-experiment) with `--abi x86_64 --llvm` on either Android host. Rebuild the translator with the updated patch. The benchmark now reports the installed Rattle ABI and rejects mixed architectures.
 
 - Try [native Unicode shaping](docs/platforms.md#optional-native-text) on Android API 29+ with `--native --native-text`. The default APK still uses system layout. LLVM probes now compare model output against the direct ARM64 build. The Level benchmark can reject emulators and translated runtimes with `--require-arm64`.

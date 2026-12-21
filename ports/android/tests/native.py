@@ -19,6 +19,7 @@ parser.add_argument('serial')
 parser.add_argument('--llvm', action='store_true', help='install the LLVM variants instead')
 parser.add_argument('--abi', choices=apk.TRIPLES, default=apk.ARM)
 parser.add_argument('--native-text', action='store_true', help='install the API 29+ text variants')
+parser.add_argument('--vulkan', action='store_true', help='test the Vulkan variants instead of GLES')
 args = parser.parse_args()
 if args.abi == apk.X64 and not args.llvm:
     parser.error('--abi x86_64 requires --llvm')
@@ -39,10 +40,12 @@ def launch(package):
 
 def start(name):
     package = 'org.oxura.rattle.scene.' + name
-    suffix = apk.apk_suffix(args.abi, True, args.llvm, args.native_text)
+    suffix = apk.apk_suffix(args.abi, True, args.llvm, args.native_text, args.vulkan)
     path = output / (name + suffix + '.apk')
     with ZipFile(path) as archive:
         archive.getinfo(f'lib/{args.abi}/librattle.so')
+        if ('assets/scene_vert.spv' in archive.namelist()) != args.vulkan:
+            raise AssertionError('wrong renderer assets')
         if any(path.endswith('.dex') for path in archive.namelist()):
             raise AssertionError('unexpected DEX in NativeActivity package')
     subprocess.run([*adb, 'install', '--no-incremental', '-r', path], check=True, timeout=30)
@@ -145,7 +148,7 @@ pid = shell(f'pidof {package}')
 background()
 launch(package)
 if level(True) != changed or shell(f'pidof {package}') != pid:
-    raise AssertionError('slider changed or process restarted when recreating the EGL surface')
+    raise AssertionError('slider changed or process restarted when recreating the surface')
 restart(package)
 if level(True) != changed:
     raise AssertionError('slider and label were not restored in a new process')

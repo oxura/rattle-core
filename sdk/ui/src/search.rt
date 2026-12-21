@@ -208,8 +208,16 @@ impl TextList {
         let candidates = if query.len() > 2 && let Some(pairs) = &self.pairs {
             Some(pairs.candidates(query.as_bytes()))
         } else { None };
+        // A dense prefix can select nearly every row. One contiguous SIMD
+        // pass beats a substring search per row when both candidate sets
+        // exceed one ID per 64-byte block. Keep sparse lookups on the index.
+        let blocks = self.text.len() / 64;
         if query.len() == 2 && self.pairs.is_some() {
             self.hits.clear();
+        } else if matches!(query.len(), 1..=16) && (!narrow || self.hits.len() > blocks)
+            && candidates.is_none_or(|ids| ids.len() > blocks) {
+            self.hits.clear();
+            self.scan_short(query.as_bytes());
         } else if let Some(ids) = candidates && (!narrow || ids.len() < self.hits.len()) {
             self.hits.clear();
             for id in (ids.start..ids.end).chain(ids.tail.iter().copied()) {
@@ -227,9 +235,7 @@ impl TextList {
             self.hits.truncate(keep);
         } else {
             self.hits.clear();
-            if matches!(query.len(), 1..=16) {
-                self.scan_short(query.as_bytes());
-            } else if !query.is_empty() {
+            if !query.is_empty() {
                 // Restart on the next row, not after the match: a match that
                 // straddles two rows can overlap a valid one in the second.
                 let mut start = 0;
