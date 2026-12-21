@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: Apache-2.0
+//! An offline savings journal. Amounts are whole USD, recorded in five-dollar steps.
+#![dialect(Rust)]
+use ui::{Application, Changes, Event, Navigator, Reader, Reply, Screen, Writer};
+use ui::controls::{Button, Overlay, Theme, solid};
+use ui::scene::{Align::*, Cell, Element::*, Material, Style::*, Symbol};
+
+const GOALS: u32 = 1;
+const ACTIVITY: u32 = 2;
+const SETTINGS: u32 = 3;
+const DETAIL: u32 = 4;
+const DEPOSIT: u32 = 7;
+const UNDO: u32 = 8;
+const STEP: u32 = 5;
+const PAGE: usize = 10;
+const TARGET: [u32; 3] = [1200, 800, 1000];
+const NAME: [&str; 3] = ["Getaway", "Camera", "Reserve"];
+const ICON: [Symbol; 3] = [Symbol::Plane, Symbol::Camera, Symbol::Shield];
+
+#[derive(Clone, Copy)]
+pub enum Msg {
+    Root(u32), Select(usize), Back, Filter(bool), Open, Adjust, Record, Remove, Confirm,
+    Hide, Page(usize),
+}
+use Msg::*;
+
+struct Entry { goal: usize, dollars: u32 }
+
+pub struct App {
+    ledger: Vec<Entry>,
+    saved: [u32; 3],
+    hidden: bool,
+    nav: Navigator<3>,
+    reached: bool,
+    amount: u32,
+    offset: usize,
+}
+
+impl App {
+    fn record(&mut self, goal: usize, dollars: u32) -> bool {
+        if goal >= 3 || dollars == 0 || dollars % STEP != 0 || dollars > TARGET[goal] - self.saved[goal] {
+            return false;
+        }
+        self.saved[goal] += dollars;
+        self.ledger.push(Entry { goal, dollars });
+        true
+    }
+
+    fn money(&self, n: u32) -> String {
+        if self.hidden { String::from("••••") } else { format!("${n}") }
+    }
+
+    fn heading(&self, ui: &mut Screen<Msg>, t: Theme, title: &str, note: &str) {
+        let name = Text(Title, Start, t.ink, title);
+        if note.is_empty() || ui.width() < ui.scaled(185) {
+            ui.panel(10, ui.scaled(60), &name);
+        } else {
+            let cells = [Cell(0, name), Cell(ui.scaled(44), Text(Note, End, t.muted, note))];
+            ui.panel(10, ui.scaled(60), &Row(4, &cells));
+        }
+    }
+
+    fn balance(&self, ui: &mut Screen<Msg>, t: Theme, title: &str, amount: u32, note: &str) {
+        let label = self.money(amount);
+        let narrow = ui.width() < ui.scaled(265);
+        let value = if ui.width() < ui.scaled(172) { Title } else { Amount };
+        let lines = [Cell(0, Space), Cell(ui.scaled(22), Text(Note, Start, 0xffc2e5da, title)),
+            Cell(ui.scaled(54), Text(value, Start, 0xffffffff, &label)),
+            Cell(ui.scaled(24), Text(Note, Start, 0xffc2e5da, note)), Cell(0, Space)];
+        let bg = Material { from: 0xff102f32, to: 0xff115848, radius: t.radius + 4, shadow: 4 };
+        let sun = Material { from: 0xffeffeb5, to: 0xff85ebbb, radius: 60, shadow: 0 };
+        let disc = Surface(solid(0x2272d6ae, 60), &Inset(11, 11, &Surface(solid(0x4472d6ae, 60),
+            &Inset(11, 11, &Surface(sun, &Space)))));
+        let art = [Cell(0, Space), Cell(96, disc), Cell(0, Space)];
+        let split = [Cell(0, Column(0, &lines)), Cell(96, Column(0, &art))];
+        let face = if narrow { Column(0, &lines) } else { Row(6, &split) };
+        ui.panel(11, ui.scaled(104) + 48, &Inset(0, 6, &Surface(bg, &Inset(20, 0, &face))));
+    }
+
+    fn goals(&self, ui: &mut Screen<Msg>, t: Theme) {
+        self.heading(ui, t, "Pocket", "USD");
+        let total = self.saved[0] + self.saved[1] + self.saved[2];
+        let note = if self.hidden { String::from("Totals hidden") } else { format!("${} to go", TARGET[0] + TARGET[1] + TARGET[2] - total) };
+        self.balance(ui, t, "Total saved", total, &note);
+        ui.panel(12, ui.scaled(44), &Text(Body, Start, t.ink, "My goals"));
+        ui.tabs(20, t, self.reached as usize, &[(Filter(false), "Saving"), (Filter(true), "Reached")]);
+        let mut visible = false;
+        for i in 0..3 {
+            if (self.saved[i] == TARGET[i]) != self.reached { continue; }
+            visible = true;
+            let label = if self.hidden { String::from("Totals hidden") }
+                else { format!("${} of ${}", self.saved[i], TARGET[i]) };
+            let lines = [Cell(0, Space), Cell(ui.scaled(26), Text(Body, Start, t.ink, NAME[i])),
+                Cell(ui.scaled(21), Text(Note, Start, t.muted, &label)), Cell(8, Space),
+                Cell(4, Progress(if self.hidden { 0 } else { self.saved[i] * 100 / TARGET[i] })), Cell(0, Space)];
+            let cells = [Cell(32, Icon(ICON[i], t.accent)), Cell(0, Column(0, &lines)), Cell(20, Icon(Symbol::Next, t.muted))];
+            let row = if ui.width() < ui.scaled(205) { Column(0, &lines) } else { Row(14, &cells) };
+            ui.card(30 + i as u32, Select(i), t, ui.scaled(48) + 34, &row);
+        }
+        if !visible {
+            let text = if self.reached { "No goals reached yet" } else { "All goals reached" };
+            ui.panel(15, ui.scaled(80), &Text(Action, Center, t.muted, text));
+        }
+    }
+
+    fn details(&self, ui: &mut Screen<Msg>, t: Theme, i: usize) {
+        let back = [Cell(20, Icon(Symbol::Back, t.accent)), Cell(0, Text(Action, Start, t.accent, "Goals"))];
+        ui.scene_action(40, Back, true, ui.scaled(50), &Row(4, &back));
+        let left = TARGET[i] - self.saved[i];
+        let note = if self.hidden { String::from("Totals hidden") } else { format!("Goal: ${}", TARGET[i]) };
+        self.balance(ui, t, NAME[i], self.saved[i], &note);
+        if left > 0 {
+            ui.action_button(41, Open, t, Button::Primary, "Add deposit");
+        } else {
+            ui.panel(42, ui.scaled(62), &Text(Body, Center, t.accent, "Goal reached"));
+        }
+        ui.panel(43, ui.scaled(52), &Text(Body, Start, t.ink, "Recent deposits"));
+        let mut count = 0;
+        for entry in self.ledger.iter().rev() {
+            if entry.goal != i { continue; }
+            self.entry(ui, t, entry, count);
+            count += 1;
+            if count == 5 { break; }
+        }
+        if count == 0 { ui.panel(44, ui.scaled(40), &Text(Note, Start, t.muted, "No deposits yet")); }
+    }
+
+    fn entry(&self, ui: &mut Screen<Msg>, t: Theme, entry: &Entry, index: u32) {
+        let amount = self.money(entry.dollars);
+        let name = Text(Action, Start, t.ink, NAME[entry.goal]);
+        if ui.width() < ui.scaled(176) {
+            let cells = [Cell(0, name), Cell(0, Text(Action, Start, t.accent, &amount))];
+            ui.panel(100 + index, ui.scaled(54), &Column(0, &cells));
+        } else {
+            let cells = [Cell(26, Icon(ICON[entry.goal], t.accent)), Cell(0, name),
+                Cell(ui.scaled(64), Text(Action, End, t.accent, &amount))];
+            ui.panel(100 + index, ui.scaled(54), &Row(12, &cells));
+        }
+    }
+
+    fn activity(&self, ui: &mut Screen<Msg>, t: Theme) {
+        self.heading(ui, t, "Activity", "USD");
+        if self.ledger.is_empty() {
+            ui.panel(60, ui.scaled(56), &Text(Body, Start, t.ink, "No deposits yet"));
+            ui.action_button(61, Root(GOALS), t, Button::Primary, "Choose a goal");
+            return;
+        }
+        if self.offset == 0 {
+            ui.action_button(62, Remove, t, Button::Secondary, "Undo last deposit");
+        } else { ui.action_button(63, Page(self.offset - PAGE), t, Button::Secondary, "Newer deposits"); }
+        for (i, entry) in self.ledger.iter().rev().skip(self.offset).take(PAGE).enumerate() {
+            self.entry(ui, t, entry, i as u32);
+        }
+        if self.offset + PAGE < self.ledger.len() {
+            ui.action_button(64, Page(self.offset + PAGE), t, Button::Secondary, "Older deposits");
+        }
+    }
+
+    fn overlays(&self, ui: &mut Screen<Msg>, t: Theme) {
+        if self.nav.current() == DEPOSIT {
+            let i = (self.nav.path()[1] - DETAIL) as usize;
+            let max = (TARGET[i] - self.saved[i]) / STEP;
+            ui.overlay(DEPOSIT, t, Overlay::Sheet);
+            ui.panel(70, ui.scaled(34), &Text(Body, Center, t.ink, NAME[i]));
+            let amount = format!("${}", self.amount);
+            ui.panel(71, ui.scaled(60), &Text(Amount, Center, t.ink, &amount));
+            if max > 1 {
+                ui.slider(72, Adjust, t, "Deposit in $5 steps", self.amount / STEP - 1, max - 1);
+                let high = format!("${}", max * STEP);
+                let bounds = [Cell(0, Text(Note, Start, t.muted, "$5")), Cell(0, Text(Note, End, t.muted, &high))];
+                ui.panel(73, ui.scaled(32), &Row(0, &bounds));
+            }
+            ui.action_button(74, Record, t, Button::Primary, "Record deposit");
+            ui.action_button(75, Back, t, Button::Cancel, "Cancel");
+        } else if self.nav.current() == UNDO {
+            ui.overlay(UNDO, t, Overlay::Dialog);
+            let last = self.ledger.last().unwrap();
+            let text = format!("{}  ·  {}", NAME[last.goal], self.money(last.dollars));
+            ui.panel(80, ui.scaled(36), &Text(Body, Center, t.ink, "Undo deposit?"));
+            ui.panel(81, ui.scaled(38), &Text(Note, Center, t.muted, &text));
+            ui.action_button(82, Confirm, t, Button::Destructive, "Undo deposit");
+            ui.action_button(83, Back, t, Button::Cancel, "Cancel");
+        }
+    }
+}
+
+impl Application for App {
+    type Message = Msg;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn persistent() -> bool { true }
+
+    fn init() -> Self {
+        Self { ledger: Vec::new(), saved: [0; 3], hidden: false, nav: Navigator::new(GOALS),
+            reached: false, amount: 0, offset: 0 }
+    }
+
+    fn update(&mut self, event: Event<Msg>) -> Reply {
+        let mut changes = Changes::new();
+        match event {
+            Event::Press(Root(id)) => {
+                self.nav.root(id, &mut changes);
+                changes.set(&mut self.offset, 0);
+            }
+            Event::Press(Select(i)) => self.nav.push(DETAIL + i as u32, &mut changes),
+            Event::Press(Back) => self.nav.pop(&mut changes),
+            Event::Press(Filter(value)) => changes.set(&mut self.reached, value),
+            Event::Press(Page(n)) => changes.set(&mut self.offset, n),
+            Event::Toggle(Hide, value) if value != self.hidden => {
+                self.hidden = value;
+                changes.commit();
+            }
+            Event::Press(Open) => {
+                let i = (self.nav.current() - DETAIL) as usize;
+                self.amount = (TARGET[i] - self.saved[i]).min(50);
+                self.nav.push(DEPOSIT, &mut changes);
+            }
+            Event::Slide(Adjust, value) => changes.set(&mut self.amount, (value + 1) * STEP),
+            Event::Press(Record) => {
+                let i = (self.nav.path()[1] - DETAIL) as usize;
+                if self.record(i, self.amount) {
+                    self.nav.pop(&mut changes);
+                    self.reached = self.saved[i] == TARGET[i];
+                    changes.commit();
+                }
+            }
+            Event::Press(Remove) => self.nav.push(UNDO, &mut changes),
+            Event::Press(Confirm) => {
+                if let Some(entry) = self.ledger.pop() {
+                    self.saved[entry.goal] -= entry.dollars;
+                    self.reached = false;
+                    self.nav.pop(&mut changes);
+                    changes.commit();
+                }
+            }
+            _ => {}
+        }
+        changes.finish()
+    }
+
+    fn view(&self, ui: &mut Screen<Msg>) {
+        let t = ui.theme();
+        let path = self.nav.path();
+        let page = if path[0] == GOALS && path.len() > 1 { path[1] } else { path[0] };
+        ui.themed_page(page, t);
+        match page {
+            GOALS => self.goals(ui, t),
+            ACTIVITY => self.activity(ui, t),
+            SETTINGS => {
+                self.heading(ui, t, "Settings", "");
+                ui.switch(50, Hide, t, "Hide totals", self.hidden);
+                ui.panel(51, ui.scaled(60), &Text(Body, Start, t.ink, "Local journal"));
+                ui.panel(52, ui.scaled(30), &Text(Note, Start, t.muted, "On this device only."));
+                ui.panel(53, ui.scaled(30), &Text(Note, Start, t.muted, "No transfers."));
+            }
+            _ => self.details(ui, t, (page - DETAIL) as usize),
+        }
+        if page <= SETTINGS {
+            ui.navigation(90, t, (page - 1) as usize, &[(Root(GOALS), Symbol::Wallet, "Goals"),
+                (Root(ACTIVITY), Symbol::History, "Activity"), (Root(SETTINGS), Symbol::Tune, "Settings")]);
+        }
+        self.overlays(ui, t);
+    }
+
+    fn store(&self, out: &mut Writer) {
+        out.byte(self.hidden as u8);
+        out.word(self.ledger.len() as u32);
+        for entry in &self.ledger { out.byte(entry.goal as u8); out.word(entry.dollars); }
+    }
+
+    fn save(&self, out: &mut Writer) {
+        self.store(out);
+        out.byte(self.reached as u8);
+        out.word(self.offset as u32);
+        out.word(self.amount);
+        out.byte(self.nav.path().len() as u8);
+        for &page in self.nav.path() { out.word(page); }
+    }
+
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let mut app = Self::init();
+        app.hidden = match input.byte()? { 0 => false, 1 => true, _ => return None };
+        for _ in 0..input.word()? {
+            if !app.record(input.byte()? as usize, input.word()?) { return None; }
+        }
+        let Some(filter) = input.byte() else { return Some(app); };
+        if filter > 1 { return None; }
+        app.reached = filter == 1;
+        app.offset = input.word()? as usize;
+        if app.offset % PAGE != 0 || app.offset >= app.ledger.len().max(1) { return None; }
+        app.amount = input.word()?;
+        let depth = input.byte()?;
+        if depth == 0 || depth > 3 { return None; }
+        let mut changes = Changes::new();
+        for level in 0..depth {
+            let id = input.word()?;
+            let parent = app.nav.current();
+            if level == 0 && (GOALS..=SETTINGS).contains(&id) { app.nav.root(id, &mut changes); }
+            else if parent == GOALS && level == 1 && (DETAIL..DEPOSIT).contains(&id) { app.nav.push(id, &mut changes); }
+            else if parent == ACTIVITY && id == UNDO && !app.ledger.is_empty() && app.offset == 0 { app.nav.push(id, &mut changes); }
+            else if (DETAIL..DEPOSIT).contains(&parent) && id == DEPOSIT {
+                let i = (parent - DETAIL) as usize;
+                if app.amount == 0 || app.amount % STEP != 0 || app.amount > TARGET[i] - app.saved[i] { return None; }
+                app.nav.push(id, &mut changes);
+            } else { return None; }
+        }
+        Some(app)
+    }
+}

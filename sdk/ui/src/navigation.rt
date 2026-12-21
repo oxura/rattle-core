@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Collect state changes during one event. Publish at most one frame and one snapshot.
+use crate::Reply;
+
+pub struct Changes {
+    changed: bool,
+    persist: bool,
+}
+
+impl Changes {
+    pub fn new() -> Self { Self { changed: false, persist: false } }
+
+    pub fn set<T: PartialEq>(&mut self, field: &mut T, value: T) {
+        if *field != value {
+            *field = value;
+            self.changed = true;
+        }
+    }
+
+    /// Call for a committed collection mutation, not for transient UI edits.
+    pub fn commit(&mut self) { self.changed = true; self.persist = true; }
+
+    pub fn finish(self) -> Reply {
+        if self.persist { Reply::RENDER.save() }
+        else if self.changed { Reply::RENDER }
+        else { Reply::QUIET }
+    }
+}
+
+/// The root cannot be popped. Destinations belong to the application, not the host.
+pub struct Navigator<const N: usize> { path: [u32; N], depth: usize }
+
+impl<const N: usize> Navigator<N> {
+    pub fn new(root: u32) -> Self {
+        assert!(N > 0);
+        Self { path: [root; N], depth: 1 }
+    }
+
+    pub fn path(&self) -> &[u32] { &self.path[..self.depth] }
+    pub fn current(&self) -> u32 { self.path[self.depth - 1] }
+
+    pub fn push(&mut self, id: u32, changes: &mut Changes) {
+        if self.current() != id {
+            assert!(self.depth < N);
+            self.path[self.depth] = id;
+            self.depth += 1;
+            changes.changed = true;
+        }
+    }
+
+    pub fn pop(&mut self, changes: &mut Changes) {
+        if self.depth > 1 {
+            self.depth -= 1;
+            changes.changed = true;
+        }
+    }
+
+    pub fn root(&mut self, id: u32, changes: &mut Changes) {
+        if self.depth != 1 || self.current() != id {
+            self.depth = 1;
+            self.path[0] = id;
+            changes.changed = true;
+        }
+    }
+}

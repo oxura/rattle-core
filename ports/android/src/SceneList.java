@@ -8,6 +8,7 @@ import android.opengl.GLSurfaceView;
 import android.os.Bundle;
 import android.os.Parcelable;
 import android.os.SystemClock;
+import android.util.SparseIntArray;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ViewConfiguration;
@@ -26,6 +27,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     interface Host {
         long pointer(int op, int x, int y, int time, int slop);
         void activate(Item item);
+        void slide(Item item, int value);
     }
 
     private final Host host;
@@ -34,7 +36,10 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     private final OverScroller coast;
     private final Semantics semantics;
     private SceneFrame frame;
-    private int scroll, previousScroll, previousPage, pointer = -1, down, focus, press;
+    private final SparseIntArray positions = new SparseIntArray();
+    private int scroll, pointer = -1, down, focus, press;
+    private int startY, slider, startValue, drag;
+    private boolean outside, canPull, pulling;
     private float scale = 1, velocity;
     private long last;
     private boolean tracking, pending;
@@ -42,7 +47,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     private final Runnable redraw = this::requestRender;
     private final Object lock = new Object();
     private SceneFrame published;
-    private int offset, selected, active;
+    private int offset, selected, active, pull, under;
     private float zoom;
     private boolean animate;
     private SceneGpu gpu;
@@ -75,33 +80,40 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     @Override public void onSurfaceChanged(GL10 gl, int w, int h) { gpu.resize(w, h); }
     @Override public void onDrawFrame(GL10 gl) {
         SceneFrame scene;
-        int y, keyboard, pressed;
+        int y, keyboard, pressed, distance, base;
         float factor;
         boolean motion;
         synchronized (lock) {
             scene = published; y = offset; keyboard = selected; pressed = active; factor = zoom; motion = animate;
+            distance = pull; base = under;
         }
-        if (scene != null && gpu.draw(scene, y, keyboard, pressed, factor, motion)) postOnAnimation(redraw);
+        if (scene != null && gpu.draw(scene, y, keyboard, pressed, factor, motion, distance, base))
+            postOnAnimation(redraw);
     }
 
     private void publish() {
         synchronized (lock) {
             published = frame; offset = scroll; selected = focus != 0 ? focus : semantics.focused;
             active = press; zoom = scale;
+            pull = drag;
+            under = frame.below == null ? 0 : positions.get(frame.below.page);
             animate = !tracking && ValueAnimator.areAnimatorsEnabled();
         }
         requestRender();
     }
 
     void bind(ByteBuffer data, boolean patch) {
-        SceneFrame next = new SceneFrame(frame, data, patch, dp);
-        if (frame != null && frame.page != next.page) {
-            int restore = previousPage == next.page ? previousScroll : 0;
-            previousPage = frame.page;
-            previousScroll = scroll;
-            scroll = restore;
-            focus = down = press = 0;
+        SceneFrame next = SceneFrame.read(frame, data, patch, dp);
+        if (frame != null && (frame.page != next.page || frame.layer != next.layer)) {
+            if (frame.below == null) positions.put(frame.page, scroll);
+            scroll = next.below == null ? positions.get(next.page) : 0;
+            focus = down = press = drag = slider = 0;
+            tracking = pulling = false;
             coast.forceFinished(true);
+            if (next.layer == SHEET && ValueAnimator.areAnimatorsEnabled()) {
+                drag = next.viewport(getHeight());
+                schedule();
+            }
         }
         frame = next;
         scroll = Math.min(scroll, limit());
@@ -114,7 +126,9 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     void back() { if (hasBack()) host.activate(frame.rows[frame.back]); }
 
     private int limit() {
-        return frame == null ? 0 : Math.max(0, frame.tops[frame.rows.length] + Math.round(32 * dp) - getHeight());
+        if (frame == null) return 0;
+        int bottom = frame.below == null ? Math.round(24 * dp) : frame.padding;
+        return Math.max(0, frame.tops[frame.end] + bottom - frame.viewport(getHeight()));
     }
 
     @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
@@ -126,9 +140,9 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
         Bundle state = new Bundle();
         state.putParcelable("super", super.onSaveInstanceState());
         int first = frame.first(scroll);
-        if (first < frame.rows.length) {
+        if (first < frame.end) {
             state.putInt("anchor", frame.rows[first].key);
-            state.putFloat("fraction", (float)(scroll - frame.tops[first]) / (frame.tops[first+1] - frame.tops[first]));
+            state.putFloat("fraction", (float)(scroll - frame.tops[first]) / (frame.bottom(first) - frame.tops[first]));
         }
         state.putInt("page", frame.page);
         return state;
@@ -138,7 +152,7 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
         super.onRestoreInstanceState(state.getParcelable("super"));
         int i = frame.keys.get(state.getInt("anchor"), -1);
         if (i >= 0 && state.getInt("page") == frame.page) {
-            int distance = Math.round(state.getFloat("fraction") * (frame.tops[i+1] - frame.tops[i]));
+            int distance = Math.round(state.getFloat("fraction") * (frame.bottom(i) - frame.tops[i]));
             scroll = Math.max(0, Math.min(frame.tops[i] + distance, limit()));
             publish();
         }
@@ -159,6 +173,11 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     private void advance() {
         pending = false;
         if (coast.computeScrollOffset()) { move(coast.getCurrY()); schedule(); }
+        if (drag > 0 && !pulling) {
+            drag = ValueAnimator.areAnimatorsEnabled() ? (int)(drag * .68f) : 0;
+            if (drag > 0) schedule();
+            publish();
+        }
         if (press == 0) return;
         float target = down != 0 ? .971f : 1;
         long time = SystemClock.uptimeMillis();
@@ -179,9 +198,29 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     private int hit(float x, float y) {
         if (frame == null || x < gutter || x >= getWidth() - gutter || y < 0 || y >= getHeight()) return -1;
-        int at = scroll + (int)y;
-        int i = frame.first(at);
-        return i < frame.rows.length && at >= frame.tops[i] ? i : -1;
+        int local = (int)y - frame.origin(getHeight()) - drag;
+        if (local < frame.handle()) return -1;
+        int i = frame.end;
+        if (local < frame.viewport(getHeight())) {
+            int at = scroll + local;
+            i = frame.first(at);
+            if (i >= frame.end || at < frame.tops[i]) return -1;
+        }
+        if (i >= frame.rows.length) return -1;
+        int n = frame.rows[i].columns;
+        return i + Math.min(n - 1, (int)((x - gutter) * n / (getWidth() - 2 * gutter)));
+    }
+
+    private boolean backdrop(int x, int y) {
+        if (frame.below == null) return false;
+        int top = frame.origin(getHeight()) + drag;
+        return y < top || y >= top + frame.viewport(getHeight())
+            || frame.layer == DIALOG && (x < gutter / 2 || x >= getWidth() - gutter / 2);
+    }
+
+    private void slide(Item item, int value) {
+        int clamped = Math.max(0, Math.min(item.max, value));
+        if (item.value != clamped) host.slide(item, clamped);
     }
 
     @Override public boolean onTouchEvent(MotionEvent e) {
@@ -196,7 +235,17 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
             tracking = true;
             focus = 0;
             int i = hit(x, y);
+            outside = backdrop(x, y);
+            startY = y;
+            canPull = frame.layer == SHEET && scroll == 0;
+            pulling = false;
+            slider = 0;
             down = i < 0 || interrupted || frame.rows[i].kind == PANEL ? 0 : frame.rows[i].key;
+            if (down != 0 && frame.rows[i].kind == SLIDER) {
+                slider = down;
+                startValue = frame.rows[i].value;
+                down = 0;
+            }
             press = down;
             velocity = 0; scale = 1; last = 0;
             host.pointer(10, x, y, time, slop);
@@ -209,6 +258,30 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
             int type = (int)(cmd >>> 32), value = (int)cmd, key = down;
             if (cancel || up) tracking = false;
             if (type != 0 || !tracking) { down = 0; schedule(); }
+            if (outside) {
+                if (type == 3 && backdrop(x, y)) back();
+                return true;
+            }
+            if (slider != 0) {
+                int index = frame.keys.get(slider, -1);
+                if (type == 1 || index < 0) slider = 0;
+                else {
+                    if (cancel || up || type == 5) {
+                        Item item = frame.rows[index];
+                        float edge = gutter + 14 * dp;
+                        slide(item, cancel ? startValue : Math.round(item.max * (x - edge) / Math.max(1, getWidth() - 2 * edge)));
+                    }
+                    if (!tracking) slider = 0;
+                    return true;
+                }
+            }
+            if (pulling || type == 1 && canPull && scroll == 0 && y > startY) {
+                drag = Math.max(0, y - startY);
+                pulling = tracking;
+                if (up && drag > Math.min(frame.viewport(getHeight()) / 3, dp * 108)) back();
+                else { publish(); if (!tracking) schedule(); }
+                return true;
+            }
             if (type == 1) move(scroll + value);
             else if (type == 2 && Math.abs(value) >= minSpeed && ValueAnimator.areAnimatorsEnabled()) {
                 coast.fling(0, scroll, 0, Math.max(-maxSpeed, Math.min(maxSpeed, value)), 0, 0, 0, limit());
@@ -229,8 +302,13 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     @Override public boolean onKeyDown(int key, KeyEvent event) {
         if (frame == null) return false;
         int i = frame.keys.get(focus, -1);
-        if (key == KeyEvent.KEYCODE_DPAD_DOWN || key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_TAB) {
-            int step = key == KeyEvent.KEYCODE_DPAD_UP || event.isShiftPressed() ? -1 : 1;
+        boolean left = key == KeyEvent.KEYCODE_DPAD_LEFT, right = key == KeyEvent.KEYCODE_DPAD_RIGHT;
+        if (i >= 0 && frame.rows[i].kind == SLIDER && (left || right)) {
+            slide(frame.rows[i], frame.rows[i].value + (left ? -1 : 1));
+            return true;
+        }
+        if (left || right || key == KeyEvent.KEYCODE_DPAD_DOWN || key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_TAB) {
+            int step = left || key == KeyEvent.KEYCODE_DPAD_UP || event.isShiftPressed() ? -1 : 1;
             if (i == -1) i = step < 0 ? frame.rows.length : frame.first(scroll) - 1;
             for (i += step; i >= 0 && i < frame.rows.length; i += step) {
                 if (frame.rows[i].kind == PANEL) continue;
@@ -240,15 +318,17 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
                 return true;
             }
         } else if (i >= 0 && (key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_SPACE)) {
-            if (event.getRepeatCount() == 0) host.activate(frame.rows[i]);
+            if (event.getRepeatCount() == 0 && frame.rows[i].kind != SLIDER) host.activate(frame.rows[i]);
             return true;
         }
         return super.onKeyDown(key, event);
     }
 
     private void reveal(int i) {
-        if (frame.tops[i] < scroll) move(frame.tops[i]);
-        else if (frame.tops[i+1] > scroll + getHeight()) move(frame.tops[i+1] - getHeight());
+        if (i >= frame.end) return;
+        int view = frame.viewport(getHeight());
+        if (frame.tops[i] < scroll + frame.handle()) move(frame.tops[i] - frame.handle());
+        else if (frame.bottom(i) > scroll + view) move(frame.bottom(i) - view);
     }
 
     @Override public void onResume() {
@@ -259,7 +339,8 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
     @Override public void onPause() {
         removeCallbacks(tick);
         removeCallbacks(redraw);
-        pending = tracking = false;
+        pending = tracking = pulling = false;
+        drag = slider = 0;
         coast.forceFinished(true);
         down = press = 0;
         super.onPause();
@@ -312,8 +393,9 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
                 root.setScrollable(limit() > 0);
                 if (scroll > 0) root.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
                 if (scroll < limit()) root.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
-                for (int i = frame.first(scroll); i < frame.rows.length && frame.tops[i] < scroll + getHeight(); i++)
+                for (int i = frame.first(scroll + frame.handle()); i < frame.end && frame.tops[i] < scroll + frame.viewport(getHeight()); i++)
                     root.addChild(SceneList.this, frame.rows[i].key);
+                for (int i = frame.end; i < frame.rows.length; i++) root.addChild(SceneList.this, frame.rows[i].key);
                 return root;
             }
             int i = frame.keys.get(key, -1);
@@ -324,23 +406,38 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
             node.setParent(SceneList.this);
             node.setPackageName(getContext().getPackageName());
             node.setClassName(item.kind == PANEL ? "android.widget.TextView" :
-                item.kind == TILE ? "android.widget.CheckBox" : "android.widget.Button");
+                item.kind == TILE ? "android.widget.CheckBox" : item.kind == SWITCH ? "android.widget.Switch" :
+                item.kind == SLIDER ? "android.widget.SeekBar" : "android.widget.Button");
             node.setContentDescription(item.description());
             node.setEnabled(true);
             if (android.os.Build.VERSION.SDK_INT >= 28 && item.kind == PANEL)
                 node.setHeading(i == 0);
-            node.setCheckable(item.kind == TILE);
-            node.setChecked(item.checked);
-            node.setClickable(item.kind != PANEL);
+            boolean toggle = item.kind == TILE || item.kind == SWITCH;
+            node.setCheckable(toggle);
+            node.setChecked(toggle && item.checked);
+            node.setSelected((item.kind == TAB || item.kind == NAV) && item.checked);
+            if (item.kind == SLIDER) {
+                node.setRangeInfo(AccessibilityNodeInfo.RangeInfo.obtain(
+                    AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INT, 0, item.max, item.value));
+                node.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS);
+                if (item.value > 0) node.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+                if (item.value < item.max) node.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+            }
+            node.setClickable(item.kind != PANEL && item.kind != SLIDER);
             node.setFocusable(true);
             node.setFocused(key == focus);
             node.setAccessibilityFocused(key == focused);
-            if (item.kind != PANEL) node.addAction(AccessibilityNodeInfo.ACTION_CLICK);
+            if (node.isClickable()) node.addAction(AccessibilityNodeInfo.ACTION_CLICK);
             node.addAction(key == focused ? AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS
                                           : AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
-            Rect bounds = new Rect(gutter, frame.tops[i] - scroll, getWidth()-gutter, frame.tops[i+1] - scroll);
+            int origin = frame.origin(getHeight()) + drag, dock = getHeight() - frame.bar;
+            int width = getWidth() - 2 * gutter;
+            int y = i < frame.end ? origin + frame.tops[i] - scroll : dock;
+            Rect bounds = new Rect(gutter + width * item.column / item.columns, y,
+                gutter + width * (item.column+1) / item.columns, y + frame.bottom(i) - frame.tops[i]);
             node.setBoundsInParent(bounds);
-            node.setVisibleToUser(isShown() && bounds.intersect(0, 0, getWidth(), getHeight()));
+            node.setVisibleToUser(isShown() && bounds.intersect(0, origin + frame.handle(), getWidth(),
+                i < frame.end ? origin + frame.viewport(getHeight()) : getHeight()));
             int[] pos = new int[2];
             getLocationOnScreen(pos);
             bounds.offset(pos[0], pos[1]);
@@ -358,7 +455,21 @@ final class SceneList extends GLSurfaceView implements GLSurfaceView.Renderer {
             }
             int i = frame.keys.get(key, -1);
             if (i < 0) return false;
-            if (action == AccessibilityNodeInfo.ACTION_CLICK && frame.rows[i].kind != PANEL) {
+            Item item = frame.rows[i];
+            if (item.kind == SLIDER) {
+                if (action == AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_PROGRESS.getId()) {
+                    if (args == null) return false;
+                    float value = args.getFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, Float.NaN);
+                    if (!Float.isFinite(value)) return false;
+                    slide(item, Math.round(value));
+                    return true;
+                }
+                if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD || action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+                    slide(item, item.value + (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ? 1 : -1));
+                    return true;
+                }
+            }
+            if (action == AccessibilityNodeInfo.ACTION_CLICK && item.kind != PANEL && item.kind != SLIDER) {
                 event(key, AccessibilityEvent.TYPE_VIEW_CLICKED);
                 host.activate(frame.rows[i]);
             } else if (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS && key != focused) {

@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from zipfile import ZipFile, ZipInfo
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 PORT = Path(__file__).resolve().parent
 ROOT = PORT.parents[1]
@@ -111,6 +111,8 @@ def package(work, lib, name, package_id):
         '--java', gen, '-o', unsigned, res)
     dex = runtime_dex(work, gen / 'org/oxura/rattle/R.java')
     with ZipFile(unsigned, 'a') as archive:
+        for notice in ('LICENSE', 'NOTICE'):
+            archive.writestr(ZipInfo('assets/' + notice), (ROOT / notice).read_bytes(), ZIP_DEFLATED)
         archive.writestr(ZipInfo('classes.dex'), dex)
         archive.writestr(ZipInfo('lib/arm64-v8a/librattle.so'), lib.read_bytes())
     run(TOOLS / 'zipalign', '-P', '16', '4', unsigned, aligned)

@@ -5,11 +5,14 @@
 mod state;
 mod screen;
 mod gesture;
+mod navigation;
+pub mod controls;
 pub mod scene;
 pub mod host;
 
 pub use state::{Reader, Text, Writer};
 pub use screen::Screen;
+pub use navigation::{Changes, Navigator};
 
 /// The model lives in place between events. Only save/restore crosses a process boundary.
 pub trait Application: Drop {
@@ -26,6 +29,8 @@ pub trait Application: Drop {
     fn restore(input: &mut Reader) -> Option<Self>;
     /// Opt in to private storage. Omit transient navigation and drafts in store().
     fn persistent() -> bool { false }
+    /// The entire application uses a single GPU surface, never native widgets.
+    fn scene_only() -> bool { false }
     fn store(&self, out: &mut Writer) { self.save(out); }
 }
 
@@ -35,6 +40,7 @@ pub enum Event<'a, M: Copy> {
     Submit(M, &'a str),
     Change(M, &'a str),
     Date(M, u32),
+    Slide(M, u32),
 }
 
 /// Only invalidate the body if the header and its bindings are still valid.

@@ -9,6 +9,9 @@ The source distribution includes the original Rattle, AnTT and x86 model
 under language/. Keep the applicable licenses and notices with their source,
 linked binaries and libraries. See docs/installation.md for build provenance.
 
+Android vector drawables: Material Design Icons by Google, Apache License 2.0.
+https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7
+
 Upstream NOTICE (paths relative to language/ in the source distribution):
 
 Rattle

@@ -120,11 +120,26 @@ Use `Surface(Material { from, to, radius, shadow }, &child)` for an ARGB gradien
 
 In Gate checks, check a gate, choose **Review remaining**, and confirm that the gate is absent. Return to all gates, rotate, and check that the original selection is intact. Persistent applications restore the model and build their initial disk-backed frame on a worker; subsequent event handlers still run on the UI thread.
 
+### Scene components and state
+
+[Pocket](../examples/pocket.rt) is a local savings journal, not a banking client. Choose **Getaway → Add deposit**, drag the slider or tap the track, then choose **Record deposit**. Check the updated total in **Goals** and undo the last deposit in **Activity**. A full goal moves to **Reached**. **Settings → Hide totals** masks totals and history on screen, not the current deposit draft or the stored file. The example has three preset targets, uses whole dollars in $5 steps and makes no transfers.
+
+```sh
+./ports/android/apk.py examples/pocket.rt
+adb install -r build/android/pocket.apk
+```
+
+- Start with `ui.theme()` and `ui.themed_page(id, theme)`. [Theme](../sdk/ui/src/controls.rt) contains editable ARGB colors, radius and spacing. Use `Text` for explicit alignment and tint, `Icon` for a bundled vector, and `Stack` to paint children in order. Set `Application::scene_only()` to true for a GPU-only app: the window then skips Android's separate hardware renderer, not the GLES surface.
+- Combine `card`, `action_button`, `switch`, `slider`, `tabs` and `navigation` with keyed scene elements. Use distinct stable keys; each choice reserves a consecutive key starting at the group key. Allow at least 48 dp per choice. Declare navigation last on the base page. A slider reports `Event::Slide` with an integer in `0..=max` (max 1–65535); use the arrow keys or accessibility range actions as alternatives to dragging.
+- [Changes](../sdk/ui/src/navigation.rt) tracks assignments made with `set` during one event. `finish()` skips unchanged updates; `commit()` requests persistence for a durable edit. A changed model rebuilds the display list once. The host reuses decoded parts for matching keyed rows, not old action tokens. This is not a dependency graph or a per-field observer.
+- `Navigator<N>` keeps up to `N` IDs including the root. Size it for the deepest route. Render the stack in `view` and save the path with transient state if needed. Use `overlay` after the base page for one bottom sheet or centered dialog. Include one Back action (`Button::Cancel`); outside taps, system Back and a downward sheet drag dismiss it. While it is open, the SDK rejects background actions. Don't use tile-only or body-only replies with overlays.
+
 Run the native objects under QEMU with `qemu-aarch64-static` installed:
 
 ```sh
 ./ports/android/apk.py examples/tasks.rt --probe ports/android/tests/tasks.c
 ./ports/android/apk.py examples/rounds.rt --probe ports/android/tests/rounds.c
+./ports/android/apk.py examples/pocket.rt --probe ports/android/tests/pocket.c
 ./ports/android/apk.py examples/warehouse-android --probe ports/android/tests/warehouse.c
 ```
 

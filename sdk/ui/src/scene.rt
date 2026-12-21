@@ -5,7 +5,13 @@ use crate::Screen;
 use crate::screen::{PRESS, TOGGLE};
 
 #[derive(Clone, Copy)]
-pub enum Style { Title, Body, Note, Action, InverseTitle, InverseBody, InverseNote }
+pub enum Style { Title, Body, Note, Action, InverseTitle, InverseBody, InverseNote, Amount, Caption }
+
+#[derive(Clone, Copy)]
+pub enum Align { Start, Center, End }
+
+#[derive(Clone, Copy)]
+pub enum Symbol { Wallet, History, Tune, Plane, Camera, Shield, Back, Next }
 
 /// Linear ARGB gradient, with corner radius and shadow softness in dp.
 #[derive(Clone, Copy)]
@@ -23,6 +29,9 @@ pub enum Element<'a> {
     Row(u32, &'a [Cell<'a>]),
     Column(u32, &'a [Cell<'a>]),
     Label(Style, &'a str),
+    Text(Style, Align, u32, &'a str),
+    Icon(Symbol, u32),
+    Stack(&'a [Element<'a>]),
     Progress(u32),
     Inset(u32, u32, &'a Element<'a>),
     Surface(Material, &'a Element<'a>),
@@ -32,6 +41,57 @@ pub enum Element<'a> {
 #[derive(Clone, Copy)]
 struct Rect { x: u32, y: u32, w: u32, h: u32 }
 
+// One cursor per ancestor, not one native stack frame per layout level.
+#[derive(Clone, Copy)]
+struct Cursor<'a> {
+    rect: Rect,
+    node: &'a Element<'a>,
+    index: usize,
+    start: u32,
+    free: u32,
+    flexible: u32,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(rect: Rect, node: &'a Element<'a>) -> Self {
+        Self { rect, node, index: 0, start: 0, free: 0, flexible: 0 }
+    }
+
+    fn next(&mut self) -> Option<Self> {
+        let mut child = self.rect;
+        let node = match self.node {
+            Element::Stack(items) => items.get(self.index)?,
+            Element::Row(gap, cells) | Element::Column(gap, cells) => {
+                let cell = cells.get(self.index)?;
+                let horizontal = matches!(self.node, Element::Row(_, _));
+                let extent = if horizontal { child.w } else { child.h };
+                if self.index == 0 {
+                    self.free = extent;
+                    for (i, part) in cells.iter().enumerate() {
+                        if i > 0 { self.free = self.free.saturating_sub(*gap); }
+                        if part.0 == 0 { self.flexible += 1; }
+                        else { self.free = self.free.saturating_sub(part.0); }
+                    }
+                }
+                let span = if cell.0 != 0 { cell.0 } else {
+                    let share = self.free / self.flexible;
+                    self.free -= share;
+                    self.flexible -= 1;
+                    share
+                };
+                let size = span.min(extent - self.start);
+                if horizontal { child.x += self.start; child.w = size; }
+                else { child.y += self.start; child.h = size; }
+                self.start = (self.start + size).saturating_add(*gap).min(extent);
+                &cell.1
+            }
+            _ => return None,
+        };
+        self.index += 1;
+        Some(Self::new(child, node))
+    }
+}
+
 impl Rect {
     fn paint<M: Copy>(&self, ui: &mut Screen<M>, kind: u8, text: &str) {
         if self.w != 0 && self.h != 0 {
@@ -39,9 +99,49 @@ impl Rect {
         }
     }
 
-    fn draw<M: Copy>(&self, ui: &mut Screen<M>, element: &Element, depth: u32) {
-        assert!(depth <= 16);
+    fn draw<M: Copy>(&self, ui: &mut Screen<M>, root: &Element) {
+        let mut path = [Cursor::new(*self, root); 17];
+        let mut depth = 0;
+        loop {
+            let current = &mut path[depth];
+            let rect = current.rect;
+            let next = match current.node {
+                Element::Surface(material, inner) if current.index == 0 && rect.w > 0 && rect.h > 0 => {
+                    current.index = 1;
+                    ui.material(rect.x | (rect.y << 16), rect.w | (rect.h << 16), material.from, material.to,
+                        material.radius as u32 | ((material.shadow as u32) << 16));
+                    Some(Cursor::new(rect, inner))
+                }
+                Element::Inset(dx, dy, inner) if current.index == 0 => {
+                    current.index = 1;
+                    let x = (*dx).min(rect.w / 2);
+                    let y = (*dy).min(rect.h / 2);
+                    Some(Cursor::new(Rect { x: rect.x + x, y: rect.y + y, w: rect.w - 2*x, h: rect.h - 2*y }, inner))
+                }
+                Element::Stack(_) | Element::Row(_, _) | Element::Column(_, _) => current.next(),
+                _ => { rect.leaf(ui, current.node); None }
+            };
+            if let Some(child) = next {
+                depth += 1;
+                assert!(depth < path.len());
+                path[depth] = child;
+            } else if depth == 0 { break; }
+            else { depth -= 1; }
+        }
+    }
+
+    fn leaf<M: Copy>(&self, ui: &mut Screen<M>, element: &Element) {
+        if self.w == 0 || self.h == 0 { return; }
         match element {
+            Element::Icon(symbol, color) => {
+                ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color, 0x10000 | *symbol as u32, "");
+            }
+            Element::Text(style, align, color, text) => {
+                ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color,
+                    *style as u32 | ((*align as u32) << 8), text);
+            }
+            Element::Label(Style::Amount, text) => self.paint(ui, 40, text),
+            Element::Label(Style::Caption, text) => self.paint(ui, 41, text),
             Element::Label(style, text) => {
                 let kind = match style {
                     Style::InverseTitle => 36,
@@ -51,51 +151,13 @@ impl Rect {
                 };
                 self.paint(ui, kind, text);
             }
-            Element::Inset(dx, dy, inner) => {
-                let x = (*dx).min(self.w / 2);
-                let y = (*dy).min(self.h / 2);
-                Rect { x: self.x + x, y: self.y + y, w: self.w - 2*x, h: self.h - 2*y }
-                    .draw(ui, inner, depth + 1);
-            }
-            Element::Surface(material, inner) => {
-                if self.w > 0 && self.h > 0 {
-                    ui.material(self.x | (self.y << 16), self.w | (self.h << 16),
-                        material.from, material.to, material.radius as u32 | ((material.shadow as u32) << 16));
-                    self.draw(ui, inner, depth + 1);
-                }
-            }
             Element::Progress(value) => {
                 self.paint(ui, 30, "");
                 let mut fill = *self;
                 fill.w = self.w * (*value).min(100) / 100;
                 fill.paint(ui, 31, "");
             }
-            Element::Space => {}
-            Element::Row(gap, cells) | Element::Column(gap, cells) => {
-                let horizontal = matches!(element, Element::Row(_, _));
-                let extent = if horizontal { self.w } else { self.h };
-                let mut free = extent;
-                let mut flexible = 0;
-                for (i, cell) in cells.iter().enumerate() {
-                    if i != 0 { free = free.saturating_sub(*gap); }
-                    if cell.0 == 0 { flexible += 1; } else { free = free.saturating_sub(cell.0); }
-                }
-                let mut start = 0;
-                for cell in cells.iter() {
-                    let span = if cell.0 != 0 { cell.0 } else {
-                        let share = free / flexible;
-                        free -= share;
-                        flexible -= 1;
-                        share
-                    };
-                    let size = span.min(extent - start);
-                    let mut child = *self;
-                    if horizontal { child.x += start; child.w = size; }
-                    else { child.y += start; child.h = size; }
-                    child.draw(ui, &cell.1, depth + 1);
-                    start = (start + size).saturating_add(*gap).min(extent);
-                }
-            }
+            _ => {}
         }
     }
 }
@@ -105,13 +167,18 @@ impl<'a, M: Copy> Screen<'a, M> {
     pub fn width(&self) -> u32 { (self.viewport & 65535).max(1) }
 
     /// Reserve line space for the system font size. Never shrink the touch target.
-    pub fn scaled(&self, dp: u32) -> u32 { (dp * (self.viewport >> 16).max(100) + 99) / 100 }
+    pub fn scaled(&self, dp: u32) -> u32 { (dp * ((self.viewport >> 16) & 32767).max(100) + 99) / 100 }
 
-    fn contents(&mut self, height: u32, root: &Element) {
-        assert!(height > 0 && height <= 65535);
-        let w = self.width();
-        self.widget(25, w, height, "");
-        Rect { x: 0, y: 0, w, h: height }.draw(self, root, 0);
+    pub(crate) fn cell(&mut self, index: u32, count: u32, height: u32, root: &Element) {
+        assert!(height > 0 && height <= 65535 && index < count && count <= 128);
+        let w = self.width() / count;
+        let group = index << 16 | (count - 1) << 24;
+        self.widget(25, group | w, height, "");
+        Rect { x: 0, y: 0, w, h: height }.draw(self, root);
+    }
+
+    pub(crate) fn contents(&mut self, height: u32, root: &Element) {
+        self.cell(0, 1, height, root);
     }
 
     /// Start a full scene frame. Changing the ID triggers a page transition.

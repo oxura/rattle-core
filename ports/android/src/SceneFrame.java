@@ -11,15 +11,18 @@ import java.util.ArrayList;
 final class SceneFrame {
     static final int BODY = 17, PANEL = 23, TILE = 24, SIZE = 25, TITLE = 26, ACTION = 29,
         TRACK = 30, FILL = 31, SURFACE = 32, BUTTON = 33, BACK = 34, PAGE = 35,
-        INVERSE_TITLE = 36, INVERSE_NOTE = 38;
-    final int page, back;
+        INVERSE_TITLE = 36, INVERSE_NOTE = 38, PAINT = 39, AMOUNT = 40, CAPTION = 41,
+        SLIDER = 42, SWITCH = 43, TAB = 44, NAV = 45, SHEET = 46, DIALOG = 47;
+    final int page, back, background, layer, end, bar, padding;
+    final SceneFrame below;
     final Item[] rows;
     final int[] tops;
     final SparseIntArray keys;
 
     static boolean starts(ByteBuffer b) {
         int kind = b.get(0) & 127;
-        return kind == PAGE || kind == PANEL || kind == TILE || kind == BUTTON || kind == BACK;
+        return kind == PAGE || kind == PANEL || kind == TILE || kind == BUTTON || kind == BACK
+            || kind >= SLIDER && kind <= NAV;
     }
 
     static final class Part {
@@ -41,7 +44,12 @@ final class SceneFrame {
                 shadow = data.getShort() & 65535;
                 text = null;
             } else {
-                from = to = radius = shadow = 0;
+                if (kind == PAINT) {
+                    from = data.getInt();
+                    to = data.getInt();
+                    length -= 8;
+                } else from = to = 0;
+                radius = shadow = 0;
                 if (length == 0) text = null;
                 else {
                     text = new String(data.array(), data.position(), length, StandardCharsets.UTF_8);
@@ -52,19 +60,32 @@ final class SceneFrame {
     }
 
     static final class Item {
-        final int key, kind, token, width, height;
+        final int key, kind, token, width, height, column, columns, value, max;
         final boolean checked;
-        private byte[] source;
-        private final int start, count;
-        private Part[] decoded;
+        private final String label;
+        private final byte[] source;
+        private final int start, count, stop;
+        private volatile Part[] decoded;
 
         Item(ByteBuffer data, int flags) {
             kind = flags & 127;
             checked = (flags & 128) != 0;
             key = data.getInt();
             token = data.getInt();
-            if (data.getShort() != 0 || data.get() != SIZE) throw new IllegalStateException("Missing scene bounds");
-            width = data.getInt();
+            int length = data.getShort() & 65535;
+            if (kind == SLIDER) {
+                value = data.getInt();
+                max = data.getInt();
+                label = new String(data.array(), data.position(), length - 8, StandardCharsets.UTF_8);
+                data.position(data.position() + length - 8);
+            } else {
+                value = max = 0;
+                label = null;
+            }
+            if (data.get() != SIZE) throw new IllegalStateException("Missing scene bounds");
+            width = data.getShort() & 65535;
+            column = data.get() & 255;
+            columns = (data.get() & 255) + 1;
             height = data.getInt();
             data.getShort();
             source = data.array();
@@ -73,11 +94,21 @@ final class SceneFrame {
             while (true) {
                 int pos = data.position();
                 int op = data.get(pos) & 255;
-                if (!(op >= TITLE && op <= SURFACE || op >= INVERSE_TITLE && op <= INVERSE_NOTE)) break;
+                if (!(op >= TITLE && op <= SURFACE || op >= INVERSE_TITLE && op <= CAPTION)) break;
                 data.position(pos + 11 + (data.getShort(pos + 9) & 65535));
                 n++;
             }
             count = n;
+            stop = data.position();
+        }
+
+        // Tokens must be fresh, even if the visual part of a keyed row didn't change.
+        void reuse(Item old) {
+            Part[] prior = old.decoded;
+            if (prior == null || stop - start != old.stop - old.start) return;
+            for (int p = start; p < stop; p++)
+                if (source[p] != old.source[old.start + p - start]) return;
+            decoded = prior;
         }
 
         // Either accessibility or the render thread may need a row first.
@@ -86,14 +117,15 @@ final class SceneFrame {
             if (decoded == null) {
                 ByteBuffer data = ByteBuffer.wrap(source).order(ByteOrder.LITTLE_ENDIAN);
                 data.position(start);
-                decoded = new Part[count];
-                for (int i = 0; i < count; i++) decoded[i] = new Part(data, data.get() & 255);
-                source = null;
+                Part[] parts = new Part[count];
+                for (int i = 0; i < count; i++) parts[i] = new Part(data, data.get() & 255);
+                decoded = parts;
             }
             return decoded;
         }
 
         String description() {
+            if (label != null) return label;
             StringBuilder label = new StringBuilder();
             for (Part part : parts()) if (part.text != null) {
                 if (label.length() != 0) label.append(", ");
@@ -103,25 +135,36 @@ final class SceneFrame {
         }
     }
 
-    SceneFrame(SceneFrame previous, ByteBuffer scratch, boolean patch, float density) {
+    static SceneFrame read(SceneFrame previous, ByteBuffer scratch, boolean patch, float density) {
         byte[] records = new byte[scratch.remaining()];
         scratch.get(records);
         ByteBuffer data = ByteBuffer.wrap(records).order(ByteOrder.LITTLE_ENDIAN);
-        int id = patch ? previous.page : 0, pop = patch ? previous.back : -1;
+        SceneFrame base = previous != null && previous.below != null ? previous.below : previous;
+        SceneFrame main = new SceneFrame(base, data, patch, density, null);
+        if (data.get(data.position()) == 0) return main;
+        return new SceneFrame(previous, data, false, density, main);
+    }
+
+    private SceneFrame(SceneFrame previous, ByteBuffer data, boolean patch, float density, SceneFrame base) {
+        below = base;
+        layer = base == null ? PAGE : data.get(data.position());
+        padding = Math.round((layer == SHEET ? 28 : layer == DIALOG ? 16 : 12) * density);
+        boolean header = !patch && data.get(data.position()) == layer;
+        background = header ? data.getInt(data.position()+1) : patch ? previous.background : 0;
+        page = header ? data.getInt(data.position()+5) : patch ? previous.page : 0;
+        if (header) data.position(data.position() + 11);
+        int pop = patch ? previous.back : -1, dock = patch ? previous.end : -1;
         keys = patch ? previous.keys : new SparseIntArray();
         ArrayList<Item> list = patch ? null : new ArrayList<>();
         Item[] updated = patch ? previous.rows.clone() : null;
         boolean resize = !patch;
-        if (data.get(0) == PAGE && !patch) {
-            id = data.getInt(5);
-            data.position(11);
-        }
         while (true) {
-            int bits = data.get() & 255;
-            if (bits == 0) break;
+            int bits = data.get(data.position()) & 255;
+            if (bits == 0 || bits == SHEET || bits == DIALOG) break;
+            data.get();
             int kind = bits & 127;
             if (kind == BODY) { data.position(data.position() + 10); continue; }
-            if (kind != PANEL && kind != TILE && kind != BUTTON && kind != BACK)
+            if (kind != PANEL && kind != TILE && kind != BUTTON && kind != BACK && !(kind >= SLIDER && kind <= NAV))
                 throw new IllegalStateException("Cannot mix widgets and scene items");
             Item item = new Item(data, bits);
             int index = keys.get(item.key, -1);
@@ -136,26 +179,55 @@ final class SceneFrame {
                     if (pop != -1) throw new IllegalStateException("Duplicate Back action");
                     pop = list.size();
                 }
+                if (kind == NAV && dock < 0) dock = list.size();
+                if (dock >= 0 && kind != NAV) throw new IllegalStateException("Navigation must be last");
+                if (previous != null && previous.page == page) {
+                    int old = previous.keys.get(item.key, -1);
+                    if (old >= 0) item.reuse(previous.rows[old]);
+                }
                 keys.put(item.key, list.size());
                 list.add(item);
             }
         }
-        page = id;
+        if (base != null && (pop < 0 || data.get(data.position()) != 0 || dock >= 0))
+            throw new IllegalStateException("An overlay needs one Back action and no navigation bar");
         back = pop;
         rows = patch ? updated : list.toArray(new Item[list.size()]);
+        end = dock < 0 ? rows.length : dock;
+        bar = end < rows.length ? Math.round(rows[end].height * density) : 0;
         if (!resize) tops = previous.tops;
         else {
             tops = new int[rows.length + 1];
-            tops[0] = Math.round(12 * density);
-            for (int i = 0; i < rows.length; i++) tops[i+1] = tops[i] + Math.round(rows[i].height * density);
+            tops[0] = padding;
+            for (int i = 0; i < rows.length; ) {
+                int next = i + rows[i].columns;
+                if (next > rows.length || i == end && next != rows.length)
+                    throw new IllegalStateException("Incomplete scene row");
+                for (int j = i; j < next; j++) tops[j] = tops[i];
+                tops[next] = tops[i] + Math.round(rows[i].height * density);
+                i = next;
+            }
         }
     }
 
+    int bottom(int i) { return tops[i - rows[i].column + rows[i].columns]; }
+    int handle() { return layer == SHEET ? padding : 0; }
+
+    int origin(int height) {
+        if (below == null) return 0;
+        int free = Math.max(0, height - tops[end] - padding);
+        return layer == SHEET ? free : free / 2;
+    }
+
+    int viewport(int height) {
+        return height - bar - origin(height) * (layer == DIALOG ? 2 : 1);
+    }
+
     int first(int y) {
-        int lo = 0, hi = rows.length;
+        int lo = 0, hi = end;
         while (lo < hi) {
             int mid = (lo + hi) >>> 1;
-            if (tops[mid+1] <= y) lo = mid+1;
+            if (bottom(mid) <= y) lo = mid+1;
             else hi = mid;
         }
         return lo;

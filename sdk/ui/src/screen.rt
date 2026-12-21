@@ -6,6 +6,7 @@ pub(crate) const TOGGLE: u64 = 2;
 pub(crate) const SUBMIT: u64 = 3;
 pub(crate) const CHANGE: u64 = 8;
 pub(crate) const DATE: u64 = 9;
+pub(crate) const SLIDE: u64 = 14;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Binding<M: Copy> {
@@ -13,6 +14,7 @@ pub(crate) struct Binding<M: Copy> {
     pub token: u32,
     pub key: u32,
     pub message: M,
+    pub limit: u32,
 }
 
 pub(crate) struct Bindings<M: Copy> {
@@ -20,14 +22,15 @@ pub(crate) struct Bindings<M: Copy> {
     generation: u32,
     count: usize,
     prefix: usize,
+    first: usize,
 }
 
 impl<M: Copy> Bindings<M> {
-    pub fn new() -> Self { Self { slots: [None; 128], generation: 0, count: 0, prefix: 0 } }
+    pub fn new() -> Self { Self { slots: [None; 128], generation: 0, count: 0, prefix: 0, first: 0 } }
 
     pub fn lookup(&self, token: u32) -> Option<Binding<M>> {
         let index = (token & 127) as usize;
-        if index >= self.count { return None; }
+        if index < self.first || index >= self.count { return None; }
         let binding = self.slots[index]?;
         if binding.token == token { Some(binding) } else { None }
     }
@@ -46,7 +49,10 @@ impl<'a, M: Copy> Screen<'a, M> {
     pub(crate) fn new(bytes: &'a mut [u8], bindings: &'a mut Bindings<M>, body_only: bool,
                       viewport: u32, patch: Option<Binding<M>>) -> Self {
         bindings.generation = bindings.generation.wrapping_add(128);
-        if patch.is_none() { bindings.count = if body_only { bindings.prefix } else { 0 }; }
+        if patch.is_none() {
+            bindings.count = if body_only { bindings.prefix } else { 0 };
+            bindings.first = 0;
+        }
         Self { out: Writer::new(bytes), label: 0, bindings, viewport, patch }
     }
 
@@ -96,8 +102,29 @@ impl<'a, M: Copy> Screen<'a, M> {
             i
         };
         let token = self.bindings.generation | i as u32;
-        self.bindings.slots[i] = Some(Binding { kind: event, token, key, message });
+        self.bindings.slots[i] = Some(Binding { kind: event, token, key, message, limit: 0 });
         self.widget(kind, key, token, label);
+    }
+
+    pub(crate) fn range(&mut self, key: u32, message: M, label: &str, value: u32, max: u32) {
+        self.control(42, key, "", SLIDE, message);
+        if self.out.failed { return; }
+        self.bindings.slots[self.bindings.count - 1].as_mut().unwrap().limit = max;
+        self.out.word(value);
+        self.out.word(max);
+        self.append(label);
+    }
+
+    pub(crate) fn foreground(&mut self) {
+        // Reject even a valid token from the obscured part of this very frame.
+        self.bindings.first = self.bindings.count;
+    }
+
+    pub(crate) fn paint(&mut self, xy: u32, size: u32, color: u32, style: u32, text: &str) {
+        self.widget(39, xy, size, "");
+        self.out.word(color);
+        self.out.word(style);
+        self.append(text);
     }
 
     pub fn component<C: Component<M>>(&mut self, component: &C) { component.view(self); }

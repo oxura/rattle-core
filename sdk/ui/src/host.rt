@@ -2,7 +2,7 @@
 //! Wire format private to the SDK and its host. Session bytes are never a snapshot.
 use crate::{Application, Event, Reader, Reply, Screen, Writer};
 use crate::gesture::Gesture;
-use crate::screen::{Bindings, CHANGE, DATE, PRESS, SUBMIT, TOGGLE};
+use crate::screen::{Bindings, CHANGE, DATE, PRESS, SLIDE, SUBMIT, TOGGLE};
 
 const OPEN: u64 = 0;
 const SAVE: u64 = 4;
@@ -30,12 +30,28 @@ fn load<A: Application>(bytes: &[u8]) -> Option<A> {
     if input.rest.is_empty() { Some(app) } else { None }
 }
 
+// Keep the temporary 128-slot binding table off the stack while rendering or dispatching.
+#[inline(never)]
+unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapshot: &[u8]) -> u32 {
+    let mut flags = 0;
+    let app = if snapshot.is_empty() {
+        A::init()
+    } else if let Some(saved) = load::<A>(snapshot) {
+        saved
+    } else {
+        flags = RESET_DRAFTS;
+        A::init()
+    };
+    unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport, gesture: Gesture::new() }); }
+    flags
+}
+
 /// The host owns a private zeroed 80 KiB buffer. Serialize calls, never touch the
 /// last 16 KiB and CLOSE before releasing it. The final byte marks a live Session.
 pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, value: u32) -> u64 {
     let attach = op & ATTACH_STORE != 0;
     let op = op & !ATTACH_STORE;
-    if op == CONFIG { return A::persistent() as u64; }
+    if op == CONFIG { return A::persistent() as u64 | ((A::scene_only() as u64) << 1); }
     if core::mem::size_of::<Session<A>>() >= SESSION { return 0; }
     let ptr = unsafe { buffer.add(SCRATCH) } as *mut Session<A>;
     if !ptr.is_aligned() { return 0; }
@@ -51,17 +67,8 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     let n = value as usize;
     let mut flags = 0u32;
     if op == OPEN {
-        let app = if n == 0 {
-            A::init()
-        } else if n > SCRATCH {
-            return 0;
-        } else if let Some(saved) = load::<A>(&bytes[..n]) {
-            saved
-        } else {
-            flags = RESET_DRAFTS;
-            A::init()
-        };
-        unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport: token, gesture: Gesture::new() }); }
+        if n > SCRATCH { return 0; }
+        flags = unsafe { initialize(ptr, token, &bytes[..n]) };
         *live = 1;
     }
     if *live == 0 { return 0; }
@@ -87,6 +94,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
             PRESS => Event::Press(message),
             TOGGLE if value <= 1 => Event::Toggle(message, value != 0),
             DATE => Event::Date(message, value),
+            SLIDE if value <= binding.limit => Event::Slide(message, value),
             SUBMIT | CHANGE if n <= MAX_INPUT => {
                 let Ok(text) = core::str::from_utf8(&bytes[..n]) else { return 0; };
                 if op == CHANGE { Event::Change(message, text) } else { Event::Submit(message, text) }

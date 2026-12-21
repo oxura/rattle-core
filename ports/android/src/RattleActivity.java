@@ -59,8 +59,13 @@ public final class RattleActivity extends Activity {
         int margin = Math.max(24, (config.screenWidthDp - 580) / 2);
         gutter = dp(margin);
         viewport = Math.max(1, config.screenWidthDp - 2 * margin) | (Math.round(config.fontScale * 100) << 16);
+        if ((config.uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
+                == android.content.res.Configuration.UI_MODE_NIGHT_YES) viewport |= Integer.MIN_VALUE;
         stackMetrics = config.fontScale > 1.3f || config.screenWidthDp < 320;
-        if (render(buffer, CONFIG, 0, 0) == 1) store = new LocalStore(getFilesDir());
+        long options = render(buffer, CONFIG, 0, 0);
+        // Scene-only windows already have an EGL renderer. Don't start another one for the decor.
+        if ((options & 2) == 0) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
+        if ((options & 1) != 0) store = new LocalStore(getFilesDir());
         byte[] model = saved == null ? null : saved.getByteArray("model");
         resetDrafts = saved != null && (model == null || model.length < 4 || model.length > CAPACITY);
         if (model != null && !resetDrafts) {
@@ -222,8 +227,10 @@ public final class RattleActivity extends Activity {
                         buffer.limit(CAPACITY).putInt(0, x).putInt(4, y);
                         return render(buffer, op, time, slop);
                     }
+                    public void slide(SceneFrame.Item item, int value) { dispatch(14, item.token, value); }
                     public void activate(SceneFrame.Item item) {
-                        if (item.kind == SceneFrame.TILE) dispatch(TOGGLE, item.token, item.checked ? 0 : 1);
+                        if (item.kind == SceneFrame.TILE || item.kind == SceneFrame.SWITCH)
+                            dispatch(TOGGLE, item.token, item.checked ? 0 : 1);
                         else dispatch(PRESS, item.token, 0);
                     }
                 });

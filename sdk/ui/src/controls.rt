@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Components resolve to the same flat scene as user-defined elements.
+use crate::Screen;
+use crate::scene::{Align::*, Cell, Element, Element::*, Material, Style::*, Symbol};
+use crate::screen::{PRESS, TOGGLE};
+
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub canvas: u32,
+    pub surface: u32,
+    pub ink: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub on_accent: u32,
+    pub track: u32,
+    pub danger: u32,
+    pub radius: u16,
+    pub gap: u32,
+}
+
+pub fn solid(color: u32, radius: u16) -> Material {
+    Material { from: color, to: color, radius, shadow: 0 }
+}
+
+pub enum Button { Primary, Secondary, Destructive, Cancel }
+pub enum Overlay { Sheet, Dialog }
+
+impl<'a, M: Copy> Screen<'a, M> {
+    pub fn dark(&self) -> bool { self.viewport >> 31 != 0 }
+
+    pub fn theme(&self) -> Theme {
+        if self.dark() {
+            Theme { canvas: 0xff10191c, surface: 0xff1d2a2e, ink: 0xfff4f8f6, muted: 0xffb0c3c5,
+                accent: 0xff74e2bd, on_accent: 0xff0a342d, track: 0xff405358, danger: 0xffae3234,
+                radius: 18, gap: 10 }
+        } else {
+            Theme { canvas: 0xfff2f5f4, surface: 0xffffffff, ink: 0xff122925, muted: 0xff506764,
+                accent: 0xff006953, on_accent: 0xffffffff, track: 0xffdbe5e3, danger: 0xffb82032,
+                radius: 18, gap: 10 }
+        }
+    }
+
+    pub fn themed_page(&mut self, id: u32, t: Theme) {
+        assert!(id > 0);
+        self.widget(35, t.canvas, id, "");
+    }
+
+    /// Declare after the background. Follow with the modal's content and a Cancel button.
+    pub fn overlay(&mut self, id: u32, t: Theme, kind: Overlay) {
+        assert!(id > 0);
+        self.foreground();
+        self.widget(match kind { Overlay::Sheet => 46, Overlay::Dialog => 47 }, t.surface, id, "");
+    }
+
+    pub fn card(&mut self, key: u32, msg: M, t: Theme, height: u32, content: &Element) {
+        self.scene_action(key, msg, false, height.max(48) + t.gap,
+            &Inset(0, t.gap / 2, &Surface(solid(t.surface, t.radius), &Inset(16, 0, content))));
+    }
+
+    pub fn action_button(&mut self, key: u32, msg: M, t: Theme, kind: Button, label: &str) {
+        let (bg, fg, back) = match kind {
+            Button::Primary => (t.accent, t.on_accent, false),
+            Button::Secondary => (t.surface, t.accent, false),
+            Button::Destructive => (t.danger, 0xffffffff, false),
+            Button::Cancel => (0, t.accent, true),
+        };
+        self.scene_action(key, msg, back, self.scaled(28) + 30,
+            &Inset(0, 4, &Surface(solid(bg, t.radius), &Text(Action, Center, fg, label))));
+    }
+
+    pub fn switch(&mut self, key: u32, msg: M, t: Theme, label: &str, on: bool) {
+        let thumb = Surface(solid(0xffffffff, 12), &Space);
+        let sides = if on { [Cell(0, Space), Cell(24, thumb)] } else { [Cell(24, thumb), Cell(0, Space)] };
+        let bar = Surface(solid(if on { t.accent } else { t.muted }, 16), &Inset(3, 3, &Row(0, &sides)));
+        let line = [Cell(0, Space), Cell(30, bar), Cell(0, Space)];
+        let cells = [Cell(0, Text(Action, Start, t.ink, label)), Cell(50, Column(0, &line))];
+        self.control(if on { 171 } else { 43 }, key, "", TOGGLE, msg);
+        self.contents(self.scaled(28) + 34, &Surface(solid(t.surface, t.radius), &Inset(16, 0, &Row(8, &cells))));
+    }
+
+    /// Positions are integers from zero through max, inclusive. The host sends Event::Slide.
+    pub fn slider(&mut self, key: u32, msg: M, t: Theme, label: &str, value: u32, max: u32) {
+        assert!(max > 0 && max <= 65535 && value <= max);
+        let span = self.width().saturating_sub(28);
+        let x = (span * value + max / 2) / max;
+        let fill = [Cell(x + 14, Surface(solid(t.accent, 3), &Space)), Cell(0, Space)];
+        let line = [Surface(solid(t.track, 3), &Space), Row(0, &fill)];
+        let dot = Surface(solid(t.accent, 13), &Inset(4, 4, &Surface(solid(t.surface, 9), &Space)));
+        let knob = [Cell(x + 1, Space), Cell(26, dot), Cell(0, Space)];
+        let layers = [Inset(0, 23, &Stack(&line)), Inset(0, 13, &Row(0, &knob))];
+        self.range(key, msg, label, value, max);
+        self.contents(52, &Stack(&layers));
+    }
+
+    pub fn tabs(&mut self, key: u32, t: Theme, selected: usize, choices: &[(M, &str)]) {
+        assert!(selected < choices.len() && self.width() >= choices.len() as u32 * 48);
+        for (i, &(msg, label)) in choices.iter().enumerate() {
+            let active = i == selected;
+            let text = Text(Action, Center, if active { t.ink } else { t.muted }, label);
+            let face = if active { Surface(solid(t.surface, 11), &text) } else { text };
+            self.control(if active { 172 } else { 44 }, key + i as u32, "", PRESS, msg);
+            self.cell(i as u32, choices.len() as u32, self.scaled(26) + 28,
+                &Inset(0, 6, &Surface(solid(t.track, 12), &Inset(3, 3, &face))));
+        }
+    }
+
+    /// The bar is pinned below the scrolling content. It must be the final row on its page.
+    pub fn navigation(&mut self, key: u32, t: Theme, selected: usize, choices: &[(M, Symbol, &str)]) {
+        assert!(selected < choices.len() && self.width() >= choices.len() as u32 * 48);
+        for (i, &(msg, icon, label)) in choices.iter().enumerate() {
+            let active = i == selected;
+            let color = if active { t.accent } else { t.muted };
+            let mark = [Cell(0, Space), Cell(32, Surface(solid(color, 2), &Space)), Cell(0, Space)];
+            let indicator = if active { Row(0, &mark) } else { Space };
+            let content = [Cell(3, indicator), Cell(7, Space), Cell(25, Icon(icon, color)),
+                Cell(self.scaled(20), Text(Caption, Center, color, label)), Cell(0, Space)];
+            self.control(if active { 173 } else { 45 }, key + i as u32, "", PRESS, msg);
+            self.cell(i as u32, choices.len() as u32, self.scaled(20) + 44, &Column(0, &content));
+        }
+    }
+}

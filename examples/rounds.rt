@@ -17,6 +17,8 @@ impl Application for App {
     type Message = usize;
     const VERSION: u32 = 1;
 
+    fn scene_only() -> bool { true }
+
     fn init() -> Self {
         let mut names = Vec::with_capacity(COUNT);
         for n in 1..=COUNT {

@@ -7,6 +7,7 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.text.Layout;
 import android.text.StaticLayout;
 import android.text.TextPaint;
@@ -33,14 +34,21 @@ final class SceneGpu {
     private int width, height, program, viewport, shift, vbo, atlas, atlasWidth, atlasHeight;
     private int blur, step, fbo, lowWidth, lowHeight;
     private final int[] layers = new int[2];
-    private final TextPaint[] fonts = new TextPaint[4];
+    private static final int[] ICONS = {
+        R.drawable.ic_account_balance_wallet, R.drawable.ic_history, R.drawable.ic_tune,
+        R.drawable.ic_airplanemode_active, R.drawable.ic_photo_camera, R.drawable.ic_security,
+        R.drawable.ic_arrow_back_ios_new, R.drawable.ic_chevron_right
+    };
+    private final Mask[] icons = new Mask[ICONS.length];
+    private final TextPaint[] fonts = new TextPaint[6];
     private final HashMap<String, Mask>[] cache;
     private int nextX, nextY, line;
     private Bitmap scratch;
     private final Canvas canvas = new Canvas();
     private ByteBuffer pixels;
     private SceneFrame last;
-    private int lastScroll;
+    private int lastScroll, lastPull, exitScroll, exitPull;
+    private SceneFrame exiting;
     private long started;
     private boolean reverse;
 
@@ -53,8 +61,8 @@ final class SceneGpu {
         muted = context.getColor(R.color.muted);
         accent = context.getColor(R.color.accent);
         background = context.getColor(R.color.background);
-        cache = new HashMap[4];
-        int[] sizes = {30, 18, 14, 16};
+        cache = new HashMap[fonts.length];
+        int[] sizes = {30, 18, 14, 16, 40, 12};
         for (int i = 0; i < fonts.length; i++) {
             cache[i] = new HashMap<>();
             TextPaint font = fonts[i] = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
@@ -62,6 +70,7 @@ final class SceneGpu {
                 context.getResources().getDisplayMetrics()));
             font.setColor(Color.WHITE);
             if (i != 2) font.setTypeface(Typeface.create("sans-serif-medium", 0));
+            if (i == 4) font.setLetterSpacing(-.035f);
         }
     }
 
@@ -125,7 +134,7 @@ final class SceneGpu {
     void resize(int w, int h) {
         width = w;
         height = h;
-        last = null;
+        last = exiting = null;
         started = 0;
         lowWidth = lowHeight = 0;
         // One line must fit, but a landscape screen doesn't need a square atlas.
@@ -139,6 +148,7 @@ final class SceneGpu {
 
     private void clearAtlas() {
         for (HashMap<String, Mask> map : cache) map.clear();
+        java.util.Arrays.fill(icons, null);
         nextX = nextY = line = 0;
     }
 
@@ -157,6 +167,23 @@ final class SceneGpu {
             .setAlignment(Layout.Alignment.ALIGN_NORMAL).setIncludePad(false).setMaxLines(1)
             .setEllipsize(TextUtils.TruncateAt.END).build();
         int h = Math.min(layout.getHeight(), atlasHeight - 2);
+        mask = upload(w, h, layout, null);
+        mask.available = available;
+        cache[style].put(text, mask);
+        return mask;
+    }
+
+    private Mask icon(int index) {
+        if (icons[index] == null) {
+            int size = Math.round(26 * dp);
+            Drawable vector = context.getDrawable(ICONS[index]);
+            vector.setBounds(0, 0, size, size);
+            icons[index] = upload(size, size, null, vector);
+        }
+        return icons[index];
+    }
+
+    private Mask upload(int w, int h, StaticLayout layout, Drawable vector) {
         int stride = (w + 5) & ~3, rows = h + 2;
         if (nextX + stride > atlasWidth) { nextY += line; line = nextX = 0; }
         if (nextY + rows > atlasHeight) { flush(); clearAtlas(); }
@@ -167,15 +194,15 @@ final class SceneGpu {
         scratch.eraseColor(0);
         canvas.setBitmap(scratch);
         canvas.translate(1, 1);
-        layout.draw(canvas);
+        if (vector == null) layout.draw(canvas);
+        else vector.draw(canvas);
         canvas.setBitmap(null);
         pixels.clear();
         scratch.copyPixelsToBuffer(pixels);
         pixels.flip();
         glTexSubImage2D(GL_TEXTURE_2D, 0, nextX, nextY, stride, rows, GL_RED, GL_UNSIGNED_BYTE, pixels);
-        mask = new Mask();
-        mask.x = nextX + 1; mask.y = nextY + 1; mask.width = w; mask.height = h; mask.available = available;
-        cache[style].put(text, mask);
+        Mask mask = new Mask();
+        mask.x = nextX + 1; mask.y = nextY + 1; mask.width = w; mask.height = h;
         nextX += stride;
         line = Math.max(line, rows);
         return mask;
@@ -205,20 +232,41 @@ final class SceneGpu {
         instances.put(radius).put(softness).put(m == null ? 0 : 1).put(0);
     }
 
-    private void page(SceneFrame frame, int scroll, int focus, int pressed, float scale, float offset) {
+    private void page(SceneFrame frame, int scroll, int focus, int pressed, float scale, float offset, int drag) {
         glUseProgram(program);
         glUniform2f(viewport, width, height);
         glUniform1f(shift, offset);
         glBindTexture(GL_TEXTURE_2D, atlas);
         glEnable(GL_BLEND);
-        if (offset != 0) quad(0, 0, width, height, background, background, 0, 0, null);
-        float content = width - 2f * gutter;
-        if (content <= 0) { flush(); return; }
-        for (int i = frame.first(scroll); i < frame.rows.length && frame.tops[i] < scroll + height; i++) {
+        int bg = frame.background == 0 ? background : frame.background;
+        int origin = frame.origin(height) + drag, view = frame.viewport(height);
+        if (frame.below != null) {
+            float inset = frame.layer == SHEET ? 0 : gutter / 2f;
+            int dim = Math.round(126 * Math.max(0, 1 - (float)drag / Math.max(1, view))) << 24 | 0x05121c;
+            quad(0, 0, width, height, dim, dim, 0, 0, null);
+            quad(inset, origin, width - 2*inset, view + (inset == 0 ? 24*dp : 0), bg, bg, 24*dp, 0, null);
+            if (frame.layer == SHEET)
+                quad(width/2f - 19*dp, origin + 10*dp, 38*dp, 4*dp, muted, muted, 2*dp, 0, null);
+            flush();
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(0, height - origin - view, width, Math.max(0, view - frame.handle()));
+        } else if (offset != 0 || bg != background) quad(0, 0, width, height, bg, bg, 0, 0, null);
+        for (int i = frame.first(scroll); i < frame.rows.length; i++) {
+            if (i < frame.end && frame.tops[i] >= scroll + view) {
+                i = frame.end;
+                if (i == frame.rows.length) break;
+            }
+            if (i == frame.end) {
+                quad(0, view, width, frame.bar, bg, bg, 0, 0, null);
+                int rule = (ink & 0xffffff) | 0x28000000;
+                quad(0, view, width, 1, rule, rule, 0, 0, null);
+            }
             Item row = frame.rows[i];
+            float content = (width - 2f * gutter) / row.columns;
+            if (content <= 0 || row.width == 0) continue;
             float zoom = row.key == pressed ? scale : 1;
-            float left = gutter + (1 - zoom) * content / 2;
-            float top = frame.tops[i] - scroll + (1 - zoom) * row.height * dp / 2;
+            float left = gutter + (row.column + (1 - zoom) / 2) * content;
+            float top = (i < frame.end ? origin + frame.tops[i] - scroll : view) + (1 - zoom) * row.height * dp / 2;
             float dx = content * zoom / row.width, dy = dp * zoom;
             if (row.key == focus || zoom != 1) {
                 int tint = (accent & 0xffffff) | (row.key == focus ? 0x35000000 : 0x21000000);
@@ -239,18 +287,27 @@ final class SceneGpu {
                     int c = p.kind == TRACK ? (inverse ? 0x52ffffff : (ink & 0xffffff) | 0x26000000)
                                             : (inverse ? 0xff86ebc9 : accent);
                     quad(x, y, w, h, c, c, h/2, 0, null);
-                } else if (p.text != null) {
-                    inverse = p.kind >= INVERSE_TITLE;
-                    int style = p.kind - (inverse ? INVERSE_TITLE : TITLE);
-                    int c = inverse ? Color.WHITE : style == 2 ? muted : style == 3 ? accent : ink;
+                } else if (p.kind == PAINT && (p.to & 0x10000) != 0) {
+                    float side = Math.min(Math.min(w, h), 32 * dy);
+                    quad(x + (w-side)/2, y + (h-side)/2, side, side, p.from, p.from, 0, 0, icon(p.to & 255));
+                } else if (p.text != null && w > 0) {
+                    inverse = p.kind >= INVERSE_TITLE && p.kind <= INVERSE_NOTE;
+                    int style = p.kind == PAINT ? p.to & 255 : p.kind >= AMOUNT ? 7 + p.kind - AMOUNT
+                        : p.kind - (inverse ? INVERSE_TITLE : TITLE);
+                    if (style >= 7) style -= 3;
+                    else if (style >= 4) style -= 4;
+                    int c = p.kind == PAINT ? p.from : inverse ? Color.WHITE : style == 2 ? muted : style == 3 ? accent : ink;
                     Mask m = mask(p.text, style, Math.max(1, Math.round(p.w * content / row.width)));
                     float mw = m.width * zoom, mh = m.height * zoom;
-                    if (p.kind == ACTION && row.kind != BACK) x += w - mw;
+                    int align = p.kind == PAINT ? p.to >> 8 : p.kind == ACTION && row.kind != BACK ? 2 : 0;
+                    if (align == 1) x += (w - mw) / 2;
+                    else if (align == 2) x += w - mw;
                     quad(x, y + (h - mh)/2, mw, mh, c, c, 0, 0, m);
                 }
             }
         }
         flush();
+        if (frame.below != null) glDisable(GL_SCISSOR_TEST);
     }
 
     private void target(int layer) {
@@ -284,32 +341,49 @@ final class SceneGpu {
         }
         target(0);
         glClear(GL_COLOR_BUFFER_BIT);
-        page(last, lastScroll, 0, 0, 1, 0);
+        page(last, lastScroll, 0, 0, 1, 0, 0);
         target(1);
         filter(0, 1f / lowWidth, 0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
-    boolean draw(SceneFrame frame, int scroll, int focus, int pressed, float scale, boolean animate) {
-        if (!animate) started = 0;
-        if (last != null && last.page != frame.page && animate) {
+    boolean draw(SceneFrame frame, int scroll, int focus, int pressed, float scale, boolean animate,
+                 int drag, int under) {
+        if (!animate || frame.below != null) { started = 0; exiting = null; }
+        else if (last != null && last.below != null) {
+            if (last.layer == SHEET) {
+                exiting = last;
+                exitScroll = lastScroll;
+                exitPull = lastPull;
+                started = System.nanoTime();
+            }
+        } else if (last != null && last.page != frame.page) {
+            exiting = null;
             reverse = last.back >= 0 && frame.back < 0;
             capture();
             started = System.nanoTime();
         }
         glViewport(0, 0, width, height);
         float offset = 0;
-        if (started != 0) {
+        if (started != 0 && exiting == null) {
             float t = (System.nanoTime() - started) / (reverse ? 185000000f : 235000000f);
             if (t < 1) {
                 filter(1, 0, 1f / lowHeight);
                 offset = (reverse ? -1 : 1) * width * (1-t)*(1-t)*(1-t);
             } else started = 0;
         }
-        if (started == 0) glClear(GL_COLOR_BUFFER_BIT);
-        page(frame, scroll, focus, pressed, scale, offset);
+        if (offset == 0) glClear(GL_COLOR_BUFFER_BIT);
+        if (frame.below != null) page(frame.below, under, 0, 0, 1, 0, 0);
+        page(frame, scroll, focus, pressed, scale, offset, drag);
+        if (exiting != null) {
+            float t = (System.nanoTime() - started) / 165000000f;
+            if (t >= 1) { exiting = null; started = 0; }
+            else page(exiting, exitScroll, 0, 0, 1, 0,
+                exitPull + Math.round((exiting.viewport(height) - exitPull) * t * (2 - t)));
+        }
         last = frame;
         lastScroll = scroll;
+        lastPull = drag;
         return started != 0;
     }
 }
