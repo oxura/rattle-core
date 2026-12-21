@@ -44,12 +44,12 @@ fn optimized(crates: Vec<Bodies>, name: &str, limits: CompilationConfig) -> Resu
 
 fn link(args: &[String]) -> Result<(), String> {
     if args.len() < 5 {
-        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar[-opt] CRATE OUTPUT BODIES...".to_string());
+        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar[-opt]|aarch64-llvm-imports CRATE OUTPUT BODIES...".to_string());
     }
     let os = match args[1].as_str() {
         "aarch64-linux" => Some(Arm64Os::Linux),
         "arm64-macos" => Some(Arm64Os::Macos),
-        "aarch64-scalar" | "aarch64-scalar-opt" => None,
+        "aarch64-scalar" | "aarch64-scalar-opt" | "aarch64-llvm-imports" => None,
         other => return Err(format!("unsupported target `{other}`")),
     };
     let limits = CompilationConfig::default();
@@ -70,8 +70,8 @@ fn link(args: &[String]) -> Result<(), String> {
     if optimize { units = optimized(inputs, &args[2], limits)?; }
     steps::check_ids(&units, &args[2])?;
     let Some(os) = os else {
-        let assembly = arm64_macos::scalar::assembly(&units, &args[2], limits)?;
-        return disk::write(&args[3], assembly.as_bytes());
+        let output = arm64_macos::scalar::link(&units, &args[2], limits, args[1] == "aarch64-llvm-imports")?;
+        return disk::write(&args[3], output.as_bytes());
     };
     let bytes = compile_program_for(os, &units, &args[2], None, limits)?;
     disk::write_executable(&args[3], &Rope::from_vec(bytes))

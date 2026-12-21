@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Compare NativeActivity builds with an [optional LLVM backend](docs/platforms.md#optional-android-llvm-experiment). The direct emitter now uses paired ARM64 vector transfers for large fixed copies and tracks register lifetimes across call-free branches. Numeric labels reuse glyphs, and the native renderer can reuse an EGL context on resume.
+
 - Build scene-only Android apps with [`--native`](docs/platforms.md#nativeactivity-without-application-dex) to use NativeActivity without application DEX. The default host remains available for widgets and accessibility. Rebuild the ARM64 tools with `./ports/arm64/setup.sh`.
 
 - Load Android scene rendering separately from the model and release temporary blur targets after transitions. Short unindexed queries now scan a single stream of UTF-8 bytes. The ARM64 emitter can combine byte comparisons with mask extraction and fold unsigned branches where the input range is known.

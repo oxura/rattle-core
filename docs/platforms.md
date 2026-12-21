@@ -108,7 +108,9 @@ adb shell am start -n org.oxura.rattle.scene.pocket/android.app.NativeActivity
 
 The [native host](../ports/android/src/native.rt) uses Android's `NativeActivity` and the NDK's `android_native_app_glue`. One looper owns the model, input, EGL surface and frame callbacks. It applies keyed changes, scrolls windowed lists and submits the same GPU commands as the default host. Tap or drag a slider, press Back to dismiss a sheet, or drag its handle down. Tab and the arrow keys move focus; Home, End and Page Up/Down scroll.
 
-The APK contains one ARM64 library and no application Java classes. This does **not** remove the Android framework or ART. A [JNI adapter](../ports/android/masks.c) uses platform text shaping, font fallback and vector drawables on coverage-cache misses. Rattle caches complete masks, not individual glyphs. The shader sources ship as assets.
+The APK contains one ARM64 library and no application Java classes. This does **not** remove the Android framework or ART. The [renderer](../ports/android/src/display.rt) assembles short ASCII numbers, percentages and numbered labels from cached glyphs and prefix runs. A [JNI adapter](../ports/android/masks.c) obtains glyph coverage, fractional advances and vector drawables from Android. Unicode, complex text and labels that need truncation go through the complete platform layout. Shaders ship as assets.
+
+The first buffer is submitted as soon as the window is ready. On a surface change, the renderer releases the window and its buffers but can keep an idle EGL context, shaders and atlas for the next surface. This trades some background memory for faster resume. A low-memory callback while detached, a lost context or a changed atlas width discards the cache.
 
 This mode is experimental. Set `Application::scene_only()` to true and emit only scenes. A widget app launched this way quits with a `Rattle` logcat error. Use the default host for a screen reader's virtual view hierarchy, editable fields, IME, mixed screens or background scene work. Model updates and durable saves run on the native looper; blocking work delays input. `--probe` tests a separate static build of the same model, not the window or renderer.
 
@@ -119,6 +121,29 @@ For the [input and process-death check](../ports/android/tests/native.py), use a
 ./ports/android/apk.py --native ports/android/bench/catalog.rt
 python3 ports/android/tests/native.py emulator-5554
 ```
+
+### Optional Android LLVM experiment
+
+The default build needs neither Rust nor an LLVM translator. To compare backends, build a separate copy of [roscopeco's translator](https://github.com/roscopeco/rattle/tree/5a4ea32c0131410eeeecd852e735c43165920990/port-macos/rattle-arm64) with a Rust toolchain supporting edition 2024. Run these commands from the repository root, after the ordinary ARM64 setup:
+
+```sh
+work=$(mktemp -d)
+git init -q "$work/upstream"
+git -C "$work/upstream" remote add origin https://github.com/roscopeco/rattle.git
+git -C "$work/upstream" fetch --no-tags --depth=1 --filter=blob:none origin 5a4ea32c0131410eeeecd852e735c43165920990
+git -C "$work/upstream" checkout FETCH_HEAD -- port-macos/rattle-arm64 LICENSE NOTICE
+port="$work/upstream/port-macos/rattle-arm64"
+patch --fuzz=0 -d "$port" -p1 < ports/android/llvm.patch
+cargo build --frozen --manifest-path "$port/Cargo.toml"
+translator="$port/target/debug/rattle-arm64"
+./ports/android/apk.py --native --llvm "$translator" examples/pocket.rt --probe ports/android/tests/pocket.c
+adb install -r build/android/pocket-native-llvm.apk
+adb shell am start -n org.oxura.rattle.scene.pocket/android.app.NativeActivity
+```
+
+Both builds use the same package ID, signing key and app data. Installing the LLVM APK **replaces** the direct build on the device. To exercise both input and restoration, build `ports/android/bench/level.rt` and `ports/android/bench/catalog.rt` with the same flags (omit the Pocket probe), then run `python3 ports/android/tests/native.py emulator-5554 --llvm`.
+
+This path translates the original MIR, not the direct emitter's optimized assembly. The Rattle linker checks the entry and foreign calls and supplies each import's actual C symbol. The patch adds an Android entry and target triple, drops Apple CPU tuning for Android and keeps the existing Darwin mode. NDK Clang uses `-O2`; `--no-optimize` is not supported here. The [Bionic adapter](../ports/android/llvm.c) supplies the page, wait and reporting operations used by this path. Translation diagnostics fail the build rather than selecting another backend. Neither backend is verified by AnTT. Do not assume support for arbitrary operating system services, identical allocator behavior or equivalent performance on a physical device.
 
 ### Rattle UI application model
 

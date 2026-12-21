@@ -1,0 +1,103 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -27,17 +27,20 @@
+ 
+ /// Translates the program whose `main` is in that crate. If `output` is a folder, it is split among files there.
+ /// Gives what it couldn't translate, which aborts or fails if it runs, or doesn't link.
+-fn ir(crate_name: &str, output: &Path, paths: &[PathBuf]) -> Result<Vec<String>, String> {
++// Modified by rattle-lsp contributors: an opt-in Android library entry.
++fn ir(crate_name: &str, output: &Path, paths: &[PathBuf], android: bool) -> Result<Vec<String>, String> {
+     let mut crates: Vec<file::Bodies> = Vec::new();
+     for path in paths {
+         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+         crates.push(file::read(&bytes).map_err(|e| format!("{}: {} at byte {}", path.display(), e.0, e.1))?);
+     }
+     let program = types::Program::new(&crates);
+-    let main = ItemId::root(crate_name).child("main");
+-    if !program.functions.contains_key(&main) { return Err(format!("the crate {crate_name} has no `main`")); }
++    let entry = if android { "rattle_entry" } else { "main" };
++    let main = ItemId::root(crate_name).child(entry);
++    if !program.functions.contains_key(&main) { return Err(format!("the crate {crate_name} has no `{entry}`")); }
+     let is_split = output.is_dir();
+-    let unit = emit::Unit::new(&program, is_split);
++    let mut unit = emit::Unit::new(&program, is_split);
++    unit.android = android;
+     let modules = unit.compile(main, if is_split { 8 << 20 } else { usize::MAX });
+     for (index, text) in modules.iter().enumerate() {
+         let path = if is_split { output.join(format!("{index:03}.ll")) } else { output.into() };
+@@ -98,7 +101,7 @@
+     let mut files: Vec<PathBuf> = LIBRARY.split(',').map(|c| lib.join(format!("{c}.bodies"))).collect();
+     files.push(bodies);
+     let text = if keeps { PathBuf::from(format!("{}.ll", output.display())) } else { temporary.join("program.ll") };
+-    for problem in ir(&name, &text, &files)? { eprintln!("warning: {problem}"); }
++    for problem in ir(&name, &text, &files, false)? { eprintln!("warning: {problem}"); }
+     run(std::process::Command::new("clang").args([level, "-Wno-override-module", "-mmacosx-version-min=14.4", "-Wl,-dead_strip", "-o"]).arg(&output).arg(&text).arg(lib.join("runtime.o")))?;
+     if !runs { return Ok(0); }
+     use std::os::unix::process::ExitStatusExt;
+@@ -122,9 +125,9 @@
+             Err(message) => { if !message.is_empty() { eprintln!("{}", message.trim_end()); } std::process::exit(1) }
+         }
+     }
+-    if args.get(1).map(String::as_str) == Some("ir") {
++    if args.len() >= 5 && matches!(args[1].as_str(), "ir" | "android-ir") {
+         let files: Vec<PathBuf> = args[4..].iter().map(PathBuf::from).collect();
+-        match ir(&args[2], Path::new(&args[3]), &files) {
++        match ir(&args[2], Path::new(&args[3]), &files, args[1] == "android-ir") {
+             Ok(problems) => return problems.iter().for_each(|p| eprintln!("{p}")),
+             Err(message) => { eprintln!("{message}"); std::process::exit(1) }
+         }
+--- a/src/emit.rs
++++ b/src/emit.rs
+@@ -61,6 +61,8 @@
+     openers: RefCell<BTreeMap<Instance, (usize, String)>>,
+     /// `internal` for a program in one module, and otherwise `hidden`.
+     linkage: &'static str,
++    // Modified by rattle-lsp contributors: AArch64 Android instead of Darwin.
++    pub android: bool,
+ }
+ 
+ pub const RUNTIME: &str = include_str!("runtime.c");
+@@ -151,6 +153,7 @@
+     pub fn new(program: &'a Program<'a>, is_split: bool) -> Self {
+         Unit {
+             declared: RefCell::default(), openers: RefCell::default(), linkage: if is_split { "hidden" } else { "internal" },
++            android: false,
+             types: Types::new(program), instances: RefCell::default(), pending: RefCell::default(), layouts: RefCell::default(),
+             intrinsics: RefCell::default(), tables: RefCell::default(), table_list: RefCell::default(), used_methods: RefCell::default(),
+             used_parts: RefCell::default(), statics: RefCell::default(), static_list: RefCell::default(), locals: RefCell::default(),
+@@ -165,7 +168,11 @@
+     pub fn compile(&self, main: ItemId, most: usize) -> Vec<String> {
+         let mut data = String::new();
+         let main = self.function(main, Vec::new());
+-        let mut functions = vec![format!("define i8 @rattle_main() nounwind {{\n  %r = call i8 {main}()\n  ret i8 %r\n}}\n\n")];
++        let mut functions = vec![if self.android {
++            format!("define hidden i64 @rattle_entry(ptr %p, i64 %op, i32 %a, i32 %b) nounwind {{\n  %r = call i64 {main}(ptr %p, i64 %op, i32 %a, i32 %b)\n  ret i64 %r\n}}\n\n")
++        } else {
++            format!("define i8 @rattle_main() nounwind {{\n  %r = call i8 {main}()\n  ret i8 %r\n}}\n\n")
++        }];
+         let mut statics_done = 0;
+         loop {
+             let next = self.pending.borrow_mut().pop();
+@@ -199,7 +206,8 @@
+             let mut wanted = BTreeSet::new();
+             for symbol in symbols_in(text) { if let Some(line) = declared.get(symbol) { wanted.insert((symbol.to_string(), line.clone())); } }
+             for symbol in defined_in(text) { wanted.retain(|w| w.0 != symbol); }
+-            let mut head = String::from("target triple = \"arm64-apple-macosx14.4.0\"\n\n");
++            let triple = if self.android { "aarch64-unknown-linux-android26" } else { "arm64-apple-macosx14.4.0" };
++            let mut head = format!("target triple = \"{triple}\"\n\n");
+             for (_, line) in wanted { head += &line; head.push('\n'); }
+             text.insert_str(0, &(head + "\n"));
+         }
+--- a/src/body.rs
++++ b/src/body.rs
+@@ -39,7 +39,9 @@
+         let symbol = self.instances.borrow()[&(id, args.clone())].clone();
+         let found: &'a Defined = self.types.program.functions[&id];
+         let function = found.function.as_ref().unwrap();
+-        let mut flags = String::from("nounwind \"frame-pointer\"=\"non-leaf\" \"target-cpu\"=\"apple-m1\"");
++        // Modified by rattle-lsp contributors: use the NDK's baseline CPU.
++        let mut flags = String::from("nounwind \"frame-pointer\"=\"non-leaf\"");
++        if !self.android { flags += " \"target-cpu\"=\"apple-m1\""; }
+         if found.insistent { flags += " alwaysinline" } else if found.inline { flags += " inlinehint" }
+         if found.cold { flags += " cold" }
+         let table_count = self.table_list.borrow().len();

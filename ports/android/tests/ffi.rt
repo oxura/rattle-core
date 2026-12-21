@@ -79,6 +79,34 @@ fn immediates(mark: u8) -> bool {
         && mark.saturating_add(245) == 255 && mark.saturating_sub(200) == 0
 }
 
+// Check register reuse across pointer arithmetic and both directions of
+// memmove, with a one-byte overlap, a vector boundary and a scalar tail.
+fn transfers(mark: u8) -> bool {
+    let mut a = [mark; 97];
+    for i in 0..95 { a[i+1] = i as u8; }
+    for n in [0usize, 1, 15, 16, 17, 31, 32, 33, 94] {
+        let p = a.as_mut_ptr();
+        unsafe {
+            let start = p.add(1);
+            let next = start.add(1);
+            core::ptr::copy(start, next, n);
+            for i in 0..n { if *next.add(i) != i as u8 { return false; } }
+            core::ptr::copy(next, start, n);
+            *start.add(n) = n as u8;
+        }
+    }
+    if a[0] != mark || a[96] != mark { return false; }
+    let copy = a;
+    a[0] = 10;
+    a[96] = 20;
+    unsafe { core::ptr::write_bytes(a.as_mut_ptr().add(1), mark, 95); }
+    if a[0] != 10 || a[96] != 20 { return false; }
+    for i in 0..95 {
+        if copy[i+1] != i as u8 || a[i+1] != mark { return false; }
+    }
+    true
+}
+
 fn comparisons(mark: u8) -> bool {
     let mut a = [0u8; 67];
     let b = [0u8; 67];
@@ -110,7 +138,7 @@ impl Application for App {
                                 10.25, 11.5, 12.5, -13.25, 14.5, 15, -16) };
         let small = unsafe { scale(0.5, -4.5) };
         let pointer_ok = p == result && byte == 42 && spill == 0x10000002a && wide == 19.75 && small == -2.25
-            && immediates(byte) && comparisons(byte) && windows() && search(false) && search(true);
+            && immediates(byte) && transfers(byte) && comparisons(byte) && windows() && search(false) && search(true);
         let bits = unsafe { eight(1, 2, -3, 4, 5, 6, -0x100000002, 0x80000000000000a5) };
         // A live value with both the bottom and the top lane set.
         let mask = Mask::<i8, 64>::from_bitmask(bits);

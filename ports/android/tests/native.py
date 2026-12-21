@@ -10,6 +10,7 @@ from zipfile import ZipFile
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('serial')
+parser.add_argument('--llvm', action='store_true', help='install the LLVM variants instead')
 args = parser.parse_args()
 if not re.fullmatch(r'emulator-\d+', args.serial):
     parser.error('use a disposable emulator')
@@ -28,7 +29,7 @@ def launch(package):
 
 def start(name):
     package = 'org.oxura.rattle.scene.' + name
-    apk = output / (name + '-native.apk')
+    apk = output / (name + ('-native-llvm.apk' if args.llvm else '-native.apk'))
     with ZipFile(apk) as archive:
         if any(path.endswith('.dex') for path in archive.namelist()):
             raise AssertionError('unexpected DEX in NativeActivity package')
@@ -40,12 +41,16 @@ def start(name):
 
 def restart(package):
     pid = shell(f'pidof {package}')
-    shell('input keyevent HOME')
-    shell('uiautomator dump /dev/tty > /dev/null')
+    background()
     shell(f'am kill {package}')
     launch(package)
     if shell(f'pidof {package}') == pid:
         raise AssertionError('Android kept the original process alive')
+
+
+def background():
+    shell('input keyevent HOME')
+    shell('uiautomator dump /dev/tty > /dev/null')
 
 
 def pixels():
@@ -96,13 +101,18 @@ shell('input swipe 225 364 560 364 350')
 changed = level(True)
 if initial == changed:
     raise AssertionError('the dependent percentage label did not update')
+pid = shell(f'pidof {package}')
+background()
+launch(package)
+if level(True) != changed or shell(f'pidof {package}') != pid:
+    raise AssertionError('slider changed or process restarted when recreating the EGL surface')
 restart(package)
 if level(True) != changed:
     raise AssertionError('slider and label were not restored in a new process')
 shell('input tap 375 478')
 if level(False) != initial:
     raise AssertionError('Reset failed to restore the original label')
-print('Passed: no DEX, native input, keyed label, process death, reset')
+print('Passed: no DEX, native input, keyed label, surface recreation, process death, reset')
 
 package = start('catalog')
 shell('uiautomator dump /dev/tty > /dev/null')

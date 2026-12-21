@@ -18,7 +18,7 @@ struct host {
     AChoreographer *clock;
     bool pending, dirty, failed;
     JNIEnv *env;
-    jobject resources, paint, bitmap;
+    jobject resources, paint, medium, bitmap;
     jstring package;
 };
 

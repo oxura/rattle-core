@@ -42,7 +42,10 @@ bool init_masks(struct host *h) {
     h->dark = AConfiguration_getUiModeNight(h->app->config) == ACONFIGURATION_UI_MODE_NIGHT_YES;
     jclass paint = CLASS("android/text/TextPaint");
     h->paint = (*e)->NewObject(e, paint, METHOD(paint, "<init>", "(I)V"), 129);
-    return !failed(e) && h->paint && h->dpi > 0;
+    jclass family = CLASS("android/graphics/Typeface");
+    h->medium = (*e)->CallStaticObjectMethod(e, family, STATIC(family, "create",
+        "(Ljava/lang/String;I)Landroid/graphics/Typeface;"), STR("sans-serif-medium"), 0);
+    return !failed(e) && h->paint && h->medium && h->dpi > 0;
 }
 
 static jobject icon(struct host *h, unsigned index, int side) {
@@ -60,7 +63,8 @@ static jobject icon(struct host *h, unsigned index, int side) {
     return drawable;
 }
 
-static jobject line(struct host *h, const uint8_t *bytes, int n, int style, int *width, int *height) {
+static jobject line(struct host *h, const uint8_t *bytes, int n, int style, int *width, int *height,
+                    uint32_t *advance) {
     JNIEnv *e = h->env;
     // NewStringUTF expects modified UTF-8, not the SDK's UTF-8.
     jbyteArray utf = (*e)->NewByteArray(e, n);
@@ -74,12 +78,17 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, int 
     float px = sizes[style] * h->dpi * h->font / 16000.f;
     VOID(h->paint, METHOD(paint, "setTextSize", "(F)V"), (double)px);
     VOID(h->paint, METHOD(paint, "setLetterSpacing", "(F)V"), style == 4 ? -0.035 : 0.0);
-    jclass family = CLASS("android/graphics/Typeface");
-    jobject face = (*e)->CallStaticObjectMethod(e, family, STATIC(family, "create",
-        "(Ljava/lang/String;I)Landroid/graphics/Typeface;"), STR(style == 2 ? "sans-serif" : "sans-serif-medium"), 0);
-    OBJ(h->paint, METHOD(paint, "setTypeface", "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;"), face);
-    float advance = (*e)->CallFloatMethod(e, h->paint, METHOD(paint, "measureText", "(Ljava/lang/String;)F"), text);
-    if (advance + 3 < *width) *width = (int)advance + 3;
+    OBJ(h->paint, METHOD(paint, "setTypeface", "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;"),
+        style == 2 ? NULL : h->medium);
+    float measured = (*e)->CallFloatMethod(e, h->paint, METHOD(paint, "measureText", "(Ljava/lang/String;)F"), text);
+    if (measured + 3 < *width) *width = (int)measured + 3;
+    // measureText rounds each run up. Preserve fractional positions when
+    // Rattle composes several cached ASCII runs into a single numeric label.
+    if (advance && measured + 3 <= *width) {
+        float dx = (*e)->CallFloatMethod(e, h->paint, METHOD(paint, "getRunAdvance",
+            "(Ljava/lang/CharSequence;IIIIZI)F"), text, 0, n, 0, n, JNI_FALSE, n);
+        if (dx > 0 && dx <= *width) *advance = (uint32_t)(dx * 64 + 0.5f);
+    }
     jclass builder = CLASS("android/text/StaticLayout$Builder");
     jobject b = (*e)->CallStaticObjectMethod(e, builder, STATIC(builder, "obtain",
         "(Ljava/lang/CharSequence;IILandroid/text/TextPaint;I)Landroid/text/StaticLayout$Builder;"),
@@ -95,13 +104,18 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, int 
     return layout;
 }
 
-// Return the dimensions without the one transparent texel guard on each side.
-uint32_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t style, int width) {
+// Low word: dimensions excluding the transparent guard. High word: optional
+// advance in 1/64 px. Only ASCII fragments request it (bit 7, never an icon).
+uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t style, int width) {
     JNIEnv *e = h->env;
+    uint32_t advance = 0;
+    bool fragment = style >= 128 && style < 134;
+    if (fragment) style -= 128;
     if (style >= 6 && style < 256) return 0;
     if ((*e)->PushLocalFrame(e, 48) < 0) return 0;
     int height = width;
-    jobject shape = style >= 256 ? icon(h, style - 256, width) : line(h, bytes, n, style, &width, &height);
+    jobject shape = style >= 256 ? icon(h, style - 256, width)
+                                 : line(h, bytes, n, style, &width, &height, fragment ? &advance : NULL);
     jobject image = NULL;
     if (!failed(e) && shape && width > 0 && height > 0 && height <= 2046) {
         jclass bitmap = CLASS("android/graphics/Bitmap"), config = CLASS("android/graphics/Bitmap$Config");
@@ -120,7 +134,7 @@ uint32_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     }
     if (failed(e)) image = NULL;
     h->bitmap = (*e)->PopLocalFrame(e, image);
-    return h->bitmap ? width | (uint32_t)height << 16 : 0;
+    return h->bitmap ? (uint64_t)advance << 32 | (uint32_t)height << 16 | (uint32_t)width : 0;
 }
 
 int rattle_upload(struct host *h, uint32_t texture, int x, int y) {

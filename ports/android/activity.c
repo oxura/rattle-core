@@ -12,7 +12,7 @@
 #include <zlib.h>
 
 extern uint64_t rattle_entry(uint8_t *, uint64_t, uint32_t, uint32_t);
-enum { SIZE, START, WINDOW, TERM, RESUME, PAUSE, FRAME, SAVE, STOP, KEY, DOWN, MOVE, UP, CANCEL };
+enum { SIZE, START, WINDOW, TERM, RESUME, PAUSE, FRAME, SAVE, STOP, KEY, DOWN, MOVE, UP, CANCEL, LOW_MEMORY };
 enum { OK = 1, REDRAW = 2, FINISH = 4, PASS = 8 };
 
 // Same envelope as LocalStore: big-endian length, CRC32, model bytes.
@@ -161,6 +161,7 @@ static void command(struct android_app *app, int32_t cmd) {
         case APP_CMD_LOST_FOCUS:
         case APP_CMD_INPUT_CHANGED: dispatch(h, CANCEL, 0, 0); break;
         case APP_CMD_SAVE_STATE: dispatch(h, SAVE, 0, 0); break;
+        case APP_CMD_LOW_MEMORY: dispatch(h, LOW_MEMORY, 0, 0); break;
     }
 }
 

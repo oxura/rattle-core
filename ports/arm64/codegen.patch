@@ -79,7 +79,7 @@
              self.emit(ldr_uoff(w, rt, X15, 0));
          }
      }
-@@ -430,7 +472,7 @@
+@@ -430,16 +472,16 @@
              self.add_const(X15, base, off as u64);
              self.emit(str_uoff(w, rt, X15, 0));
          } else {
@@ -88,11 +88,49 @@
              self.emit(str_uoff(w, rt, X15, 0));
          }
      }
-@@ -482,13 +524,22 @@
-         self.emit_memcpy_up(X10, X11, X12);
+ 
+     /// Inline copy of `size` bytes from `[src_reg + src_off]` to `[dst_reg + dst_off]`.
+-    /// Clobbers X9, X10, X11, X12, X15.
++    /// Clobbers X9..X13, X15 and caller-saved V30/V31.
+     #[partial]
+     pub fn copy_fixed(&mut self, dst: u32, dst_off: i64, src: u32, src_off: i64, size: u64) {
+-        if size == 0 {
++        if size == 0 || (dst == src && dst_off == src_off) {
+             return;
+         }
+         if size <= 64 {
+@@ -478,39 +520,66 @@
+         } else {
+             self.sub_const(X11, src_reg, (0i64.wrapping_sub(src_off)) as u64);
+         }
+-        self.load_imm(X12, size);
+-        self.emit_memcpy_up(X10, X11, X12);
++        // The exact byte count is known. Use pairs for full 32-byte chunks;
++        // keep large copies bounded in code size. No speculative tail loads.
++        let chunks = size / 32;
++        if chunks > 4 {
++            self.load_imm(X12, chunks);
++            let lp = self.new_label();
++            self.bind(lp);
++            self.copy_pair();
++            self.emit(subs_imm(X12, X12, 1));
++            self.b_cond(Cond::Ne, lp);
++        } else {
++            for _ in 0..chunks { self.copy_pair(); }
++        }
++        if size & 16 != 0 {
++            self.emit(0x3cc1_057f); // LDR Q31, [X11], #16
++            self.emit(0x3c81_055f); // STR Q31, [X10], #16
++        }
++        self.copy_fixed(X10, 0, X11, 0, size & 15);
      }
  
 -    /// Forward copy loop: `dst` (clobbered), `src` (clobbered), `count` (clobbered); scratch X9.
++    fn copy_pair(&mut self) {
++        self.emit(0xacc1_7d7e); // LDP Q30, Q31, [X11], #32
++        self.emit(0xac81_7d5e); // STP Q30, Q31, [X10], #32
++    }
++
 +    /// Forward copy: X9 and caller-saved V31 are scratch. No overread at either end.
      pub fn emit_memcpy_up(&mut self, dst: u32, src: u32, count: u32) {
          let l_words = self.new_label();
@@ -111,16 +149,115 @@
 +        self.bind(tail);
          self.emit(cmp_imm(count, 8));
          self.b_cond(Cond::Lo, l_bytes);
-         self.emit(ldr_uoff(Width::B64, X9, src, 0));
-@@ -496,7 +547,6 @@
-         self.emit(add_imm(src, src, 8));
-         self.emit(add_imm(dst, dst, 8));
+-        self.emit(ldr_uoff(Width::B64, X9, src, 0));
+-        self.emit(str_uoff(Width::B64, X9, dst, 0));
+-        self.emit(add_imm(src, src, 8));
+-        self.emit(add_imm(dst, dst, 8));
++        self.emit(0xf840_8409 | (src << 5)); // LDR X9, [src], #8
++        self.emit(0xf800_8409 | (dst << 5)); // STR X9, [dst], #8
          self.emit(sub_imm(count, count, 8));
 -        self.b(l_words);
  
          self.bind(l_bytes);
          self.cbz(count, l_done);
-@@ -566,12 +616,29 @@
+-        self.emit(ldr_uoff(Width::B8, X9, src, 0));
+-        self.emit(str_uoff(Width::B8, X9, dst, 0));
+-        self.emit(add_imm(src, src, 1));
+-        self.emit(add_imm(dst, dst, 1));
+-        self.emit(sub_imm(count, count, 1));
+-        self.b(l_bytes);
++        let bytes = self.new_label();
++        self.bind(bytes);
++        self.emit(0x3840_1409 | (src << 5)); // LDRB W9, [src], #1
++        self.emit(0x3800_1409 | (dst << 5)); // STRB W9, [dst], #1
++        self.emit(subs_imm(count, count, 1));
++        self.b_cond(Cond::Ne, bytes);
+ 
+         self.bind(l_done);
+     }
+ 
+-    /// Overlapping memmove: `dst`, `src`, `count` (all clobbered); scratch X9, X14.
++    /// Overlapping memmove: `dst`, `src`, `count` (all clobbered); scratch X9, X14, V31.
+     pub fn emit_memmove(&mut self, dst: u32, src: u32, count: u32) {
+         let l_down = self.new_label();
+         let l_down_loop = self.new_label();
+@@ -525,53 +594,74 @@
+         self.bind(l_down);
+         self.emit(add_reg(dst, dst, count));
+         self.emit(add_reg(src, src, count));
++        // Load the complete block before writing, even for a one-byte overlap.
++        let tail = self.new_label();
+         self.bind(l_down_loop);
+-        self.cbz(count, l_done);
+-        self.emit(sub_imm(src, src, 1));
+-        self.emit(sub_imm(dst, dst, 1));
+-        self.emit(ldr_uoff(Width::B8, X9, src, 0));
+-        self.emit(str_uoff(Width::B8, X9, dst, 0));
+-        self.emit(sub_imm(count, count, 1));
++        self.emit(cmp_imm(count, 16));
++        self.b_cond(Cond::Lo, tail);
++        self.emit(0x3cdf_0c1f | (src << 5)); // LDR Q31, [src, #-16]!
++        self.emit(0x3c9f_0c1f | (dst << 5)); // STR Q31, [dst, #-16]!
++        self.emit(sub_imm(count, count, 16));
+         self.b(l_down_loop);
+ 
++        self.bind(tail);
++        self.cbz(count, l_done);
++        let bytes = self.new_label();
++        self.bind(bytes);
++        self.emit(0x385f_fc09 | (src << 5)); // LDRB W9, [src, #-1]!
++        self.emit(0x381f_fc09 | (dst << 5)); // STRB W9, [dst, #-1]!
++        self.emit(subs_imm(count, count, 1));
++        self.b_cond(Cond::Ne, bytes);
++
+         self.bind(l_done);
+     }
+ 
+-    /// Fill `count` bytes at `dst` with byte value in `val` (all clobbered); scratch X9, X14.
++    /// Fill `count` bytes at `dst` with the low byte of `val`; scratch V31.
+     pub fn emit_memset(&mut self, dst: u32, val: u32, count: u32) {
+-        let l_words = self.new_label();
+-        let l_bytes = self.new_label();
+-        let l_done = self.new_label();
+-
+-        self.emit(uxt(Width::B8, X9, val));
+-        self.load_imm(X14, 0x0101_0101_0101_0101);
+-        self.emit(mul(X9, X9, X14));
+-
+-        self.bind(l_words);
+-        self.emit(cmp_imm(count, 8));
+-        self.b_cond(Cond::Lo, l_bytes);
+-        self.emit(str_uoff(Width::B64, X9, dst, 0));
+-        self.emit(add_imm(dst, dst, 8));
+-        self.emit(sub_imm(count, count, 8));
+-        self.b(l_words);
+-
+-        self.bind(l_bytes);
+-        self.cbz(count, l_done);
+-        self.emit(str_uoff(Width::B8, X9, dst, 0));
+-        self.emit(add_imm(dst, dst, 1));
+-        self.emit(sub_imm(count, count, 1));
+-        self.b(l_bytes);
+-
+-        self.bind(l_done);
++        let blocks = self.new_label();
++        let tail = self.new_label();
++        let bytes = self.new_label();
++        let done = self.new_label();
++        self.emit(0x4e01_0c1f | (val << 5)); // DUP V31.16B, Wval
++        self.bind(blocks);
++        self.emit(cmp_imm(count, 16));
++        self.b_cond(Cond::Lo, tail);
++        self.emit(0x3c81_041f | (dst << 5)); // STR Q31, [dst], #16
++        self.emit(sub_imm(count, count, 16));
++        self.b(blocks);
++        self.bind(tail);
++        self.cbz(count, done);
++        self.bind(bytes);
++        self.emit(0x3800_1400 | (dst << 5) | val); // STRB Wval, [dst], #1
++        self.emit(subs_imm(count, count, 1));
++        self.b_cond(Cond::Ne, bytes);
++        self.bind(done);
      }
  
      /// Compare `count` bytes at `a` and `b`, result in `X0`: `<0` (-1), `0`, or `>0` (1) (i32/i64).
@@ -153,14 +290,25 @@
          self.emit(ldr_uoff(Width::B8, X9, a, 0));
 --- a/rattle/compiler/backend/arm64/src/buf/promote.rt
 +++ b/rattle/compiler/backend/arm64/src/buf/promote.rt
-@@ -1,5 +1,6 @@
+@@ -1,10 +1,17 @@
  // SPDX-License-Identifier: Apache-2.0
  
 +// Modified by rattle-lsp contributors: promote direct accesses through X15 too.
  // Keep frequently used, non-addressed frame locations in registers. This works
  // on the emitter's own instructions before local and image relocations are set.
  use crate::arm64::*;
-@@ -23,8 +24,13 @@
+ use super::CodeBuf;
+ 
++// Keep this list shared with the floating point pass's liveness boundary.
++const LOCAL: [u32; 5] = [X17, X8, X6, X7, X16];
++pub(super) fn local_mask() -> u32 {
++    LOCAL.iter().fold(0, |mask, &reg| mask | (1u32 << reg))
++}
++
+ #[derive(Clone, Copy)]
+ struct Slot {
+     owner: usize,
+@@ -23,8 +30,13 @@
             first: usize::MAX, last: 0, reads: 0, local: true, reg: 0 }
  }
  
@@ -176,7 +324,7 @@
      let base = (word >> 5) & 31;
      let width = word >> 30;
      let depth = if base == FP && (word & 0x3fA0_0c00) == 0x3800_0000 {
-@@ -32,11 +38,11 @@
+@@ -32,11 +44,11 @@
          if raw < 256 { return None; }
          512u64.wrapping_sub(raw)
      } else if base == SP && (word & 0x3f80_0000) == 0x3900_0000 {
@@ -190,7 +338,7 @@
  }
  
  fn index(depth: u64) -> usize {
-@@ -87,6 +93,7 @@
+@@ -87,6 +99,7 @@
      loops: &[(usize, usize)],
      incoming: &[(usize, usize)],
      wide: bool,
@@ -198,7 +346,17 @@
  ) -> u32 {
      let mut order: Vec<(usize, usize)> = Vec::new();
      for i in 0..slots.len() {
-@@ -115,9 +122,9 @@
+@@ -103,7 +116,8 @@
+         }
+         // A jump that bypasses the first store might need a value left by
+         // an earlier iteration. Keep that register through the entire loop.
+-        if !s.local && !loops.is_empty() && reenters(s, incoming) {
++        if !loops.is_empty() && reenters(s, incoming) {
++            s.local = false;
+             for &(a, b) in loops {
+                 if a <= s.last && s.first <= b {
+                     s.first = s.first.min(a);
+@@ -115,9 +129,9 @@
          if let Some(slot) = slots.get_mut(i) { *slot = s; }
      }
      order.sort_unstable_by_key(|v| v.0);
@@ -211,7 +369,7 @@
      let mut used = 0;
      for &(start, i) in &order {
          let Some(slot) = slots.get(i).copied() else { continue; };
-@@ -125,10 +132,10 @@
+@@ -125,10 +139,10 @@
          let value = slot.reads.wrapping_add(1).wrapping_mul(4096).checked_div(span).unwrap_or(0);
          let mut low = value;
          let mut best = None;
@@ -220,27 +378,57 @@
 -            // are also free if the function never generates a wide operation.
 -            if n < 4 && (!slot.local || (wide && n >= 2)) { continue; }
 +        for n in 0usize..12 {
-+            // Only use IP0 within a basic block if the emitter doesn't
++            // Only use IP0 across call-free intervals if the emitter doesn't
 +            // need it for an indirect call, import or long branch.
 +            if n < 5 && (!slot.local || (wide && (n == 2 || n == 3)) || (n == 4 && !spare_ip)) { continue; }
              if let Some(&until) = live.get(n) {
                  if until <= start {
                      best = Some(n);
-@@ -156,10 +163,11 @@
-                         1 => X8,
-                         2 => X6,
-                         3 => X7,
+@@ -151,15 +165,9 @@
+                 *owner = i;
+                 *score = value;
+                 if let Some(here) = slots.get_mut(i) {
+-                    here.reg = match n {
+-                        0 => X17,
+-                        1 => X8,
+-                        2 => X6,
+-                        3 => X7,
 -                        _ => X19.wrapping_add((n as u32).wrapping_sub(4)),
-+                        4 => X16,
-+                        _ => X19.wrapping_add((n as u32).wrapping_sub(5)),
-                     };
+-                    };
++                    here.reg = LOCAL.get(n).copied().unwrap_or_else(|| X19.wrapping_add((n as u32).wrapping_sub(5)));
                  }
 -                used = used.max((n as u32).saturating_sub(3));
 +                used = used.max((n as u32).saturating_sub(4));
              }
          }
      }
-@@ -212,14 +220,17 @@
+@@ -188,19 +196,17 @@
+ 
+ impl CodeBuf {
+     #[partial]
+-    pub fn promote(&mut self, entry: usize, ranges: &[(u64, u64)]) {
+-        if self.variable_sp || self.frame > 32768 || ranges.is_empty() { return; }
++    pub fn promote(&mut self, entry: usize, ranges: &[(u64, u64)]) -> Vec<(usize, u32)> {
++        let mut ends = Vec::new();
++        if self.variable_sp || self.frame > 32768 || ranges.is_empty() { return ends; }
+         let mut slots = slots_of(self.frame, ranges, &self.escaped);
+         let mut split = vec![false; self.words.len().wrapping_add(1)];
+         let mut loops: Vec<(usize, usize)> = Vec::new();
+-        for label in &self.labels {
+-            if let Some(pos) = label {
+-                if let Some(flag) = split.get_mut(*pos) { *flag = true; }
+-            }
+-        }
++        // A local branch doesn't clobber caller-saved registers. Only
++        // calls and explicit scratch uses do. Extend re-entered lifetimes
++        // across the whole loop before assigning them a saved register.
+         let mut incoming = Vec::new();
+         for edge in &self.patches {
+-            if let Some(flag) = split.get_mut(edge.word_idx.wrapping_add(1)) { *flag = true; }
+             if let Some(Some(dest)) = self.labels.get(edge.label) {
+                 incoming.push((*dest, edge.word_idx));
+                 if *dest < edge.word_idx {
+@@ -212,14 +218,17 @@
              if let Some(flag) = split.get_mut(fix.word_idx.wrapping_add(1)) { *flag = true; }
          }
          let mut wide = false;
@@ -259,7 +447,7 @@
                  if depth & 7 != 0 {
                      // An unaligned store can overlap two adjacent lanes.
                      if let Some(owner) = slots.get(index(depth)).map(|s| s.owner) {
-@@ -236,7 +247,7 @@
+@@ -236,7 +245,7 @@
                      if depth & 7 != 0 || width != slot.width { slot.ineligible = true; }
                      if slot.first < block { slot.local = false; }
                      if load { slot.reads = slot.reads.wrapping_add(1); }
@@ -268,7 +456,7 @@
                  }
              }
          }
-@@ -253,18 +264,37 @@
+@@ -253,20 +262,40 @@
              joined.push((left, b));
          }
          if !joined.is_empty() { incoming.sort_unstable_by_key(|edge| edge.0); }
@@ -298,18 +486,30 @@
 +            }
              if word == mov_sp(SP, FP) { preserve(&mut out, used, true); }
 -            if let Some((depth, load, width)) = access(word, self.frame) {
-+            if let Some((depth, load, width, extra)) = access(self, pc, word, &mut far) {
-                 let reg = slots.get(index(depth)).map(|s| s.reg).unwrap_or(0);
+-                let reg = slots.get(index(depth)).map(|s| s.reg).unwrap_or(0);
 -                if reg == XZR { continue; }
 -                let rt = word & 31;
-                 if reg != 0 {
+-                if reg != 0 {
++            if let Some((depth, load, width, extra)) = access(self, pc, word, &mut far) {
++                if let Some(slot) = slots.get(index(depth)) && slot.reg != 0 {
++                    let reg = slot.reg;
 +                    let end = pc.wrapping_add(extra);
 +                    skip_until = end.wrapping_add(1);
 +                    if reg == XZR { continue; }
 +                    let rt = self.words.get(end).copied().unwrap_or(word) & 31;
                      if load {
                          out.push(mov_reg(rt, reg));
++                        if slot.local && slot.last == end { ends.push((out.len(), reg)); }
                      } else {
+                         out.push(uxt(Width::from_bytes(1u64 << width), reg, rt));
+                     }
+@@ -278,5 +307,6 @@
+         now.push(out.len());
+         self.reindex(&now);
+         self.words = out;
++        ends
+     }
+ }
 --- a/rattle/compiler/backend/arm64/src/buf/copies.rt
 +++ b/rattle/compiler/backend/arm64/src/buf/copies.rt
 @@ -1,7 +1,8 @@
@@ -322,13 +522,34 @@
  mod doubles;
  
  use super::{BranchKind, BranchPatch, CodeBuf};
-@@ -110,10 +111,26 @@
+@@ -100,7 +101,8 @@
+ 
+ impl CodeBuf {
+     #[partial]
+-    pub fn simplify_copies(&mut self) {
++    pub fn simplify_copies(&mut self, ends: &[(usize, u32)]) {
++        let mut last = ends.iter().peekable();
+         let mut regs = [Value { set: 0, source: XZR, discardable: false, bits: 64 }; 32];
+         let mut targets = vec![false; self.words.len()];
+         for label in &self.labels {
+@@ -110,10 +112,37 @@
          }
          let mut start = 1usize;
          let mut doubles = 0usize;
 +        let mut below = false;
          let mut remove = vec![false; self.words.len()];
          for (pc, word) in self.words.iter_mut().enumerate() {
++            // When all reloads were forwarded to their original source,
++            // the promoted home itself no longer needs a register write.
++            if let Some(&&(end, reg)) = last.peek() && end == pc {
++                let _ = last.next();
++                if let Some(v) = regs.get_mut(reg as usize) && v.set >= start && v.discardable {
++                    if let Some(flag) = remove.get_mut(v.set.wrapping_sub(1)) { *flag = true; }
++                    // A subsequent home may reuse this register for exactly
++                    // the same source. Its first store is no longer redundant.
++                    *v = Value { set: pc, source: XZR, discardable: false, bits: 64 };
++                }
++            }
              let stamp = pc.wrapping_add(1);
 -            if *targets.get(pc).unwrap_or(&false) { start = stamp; }
 +            if *targets.get(pc).unwrap_or(&false) {
@@ -350,7 +571,7 @@
              if *word & 0xffff_0000 == 0xd340_0000 {
                  let width = ((*word >> 10) & 63).wrapping_add(1);
                  let src = (*word >> 5) & 31;
-@@ -138,7 +155,12 @@
+@@ -138,7 +167,12 @@
              }
              if use_of & LEFT != 0 { *word = operand(*word, 5, &mut regs, start); }
              if use_of & RIGHT != 0 { *word = operand(*word, 16, &mut regs, start); }
@@ -364,7 +585,7 @@
              if rd != XZR && use_of & DEST != 0 {
                  let bits = result_bits(*word, &regs, start);
                  if let Some(value) = regs.get_mut(rd as usize) {
-@@ -150,7 +172,10 @@
+@@ -150,7 +184,10 @@
                      }
                      value.set = stamp;
                      value.source = if copy { (*word >> 16) & 31 } else { XZR };
@@ -376,7 +597,7 @@
                  }
              }
          }
-@@ -179,6 +204,15 @@
+@@ -179,6 +216,15 @@
                  pc = pc.wrapping_sub(1);
                  if remove.get(pc).copied().unwrap_or(false) { continue; }
                  let Some(&word) = self.words.get(pc) else { break; };
@@ -392,7 +613,7 @@
                  if word & 0xffff_0fff == 0x9a9f_07e0 {
                      let code = (word >> 12) & 15;
                      patch.kind = BranchKind::Flags(if nonzero { code ^ 1 } else { code });
-@@ -215,6 +249,7 @@
+@@ -215,6 +261,7 @@
          while let Some(branch) = self.patches.get(index).copied() {
              index = index.wrapping_add(1);
              let pc = branch.word_idx;
@@ -400,6 +621,25 @@
              if let Some(shorter) = self.single_branch(branch, index, targets) {
                  if let Some(flag) = remove.get_mut(pc.wrapping_add(1)) { *flag = true; }
                  index = index.wrapping_add(1);
+--- a/rattle/compiler/backend/arm64/src/buf/copies/doubles.rt
++++ b/rattle/compiler/backend/arm64/src/buf/copies/doubles.rt
+@@ -32,13 +32,13 @@
+     tests: &[u8],
+ ) {
+     let mut live = u32::MAX;
++    // Modified by rattle-lsp contributors: promoted homes can
++    // cross a branch in caller-saved registers too.
++    let preserved = (u32::MAX << 18) | super::super::promote::local_mask();
+     for (i, instruction) in words.iter_mut().enumerate().rev() {
+         let w = *instruction;
+         let usage = fields(w);
+         if usage == 0 {
+-            // MIR conditional successors only receive stack slots and
+-            // preserved registers. X0 is needed for a register test only.
+-            let preserved = u32::MAX << 18;
+             live = match tests.get(i).copied() {
+                 Some(1) => preserved | (1 << X0),
+                 Some(2) => preserved,
 --- a/rattle/compiler/backend/arm64/src/emit.rt
 +++ b/rattle/compiler/backend/arm64/src/emit.rt
 @@ -1,6 +1,7 @@
@@ -523,7 +763,7 @@
                          self.store_word(to, X0);
                      }
                  }
-@@ -1338,18 +1381,18 @@
+@@ -1338,18 +1381,21 @@
                                  self.b.sub_const(X11, FP, h.depth);
                                  self.b.add_const(X10, X11, esz);
                                  self.b.load_imm(X12, esz.wrapping_mul(count.wrapping_sub(1)));
@@ -541,7 +781,10 @@
 -                                self.b.bind(done);
 +                                // The source grows as we write. Never read more than
 +                                // the distance to the initialized prefix in one step.
-+                                if esz >= 16 {
++                                if esz == 1 {
++                                    self.b.emit(ldr_uoff(Width::B8, X9, X11, 0));
++                                    self.b.emit_memset(X10, X9, X12);
++                                } else if esz >= 16 {
 +                                    self.b.emit_memcpy_up(X10, X11, X12);
 +                                } else {
 +                                    let lp = self.b.new_label();
@@ -554,7 +797,7 @@
                              }
                          }
                      }
-@@ -1665,6 +1708,74 @@
+@@ -1665,6 +1711,74 @@
          Ok(())
      }
  
@@ -629,7 +872,7 @@
      #[partial]
      fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), String> {
          let h = self.home(to);
-@@ -1699,6 +1810,15 @@
+@@ -1699,6 +1813,15 @@
                  let mty = self.operand_ty(*mask_op)?;
                  if let View::Simd(lane_ty, count) = self.types.view(mty) {
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
@@ -645,7 +888,7 @@
                      let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
                      let sign_shift = if is_bool {
                          0
-@@ -1709,15 +1829,9 @@
+@@ -1709,15 +1832,9 @@
                      let mut i: u64 = 0;
                      while i < count {
                          self.load_lane(*mask_op, i, X9)?;
@@ -664,7 +907,7 @@
                          i = i.wrapping_add(1);
                      }
                      self.store_word(to, X0);
-@@ -1743,6 +1857,11 @@
+@@ -1743,6 +1860,11 @@
              VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
                  let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
                  if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
@@ -676,7 +919,7 @@
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
                      let lw = Width::from_bytes(lsz);
                      let mut i: u64 = 0;
-@@ -2184,9 +2303,7 @@
+@@ -2184,9 +2306,7 @@
              }
              Mask::SetBits(op) => {
                  self.load_word(op, X0);
@@ -687,7 +930,7 @@
              }
              Mask::FirstLanes(op) => {
                  self.load_word(op, X0);
-@@ -2200,7 +2317,8 @@
+@@ -2200,7 +2320,8 @@
  
      #[partial]
      fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
@@ -697,7 +940,7 @@
              match stmt {
                  Statement::Assign(to, rval) => {
                      self.emit_assign(to, &rval)?;
-@@ -2210,6 +2328,20 @@
+@@ -2210,6 +2331,20 @@
                      self.write_operand_to(op, X10, 0)?;
                  }
                  Statement::Vector(to, vop) => {
@@ -718,3 +961,14 @@
                      self.emit_vector(to, &vop)?;
                  }
                  Statement::Bulk(to, bop, args) => {
+@@ -2675,8 +2810,8 @@
+ 
+     ctx.emit_body(&func.body, cursor)?;
+     let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
+-    ctx.b.promote(entry, &ranges);
+-    ctx.b.simplify_copies();
++    let ends = ctx.b.promote(entry, &ranges);
++    ctx.b.simplify_copies(&ends);
+     ctx.b.resolve_labels();
+     Ok(ctx.b)
+ }

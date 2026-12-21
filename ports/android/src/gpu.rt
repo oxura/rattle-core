@@ -223,6 +223,7 @@ pub unsafe fn rattle_entry(data: *mut u8, op: u64, _object: u32, bytes: u32) -> 
             10 => (*(data as *mut egl::Window)).open() as u64,
             11 => (*(data as *mut egl::Window)).present(),
             12 => { (*(data as *mut egl::Window)).close(); 1 }
+            13 => (*(data as *mut egl::Window)).detach() as u64,
             _ => 0,
         }
     }

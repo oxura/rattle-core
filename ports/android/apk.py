@@ -30,7 +30,26 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
-def native(work, project, probe, optimize, c_sources=(), *, activity=False):
+def llvm_object(tool, cc, graph, folder, imports):
+    dev = arm64.dev
+    bodies = [stem + '.rtb' for stem in dev.SDK_LIBS.values()]
+    bodies.extend(label.name + '.rtb' for label, _, _ in graph)
+    box = dev.SANDBOX + ['--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
+                         '--ro-bind', '/lib64', '/lib64', '--ro-bind', tool, '/translate',
+                         '--ro-bind', dev.SDK / 'lib', '/sdk/lib', '--bind', folder, '/work',
+                         '--chdir', '/work']
+    # The translator can report unsupported MIR on stderr even on exit 0.
+    result = subprocess.run(box + ['/translate', 'android-ir', graph[-1][0].name, 'app.ll', *bodies],
+                            stderr=subprocess.PIPE, text=True, timeout=60)
+    if result.returncode or result.stderr:
+        raise ValueError(f'LLVM translation failed: {result.stderr.strip()}')
+    obj = folder / 'app.o'
+    run(cc, '-O2', '-fPIC', '-Werror', '-c', folder / 'app.ll', '-o', obj)
+    run(NDK / 'llvm-objcopy', '--redefine-syms', imports, obj)
+    return obj
+
+
+def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None):
     dev = arm64.dev
     ui = dev._label('//sdk/ui:ui')
     standalone = project if project.is_file() else None
@@ -51,6 +70,9 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False):
     flags = ['-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden']
 
     def compile_units(graph, folder, source=None):
+        if llvm:
+            imports = arm64.build(ROOT, graph, 'aarch64-llvm-imports', folder, source_file=source)
+            return llvm_object(llvm, cc, graph, folder, imports)
         asm = arm64.build(ROOT, graph, target, folder, source_file=source).rename(folder / 'app.s')
         run(cc, '-c', asm, '-o', folder / 'app.o')
         return folder / 'app.o'
@@ -63,7 +85,10 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False):
         return lib
 
     objects = []
-    for i, source in enumerate([PORT / 'bridge.c', *c_sources]):
+    sources = [PORT / 'bridge.c', *c_sources]
+    if llvm:
+        sources.append(PORT / 'llvm.c')
+    for i, source in enumerate(sources):
         obj = work / f'extension{i}.o'
         defines = ['-DNATIVE_ACTIVITY'] if activity and not i else []
         run(cc, *flags, *defines, '-c', source, '-o', obj)
@@ -131,7 +156,7 @@ def runtime_dex(work, resources):
     return data
 
 
-def package(work, libs, name, package_id, *, activity=False):
+def package(work, libs, name, package_id, *, activity=False, llvm=False):
     res, gen = work / 'resources.zip', work / 'gen'
     gen.mkdir()
     unsigned, aligned = work / 'unsigned.apk', work / 'aligned.apk'
@@ -168,7 +193,8 @@ def package(work, libs, name, package_id, *, activity=False):
             '-alias', 'debug', '-storepass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
             '-dname', 'CN=Rattle local debug', '-validity', '3650')
         (work / key.name).replace(key)
-    apk = work / (name + ('-native.apk' if activity else '.apk'))
+    suffix = '-native-llvm' if llvm else '-native' if activity else ''
+    apk = work / f'{name}{suffix}.apk'
     run(TOOLS / 'apksigner', 'sign', '--ks', key, '--ks-pass', 'pass:android',
         '--v4-signing-enabled', 'false', '--out', apk, aligned)
     run(TOOLS / 'apksigner', 'verify', '--verbose', apk)
@@ -184,9 +210,16 @@ if __name__ == '__main__':
                         help='compile a trusted C source with the NDK and link it into the app (repeatable)')
     parser.add_argument('--probe', type=Path, help='also link a static Bionic test and run it under QEMU')
     parser.add_argument('--native', action='store_true', help='use NativeActivity for scene-only apps (no DEX)')
+    parser.add_argument('--llvm', type=Path, help='experimental --native comparison with the patched rattle-arm64 translator')
     parser.add_argument('--optimize', action=argparse.BooleanOptionalAction, default=True,
                         help='run upstream MIR optimization before ARM64 emission (default: enabled)')
     args = parser.parse_args()
+    if args.llvm:
+        if not args.native or not args.optimize:
+            parser.error('--llvm requires --native and uses Clang -O2; it cannot be combined with --no-optimize')
+        args.llvm = args.llvm.resolve()
+        if not args.llvm.is_file() or not os.access(args.llvm, os.X_OK):
+            parser.error('expected an executable rattle-arm64 with the Android IR patch')
     project = args.project.resolve()
     if project.is_file() and project.suffix == '.rt':
         name = project.stem
@@ -213,9 +246,9 @@ if __name__ == '__main__':
             fcntl.flock(lock, fcntl.LOCK_EX)
             stage = Path(folder)
             libs = native(stage, project, args.probe, args.optimize, [p.resolve() for p in args.c_source],
-                          activity=args.native)
+                          activity=args.native, llvm=args.llvm)
             prefix = 'org.oxura.rattle.scene.' if args.native else 'org.oxura.rattle.'
-            package(stage, libs, name, prefix + name, activity=args.native)
+            package(stage, libs, name, prefix + name, activity=args.native, llvm=bool(args.llvm))
     except subprocess.CalledProcessError as error:
         sys.exit(f'Android build failed at {Path(error.cmd[0]).name} (exit {error.returncode})')
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:

@@ -108,7 +108,7 @@ fn float(ty: Ty) -> Option<(&'static str, &'static str)> {
 // FP registers independently. Consume sources left to right: a destination
 // register or outgoing stack slot can only overwrite an already-read input.
 #[partial]
-fn import(out: &mut String, id: u64, crossing: &Crossing) -> Result<(), String> {
+fn import(out: &mut String, id: u64, crossing: &Crossing, llvm: bool) -> Result<(), String> {
     let name = crossing.name().as_str();
     let Some(symbol) = crossing.symbol() else {
         return Err(format!("scalar: no C symbol for `{name}`"));
@@ -127,6 +127,17 @@ fn import(out: &mut String, id: u64, crossing: &Crossing) -> Result<(), String> 
         return Err(format!("scalar: unsupported C ABI for `{name}`; expected up to 16 scalar arguments and a scalar or unit result"));
     }
     let error = |_| String::from("scalar: cannot write C adapter");
+    if llvm {
+        // Match the translator's byte-wise escape scheme. The actual ABI
+        // symbol comes from Crossing, not the final path component.
+        out.push_str("rattle_shim_");
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() { out.push(byte as char); }
+            else { write!(out, "_{byte:02x}").map_err(error)?; }
+        }
+        writeln!(out, " {symbol}").map_err(error)?;
+        return Ok(());
+    }
     write!(out, ".Lc{id}:\n").map_err(error)?;
     let result = float(header.result);
     let mut frame = 0usize;
@@ -163,7 +174,7 @@ fn import(out: &mut String, id: u64, crossing: &Crossing) -> Result<(), String> 
 }
 
 #[partial]
-pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Result<String, String> {
+pub fn link(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool) -> Result<String, String> {
     let mut items = ItemMap::new(limits);
     let mut functions: HashMap<u64, &PackedFunction> = HashMap::new();
     let mut statics = HashMap::new();
@@ -205,7 +216,7 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
     let mut types = Types::new(&items);
     let mut interner = Interner::new();
     interner.intern_callee(id, Vec::new());
-    let mut out = String::from(ENTRY);
+    let mut out = if llvm { String::new() } else { String::from(ENTRY) };
     for (adapter, crossing) in &foreign {
         if functions.contains_key(adapter) {
             return Err(format!("scalar: conflicting import `{}`", crossing.name().as_str()));
@@ -223,6 +234,7 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
             if call.as_str() != "report" {
                 return Err(format!("scalar: unsupported system call `{call}`"));
             }
+            if llvm { continue; }
             write!(out, ".Lsys{}:\n    mov x2, x1\n    mov x1, x0\n    mov w0, #2\n    b write\n", key.id)
                 .map_err(|_| String::from("scalar: cannot write report adapter"))?;
             continue;
@@ -250,6 +262,7 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
                 // The loader fixes up pointers between immutable tables before applying RELRO.
                 ".data.rel.ro,\"aw\",%progbits"
             };
+            if llvm { continue; }
             write!(out, ".pushsection {section}\n.balign {}\n.Ld{}:\n", data.align, key.id)
                 .map_err(|_| String::from("scalar: cannot write data label"))?;
             data.relocs.sort_unstable_by_key(|r| r.offset);
@@ -277,7 +290,7 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
                 .and_then(|id| foreign.get(&id.to_bits())) else {
                 return Err(String::from("scalar: unresolved foreign crossing"));
             };
-            import(&mut out, key.id, crossing)?;
+            import(&mut out, key.id, crossing, llvm)?;
             continue;
         }
         if key.kind != KIND_FUNCTION {
@@ -291,6 +304,9 @@ pub fn assembly(crates: &[Unit], name: &str, limits: CompilationConfig) -> Resul
         };
         let code = emit::compile_function(&mut types, &packed.get(), &callee.args,
                                           &mut interner, &foreign, true, true)?;
+        // Follow the same reachable call graph and enforce the same entry,
+        // import and mutable-static checks even when Clang emits the object.
+        if llvm { continue; }
         write!(out, ".Lfn{}:\n", key.id).map_err(|_| String::from("scalar: cannot write label"))?;
         append(&mut out, &code)?;
     }

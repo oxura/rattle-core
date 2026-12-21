@@ -6,7 +6,7 @@ use crate::frame::{Page, Row, record, word};
 
 unsafe extern "C" {
     fn rattle_assets(h: *const Host) -> *mut u8;
-    fn rattle_mask(h: *const Host, text: *const u8, length: u32, style: u32, width: i32) -> u32;
+    fn rattle_mask(h: *const Host, text: *const u8, length: u32, style: u32, width: i32) -> u64;
     fn rattle_upload(h: *const Host, texture: u32, x: i32, y: i32) -> i32;
     fn AAssetManager_open(manager: *mut u8, name: *const u8, mode: i32) -> *mut u8;
     fn AAsset_getBuffer(asset: *mut u8) -> *const u8;
@@ -49,7 +49,7 @@ fn program(h: &Host, vert: &[u8], frag: &[u8]) -> Option<u32> {
 }
 
 struct Mask {
-    style: u32, width: i32, text: Vec<u8>, xy: u32, size: u32,
+    style: u32, width: i32, text: Vec<u8>, xy: u32, size: u32, advance: u32,
 }
 
 const HEADER: usize = 7;
@@ -59,7 +59,7 @@ pub struct Display {
     handles: [*mut u8; 4],
     program: u32, viewport: u32, shift: u32, blur: u32, step: u32,
     commands: Vec<u32>, start: usize, basis: [u32; 11], need_basis: bool,
-    masks: Vec<Mask>, x: i32, y: i32, line: i32, width: i32, height: i32,
+    masks: Vec<Mask>, generation: u32, x: i32, y: i32, line: i32, width: i32, height: i32,
     transition: Option<u32>, direction: f32,
 }
 
@@ -67,14 +67,21 @@ impl Display {
     pub fn new() -> Self {
         Self { handles: [core::ptr::null_mut(); 4], program: 0, viewport: 0, shift: 0, blur: 0, step: 0,
             commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, basis: [0; 11], need_basis: true,
-            masks: Vec::new(), x: 0, y: 0, line: 0, width: 0, height: 0, transition: None, direction: 1.0 }
+            masks: Vec::new(), generation: 0, x: 0, y: 0, line: 0, width: 0, height: 0, transition: None, direction: 1.0 }
     }
     fn egl(&mut self, op: u64) -> u64 {
         unsafe { scene_gpu::rattle_entry(self.handles.as_mut_ptr() as *mut u8, op, 0, 0) }
     }
-    pub fn live(&self) -> bool { self.program != 0 }
+    pub fn live(&self) -> bool { self.program != 0 && !self.handles[3].is_null() }
+    pub fn detach(&mut self) {
+        // Release the window and its buffers now. Only keep a clean,
+        // reusable context: never retain a transition or unsubmitted frame.
+        if !self.live() || self.transition.is_some() || self.commands.len() != HEADER || self.egl(13) == 0 {
+            self.close();
+        }
+    }
     pub fn close(&mut self) {
-        if !self.handles[0].is_null() { self.egl(12); }
+        if !self.handles[1].is_null() { self.egl(12); }
         self.handles = [core::ptr::null_mut(); 4];
         self.program = 0;
         self.blur = 0;
@@ -84,6 +91,12 @@ impl Display {
         self.masks.clear();
     }
     pub fn open(&mut self, h: &Host) -> Option<()> {
+        if self.program != 0 {
+            self.handles[0] = h.window;
+            if self.width == h.width.clamp(512, 2048) && self.egl(10) != 0 { return Some(()); }
+            // Lost context or different atlas dimensions.
+            self.close();
+        }
         self.handles[0] = h.window;
         if self.egl(10) == 0 { return None; }
         self.program = program(h, b"scene_vert.glsl\0", b"scene_frag.glsl\0")?;
@@ -104,6 +117,7 @@ impl Display {
         Some(())
     }
     fn reset_masks(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.masks.clear();
         self.x = 0;
         self.y = 0;
@@ -130,12 +144,13 @@ impl Display {
         self.commands.extend_from_slice(&[op, object, args.len() as u32 * 4]);
         self.commands.extend_from_slice(args);
     }
-    fn mask(&mut self, h: &Host, text: &[u8], style: u32, available: i32) -> Option<(u32, u32)> {
+    fn mask(&mut self, h: &Host, text: &[u8], style: u32, available: i32) -> Option<usize> {
         let width = available.clamp(1, self.width - 2);
-        for old in self.masks.iter().rev() {
-            if old.style == style && old.width == width && old.text.as_slice() == text { return Some((old.xy, old.size)); }
+        for (i, old) in self.masks.iter().enumerate().rev() {
+            if old.style == style && old.width == width && old.text.as_slice() == text { return Some(i); }
         }
-        let size = unsafe { rattle_mask(h, text.as_ptr(), text.len() as u32, style, width) };
+        let metrics = unsafe { rattle_mask(h, text.as_ptr(), text.len() as u32, style, width) };
+        let size = metrics as u32;
         if size == 0 { return None; }
         let w = (size & 65535) as i32 + 2;
         let rows = (size >> 16) as i32 + 2;
@@ -153,8 +168,66 @@ impl Display {
         let xy = (self.x + 1) as u32 | (((self.y + 1) as u32) << 16);
         self.x += w;
         self.line = self.line.max(rows);
-        self.masks.push(Mask { style, width, text: text.to_vec(), xy, size });
-        Some((xy, size))
+        let index = self.masks.len();
+        self.masks.push(Mask { style, width, text: text.to_vec(), xy, size, advance: (metrics >> 32) as u32 });
+        Some(index)
+    }
+
+    // Lay out changing numbers from cached glyphs. A space-delimited ASCII
+    // prefix is kept intact, including kerning. Never split a Unicode run.
+    fn number(&mut self, h: &Host, text: &[u8], font: u32, align: u32, color: u32,
+              rect: [f32; 4], scale: f32) -> Option<bool> {
+        if text.len() < 2 || text.len() > 24 || !text.is_ascii() { return Some(false); }
+        let mut prefix = 0;
+        while prefix < text.len() && !text[prefix].is_ascii_digit() { prefix += 1; }
+        if prefix == text.len() { return Some(false); }
+        if prefix != 0 && &text[..prefix] != b"$" && &text[..prefix] != b"-"
+            && (text[prefix-1] != b' ' || !text[..prefix].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ')) {
+            return Some(false);
+        }
+        let end = text.len() - (text[text.len()-1] == b'%') as usize;
+        if !text[prefix..end].iter().all(|b| b.is_ascii_digit()) { return Some(false); }
+
+        let first = prefix.max(1);
+        let fragment = |k: usize| if k == 0 { &text[..first] } else { &text[first+k-1..first+k] };
+        let count = text.len() - first + 1;
+        let mut parts = [0usize; 24];
+        let mut advance = 0;
+        let generation = self.generation;
+        for k in 0..count {
+            let i = self.mask(h, fragment(k), font + 128, self.width - 2)?;
+            if self.masks[i].advance == 0 { return Some(false); }
+            parts[k] = i;
+            advance += self.masks[i].advance;
+        }
+        let width = ((advance + 63) / 64 + 3) as f32;
+        let room = rect[2] * scale - width;
+        if room < 0.0 { return Some(false); }
+        let mut offset = if align == 1 { room / 2.0 } else if align == 2 { room } else { 0.0 };
+        for k in 0..count {
+            // Atlas growth or eviction invalidates UVs, not the measured
+            // advances. Resolve each fragment just before submission rather
+            // than switching to whole-line rasterization for one frame.
+            let i = if generation == self.generation { parts[k] }
+                else { self.mask(h, fragment(k), font + 128, self.width - 2)? };
+            let part = &self.masks[i];
+            let pixels = (part.xy, part.size);
+            let mut glyph = rect;
+            glyph[0] += offset / scale;
+            offset += part.advance as f32 / 64.0;
+            self.draw(6, glyph, color, color, 0.0, 0.0, pixels)?;
+        }
+        Some(true)
+    }
+
+    fn label(&mut self, h: &Host, text: &[u8], font: u32, align: u32, color: u32,
+             rect: [f32; 4], scale: f32) -> Option<()> {
+        if !self.number(h, text, font, align, color, rect, scale)? {
+            let i = self.mask(h, text, font, (scale * rect[2] + 0.5) as i32)?;
+            let mask = &self.masks[i];
+            self.draw(6 + align, rect, color, color, 0.0, 0.0, (mask.xy, mask.size))?;
+        }
+        Some(())
     }
     fn draw(&mut self, kind: u32, rect: [f32; 4], color: u32, end: u32, radius: f32, shadow: f32,
             mask: (u32, u32)) -> Option<()> {
@@ -207,8 +280,9 @@ impl Display {
                     if p.len() < 8 { return None; }
                     let spec = word(&p[4..]);
                     if spec & 65536 != 0 {
-                        let mask = self.mask(h, &[], 256 + (spec & 255), h.px(26))?;
-                        self.draw(5, rect, word(p), word(p), 0.0, 0.0, mask)?;
+                        let index = self.mask(h, &[], 256 + (spec & 255), h.px(26))?;
+                        let mask = &self.masks[index];
+                        self.draw(5, rect, word(p), word(p), 0.0, 0.0, (mask.xy, mask.size))?;
                         continue;
                     }
                     (spec & 255, spec >> 8, word(p), &p[8..])
@@ -220,8 +294,7 @@ impl Display {
                 };
                 if text.is_empty() { continue; }
                 let font = if style >= 7 { style - 3 } else if style >= 4 { style - 4 } else { style };
-                let mask = self.mask(h, text, font, (scale * rect[2] + 0.5) as i32)?;
-                self.draw(6 + align, rect, color, color, 0.0, 0.0, mask)?;
+                self.label(h, text, font, align, color, rect, scale)?;
             }
         }
         if r.kind == 24 || selected {
@@ -266,8 +339,7 @@ impl Display {
             let y = p.list_top + (p.first as i32 + i as i32)*p.step - p.scroll;
             if y >= view || y + p.step <= 0 || text.is_empty() { continue; }
             let scale = self.row(h, y, 0, 1, 1, 1);
-            let mask = self.mask(h, text, 1, scale as i32)?;
-            self.draw(6, [0.0, 0.0, 1.0, p.step as f32/h.dp()], h.ink(), h.ink(), 0.0, 0.0, mask)?;
+            self.label(h, text, 1, 0, h.ink(), [0.0, 0.0, 1.0, p.step as f32/h.dp()], scale)?;
         }
         if p.layer != 35 { self.command(8, 0, &[]); }
         Some(())

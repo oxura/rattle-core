@@ -299,15 +299,25 @@ impl Runtime {
                 self.initial = unsafe { rattle_snapshot(h, 0, self.persistent as u32, 0) };
                 if self.initial < 0 { return Some(32); }
             }
-            2 => { self.window(h)?; return Some(FRAME); }
-            3 => { self.cancel(); self.display.close(); }
-            4 => { self.active = true; return Some(FRAME); }
+            2 => {
+                let opening = !self.display.live();
+                self.window(h)?;
+                // The new surface has never presented a buffer. Submit it
+                // immediately; subsequent changes use the normal vsync gate.
+                return if opening { self.frame(h) } else { Some(FRAME) };
+            }
+            3 => { self.cancel(); self.display.detach(); }
+            4 => {
+                self.active = true;
+                if self.display.live() { return Some(FRAME); }
+            }
             5 => { self.active = false; self.cancel(); }
             6 => return self.frame(h),
             7 if self.viewport != 0 => { h.save(false, self.page.scroll)?; }
             9 if self.active && self.display.live() => return self.key(h, a, b),
             10..=12 if self.active && self.display.live() => return self.touch(h, op, a as i32, b as i32),
-            13 => { self.cancel(); return Some(FRAME); }
+            13 => { self.cancel(); if self.display.live() { return Some(FRAME); } }
+            14 if !self.display.live() => self.display.close(),
             _ => {}
         }
         Some(OK)

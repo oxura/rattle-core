@@ -31,16 +31,21 @@ impl Window {
     pub unsafe fn open(&mut self) -> bool {
         let nil = core::ptr::null_mut();
         unsafe {
-            let d = eglGetDisplay(nil);
-            if d.is_null() || eglInitialize(d, core::ptr::null_mut(), core::ptr::null_mut()) == 0 { return false; }
-            self.display = d;
+            if self.display.is_null() {
+                let d = eglGetDisplay(nil);
+                if d.is_null() || eglInitialize(d, core::ptr::null_mut(), core::ptr::null_mut()) == 0 { return false; }
+                self.display = d;
+            }
+            let d = self.display;
             // EGL_WINDOW_BIT, EGL_OPENGL_ES3_BIT, RGB888. No depth buffer.
             let attrs = [0x3033, 4, 0x3040, 0x40, 0x3024, 8, 0x3023, 8, 0x3022, 8, NONE];
             let mut config = nil;
             let mut count = 0;
             if eglChooseConfig(d, attrs.as_ptr(), &mut config, 1, &mut count) == 0 || count != 1 { return false; }
-            self.context = eglCreateContext(d, config, nil, [0x3098, 3, NONE].as_ptr());
-            if self.context.is_null() { return false; }
+            if self.context.is_null() {
+                self.context = eglCreateContext(d, config, nil, [0x3098, 3, NONE].as_ptr());
+                if self.context.is_null() { return false; }
+            }
             self.surface = eglCreateWindowSurface(d, config, self.native, core::ptr::null());
             !self.surface.is_null() && eglMakeCurrent(d, self.surface, self.surface, self.context) != 0
         }
@@ -52,15 +57,22 @@ impl Window {
         }
     }
 
-    pub unsafe fn close(&mut self) {
-        let d = self.display;
+    pub unsafe fn detach(&mut self) -> bool {
         let nil = core::ptr::null_mut();
         unsafe {
+            let released = eglMakeCurrent(self.display, nil, nil, nil) != 0;
+            if eglDestroySurface(self.display, self.surface) == 0 { return false; }
+            self.surface = nil;
+            self.native = nil;
+            released
+        }
+    }
+
+    pub unsafe fn close(&mut self) {
+        let d = self.display;
+        unsafe {
             if !d.is_null() {
-                if !self.surface.is_null() {
-                    eglMakeCurrent(d, nil, nil, nil);
-                    eglDestroySurface(d, self.surface);
-                }
+                if !self.surface.is_null() { self.detach(); }
                 if !self.context.is_null() { eglDestroyContext(d, self.context); }
                 eglTerminate(d);
             }
