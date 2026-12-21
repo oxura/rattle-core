@@ -5,6 +5,7 @@
 #include <android/log.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include "editor.h"
 
 // One instance per android_main thread. Only the prefix through `bottom` is
 // visible to Rattle. Neither the engine nor the model contains JNI handles.
@@ -20,6 +21,7 @@ struct host {
     JNIEnv *env;
     jobject resources, paint, medium, bitmap;
     jstring package;
+    struct editor editor;
 #ifdef RATTLE_NATIVE_TEXT
     struct text *text;
     const uint8_t *pixels;
@@ -28,6 +30,7 @@ struct host {
 };
 
 #define ERROR(...) __android_log_print(ANDROID_LOG_ERROR, "Rattle", __VA_ARGS__)
+extern uint64_t rattle_entry(uint8_t *, uint64_t, uint32_t, uint32_t);
 bool init_masks(struct host *h);
 void settings(struct host *h);
 #ifdef RATTLE_NATIVE_TEXT

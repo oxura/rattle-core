@@ -103,6 +103,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         if op != binding.kind && !(op == SUBMIT && binding.kind == CHANGE) { return 0; }
         let message = binding.message;
         if binding.kind == CHANGE && n > 4096 { return 0; }
+        if binding.kind == SUBMIT && binding.limit != 0 && value > binding.limit { return 0; }
         let event = match op {
             PRESS => Event::Press(message),
             TOGGLE if value <= 1 => Event::Toggle(message, value != 0),

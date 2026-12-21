@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+//! An offline illustrated travel notebook. Build with --native --images examples/fieldbook-images.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use ui::controls::{Button, Theme, solid};
+use ui::scene::{Align::*, Cell, Element::*, Style::*, Symbol};
+
+struct Place { name: &'static str, region: &'static str, image: &'static str }
+const PLACES: [Place; 6] = [
+    Place { name: "Lake Bled", region: "Slovenia", image: "bled.png" },
+    Place { name: "Dolomites", region: "Italy", image: "dolomites.jpg" },
+    Place { name: "Mount Fuji", region: "Japan", image: "fuji.webp" },
+    Place { name: "Sahara", region: "Morocco", image: "sahara.webp" },
+    Place { name: "Lofoten", region: "Norway", image: "lofoten.png" },
+    Place { name: "Yosemite", region: "California", image: "yosemite.jpg" },
+];
+
+#[derive(Clone, Copy)]
+pub enum Action { Open(usize), Back, Search, Clear, Note, Visit }
+
+pub struct App {
+    selected: Option<usize>,
+    query: ui::Text<64>,
+    notes: Vec<ui::Text<256>>,
+    visited: u32,
+}
+
+fn contains(text: &str, query: &str) -> bool {
+    query.is_empty() || text.as_bytes().windows(query.len()).any(|s| s.eq_ignore_ascii_case(query.as_bytes()))
+}
+
+impl App {
+    fn index(&self, ui: &mut Screen<Action>, t: Theme) {
+        ui.themed_page(1, t);
+        let heading = [Cell(0, Text(Title, Start, t.ink, "Fieldbook")),
+            Cell(ui.scaled(74), Text(Note, End, t.muted, "My trips"))];
+        ui.panel(1, ui.scaled(54), &Row(0, &heading));
+        let query = self.query.as_str();
+        let prompt = if query.is_empty() { "Search places and notes" } else { query };
+        let search = [Cell(0, Text(Body, Start, if query.is_empty() { t.muted } else { t.ink }, prompt)),
+            Cell(26, Icon(Symbol::Tune, t.accent))];
+        ui.scene_editor(2, Action::Search, "Search places and notes", &self.query, true, ui.scaled(30) + 30,
+            &Inset(0, 5, &Surface(solid(t.surface, 15), &Inset(16, 0, &Row(8, &search)))));
+        if !query.is_empty() { ui.action_button(3, Action::Clear, t, Button::Cancel, "Clear search"); }
+        let mut found = false;
+        for (i, place) in PLACES.iter().enumerate() {
+            if !contains(place.name, query) && !contains(place.region, query) && !contains(self.notes[i].as_str(), query) {
+                continue;
+            }
+            found = true;
+            let lines = [Cell(ui.scaled(25), Text(Body, Start, t.ink, place.name)),
+                Cell(ui.scaled(22), Text(Note, Start, t.muted, place.region))];
+            let label = if self.visited & (1 << i) != 0 { "Visited" } else { "" };
+            let caption = [Cell(0, Column(0, &lines)), Cell(ui.scaled(62), Text(Note, End, t.accent, label)),
+                Cell(20, Icon(Symbol::Next, t.muted))];
+            let card = [Cell(0, Image(place.image, 16, place.name)),
+                Cell(ui.scaled(47), Inset(8, 0, &Row(6, &caption)))];
+            ui.scene_action(100 + i as u32, Action::Open(i), false, ui.width() / 2 + ui.scaled(47) + 44,
+                &Inset(0, 8, &Surface(solid(t.surface, 21), &Inset(7, 8, &Column(10, &card)))));
+        }
+        if !found { ui.panel(4, ui.scaled(80), &Text(Body, Center, t.muted, "No matching places")); }
+    }
+
+    fn detail(&self, ui: &mut Screen<Action>, t: Theme, i: usize) {
+        let place = &PLACES[i];
+        ui.themed_page(2 + i as u32, t);
+        let back = [Cell(20, Icon(Symbol::Back, t.accent)), Cell(0, Text(Action, Start, t.accent, "Fieldbook"))];
+        ui.scene_action(10, Action::Back, true, ui.scaled(50), &Row(8, &back));
+        ui.panel(11, ui.width() * 2 / 3, &Image(place.image, 20, place.name));
+        ui.panel(12, ui.scaled(58), &Text(Title, Start, t.ink, place.name));
+        ui.panel(13, ui.scaled(30), &Text(Body, Start, t.muted, place.region));
+        ui.panel(14, ui.scaled(48), &Text(Note, Start, t.muted, "Travel note"));
+        let note = self.notes[i].as_str();
+        let line = [Cell(0, Text(Body, Start, t.ink, if note.is_empty() { "Add a note" } else { note })),
+            Cell(ui.scaled(42), Text(Action, End, t.accent, "Edit"))];
+        ui.scene_editor(15, Action::Note, "Travel note", &self.notes[i], false, ui.scaled(38) + 36,
+            &Inset(0, 6, &Surface(solid(t.surface, 16), &Inset(16, 0, &Row(8, &line)))));
+        ui.switch(16, Action::Visit, t, "Visited", self.visited & (1 << i) != 0);
+    }
+
+    fn write(&self, out: &mut Writer, page: u32, query: &str) {
+        out.word(page);
+        out.text(query);
+        out.word(self.visited);
+        for note in &self.notes { out.text(note.as_str()); }
+    }
+}
+
+impl Application for App {
+    type Message = Action;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn persistent() -> bool { true }
+    fn init() -> Self {
+        let mut notes = Vec::with_capacity(PLACES.len());
+        for _ in 0..PLACES.len() { notes.push(ui::Text::empty()); }
+        Self { selected: None, query: ui::Text::empty(), notes, visited: 0 }
+    }
+    fn view(&self, ui: &mut Screen<Action>) {
+        let mut t = ui.theme();
+        if !ui.dark() { t.canvas = 0xfff6f4ee; t.ink = 0xff152e36; t.accent = 0xff006451; }
+        if let Some(i) = self.selected { self.detail(ui, t, i); }
+        else { self.index(ui, t); }
+    }
+    fn update(&mut self, event: Event<Action>) -> Reply {
+        match event {
+            Event::Press(Action::Open(i)) => self.selected = Some(i),
+            Event::Press(Action::Back) => self.selected = None,
+            Event::Press(Action::Clear) => self.query = ui::Text::empty(),
+            Event::Submit(Action::Search, query) => self.query = ui::Text::new(query).unwrap(),
+            Event::Submit(Action::Note, note) => {
+                self.notes[self.selected.unwrap()] = ui::Text::new(note).unwrap();
+                return Reply::RENDER.save();
+            }
+            Event::Toggle(Action::Visit, on) => {
+                let bit = 1 << self.selected.unwrap();
+                if on { self.visited |= bit; } else { self.visited &= !bit; }
+                return Reply::RENDER.save();
+            }
+            _ => return Reply::QUIET,
+        }
+        Reply::RENDER
+    }
+    fn save(&self, out: &mut Writer) {
+        self.write(out, self.selected.map(|i| i as u32 + 1).unwrap_or(0), self.query.as_str());
+    }
+    fn store(&self, out: &mut Writer) { self.write(out, 0, ""); }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let page = input.word()? as usize;
+        if page > PLACES.len() { return None; }
+        let mut app = Self::init();
+        if page != 0 { app.selected = Some(page - 1); }
+        app.query = ui::Text::new(input.text()?)?;
+        app.visited = input.word()?;
+        if app.visited >= 1 << PLACES.len() { return None; }
+        for note in &mut app.notes { *note = ui::Text::new(input.text()?)?; }
+        Some(app)
+    }
+}

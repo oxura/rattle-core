@@ -194,7 +194,8 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         text = text_flags(abi) if native_text else []
         vk = ['-DRATTLE_VULKAN', PORT / 'vulkan.c'] if vulkan else []
         return [shared('librattle.so', code, *support, work / 'glue.o', '-I', glue,
-                       PORT / 'activity.c', PORT / 'masks.c', *vk, *text, '-ljnigraphics', '-lz')]
+                       PORT / 'activity.c', PORT / 'masks.c', PORT / 'editor.c', PORT / 'images.c',
+                       *vk, *text, '-ljnigraphics', '-lz')]
 
     # Keep EGL out of the startup path of ordinary widget applications.
     return [shared('librattle.so', model, *support),
@@ -253,7 +254,23 @@ def compile_spirv(work):
     return assets
 
 
-def package(work, libs, name, package_id, *, activity=False, llvm=False, native_text=False, abi=ARM, vulkan=False):
+def image_assets(folder):
+    if not folder.is_dir():
+        raise ValueError(f'expected an image directory: {folder}')
+    files = []
+    for path in sorted(folder.iterdir()):
+        if path.is_symlink() or not path.is_file() or not re.fullmatch(r'[A-Za-z0-9_-]+\.(?:png|jpe?g|webp)', path.name):
+            raise ValueError(f'expected a PNG, JPEG or WebP file with a simple name: {path.name}')
+        if len(path.name) > 96 or not 0 < path.stat().st_size <= 8 * 1024 * 1024:
+            raise ValueError(f'image exceeds the 96-character or 8 MiB limit, or is empty: {path.name}')
+        files.append(path)
+    if not files:
+        raise ValueError('empty image directory')
+    return files
+
+
+def package(work, libs, name, package_id, *, activity=False, llvm=False, native_text=False, abi=ARM,
+            vulkan=False, images=()):
     res, gen = work / 'resources.zip', work / 'gen'
     gen.mkdir()
     unsigned, aligned = work / 'unsigned.apk', work / 'aligned.apk'
@@ -281,6 +298,8 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
         for notice in ('LICENSE', 'NOTICE'):
             archive.writestr(ZipInfo('assets/' + notice), (ROOT / notice).read_bytes(), ZIP_DEFLATED)
         if activity:
+            for image in images:
+                archive.writestr(ZipInfo('assets/images/' + image.name), image.read_bytes())
             notice = NDK_ROOT / 'sources/android/native_app_glue/NOTICE'
             archive.writestr(ZipInfo('assets/NOTICE.android_native_app_glue'), notice.read_bytes(), ZIP_DEFLATED)
             if native_text:
@@ -316,6 +335,7 @@ if __name__ == '__main__':
     parser.add_argument('--abi', choices=TRIPLES, default=ARM, help='target ABI (x86_64 requires --llvm)')
     parser.add_argument('--probe', type=Path, help='run a static Bionic test; compare LLVM output with direct ARM64 under QEMU')
     parser.add_argument('--native', action='store_true', help='use NativeActivity for scene-only apps (no DEX)')
+    parser.add_argument('--images', type=Path, help='package a flat PNG/JPEG/WebP directory with --native')
     parser.add_argument('--native-text', action='store_true', help='use the optional API 29+ shaping stack with --native')
     parser.add_argument('--vulkan', action='store_true', help='use experimental Vulkan 1.0 instead of GLES with --native')
     parser.add_argument('--llvm', type=Path, help='use the experimental patched rattle-arm64 translator for both model and GPU')
@@ -324,6 +344,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.abi == X64 and not args.llvm:
         parser.error('--abi x86_64 requires --llvm with the Android x86-64 patch')
+    if args.images and not args.native:
+        parser.error('--images requires --native')
     if args.native_text and not args.native:
         parser.error('--native-text requires --native')
     if args.vulkan and not args.native:
@@ -359,6 +381,7 @@ if __name__ == '__main__':
         with (OUT / '.lock').open('w') as lock, TemporaryDirectory(dir=OUT) as folder:
             fcntl.flock(lock, fcntl.LOCK_EX)
             stage = Path(folder)
+            images = image_assets(args.images) if args.images else ()
             if args.native_text and not (text_dir(args.abi) / 'NOTICE.text').is_file():
                 parser.error(f'run ./ports/android/setup-text.sh {args.abi} first')
             libs = native(stage, project, args.probe, args.optimize, [p.resolve() for p in args.c_source],
@@ -366,7 +389,7 @@ if __name__ == '__main__':
                           vulkan=args.vulkan)
             prefix = 'org.oxura.rattle.scene.' if args.native else 'org.oxura.rattle.'
             package(stage, libs, name, prefix + name, activity=args.native, llvm=bool(args.llvm),
-                    native_text=args.native_text, abi=args.abi, vulkan=args.vulkan)
+                    native_text=args.native_text, abi=args.abi, vulkan=args.vulkan, images=images)
     except subprocess.CalledProcessError as error:
         sys.exit(f'Android build failed at {Path(error.cmd[0]).name} (exit {error.returncode})')
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:

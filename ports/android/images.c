@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: Apache-2.0
+// One decoder per image-using scene. The worker never owns a graphics context,
+// model pointer, JNI reference from another thread or borrowed APK byte range.
+#include "activity.h"
+#include "vulkan.h"
+#include <android/asset_manager.h>
+#include <android/bitmap.h>
+#ifndef RATTLE_VULKAN
+#include <GLES3/gl3.h>
+#endif
+#include <pthread.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum state { EMPTY, QUEUED, READING, READY, UPLOADED, FAILED };
+struct photo {
+    char path[sizeof("images/") + 96];
+    uint64_t used;
+    enum state state;
+    uint32_t texture, width, height;
+    void *rgba;
+};
+struct images {
+    AAssetManager *assets;
+    JavaVM *vm;
+    pthread_t thread;
+    pthread_mutex_t lock;
+    pthread_cond_t work;
+    bool stop;
+    uint64_t frame;
+    struct photo photos[PHOTO_SLOTS];
+};
+
+static bool raised(JNIEnv *e) {
+    if (!(*e)->ExceptionCheck(e)) return false;
+    (*e)->ExceptionClear(e);
+    return true;
+}
+
+// API 26 BitmapFactory understands PNG, JPEG and WebP. Inspect bounds first:
+// even a very small packaged asset may describe a very large decoded bitmap.
+static bool decode(JNIEnv *e, AAssetManager *assets, struct photo *p) {
+    AAsset *file = AAssetManager_open(assets, p->path, AASSET_MODE_BUFFER);
+    if (!file) return false;
+    int64_t bytes = AAsset_getLength64(file);
+    const void *source = bytes > 0 && bytes <= (8 << 20) ? AAsset_getBuffer(file) : NULL;
+    jbyteArray data = source ? (*e)->NewByteArray(e, (int)bytes) : NULL;
+    if (data) (*e)->SetByteArrayRegion(e, data, 0, (int)bytes, source);
+    AAsset_close(file);
+    if (raised(e) || !data) return false;
+    jclass factory = (*e)->FindClass(e, "android/graphics/BitmapFactory");
+    jclass options = (*e)->FindClass(e, "android/graphics/BitmapFactory$Options");
+    jmethodID read = (*e)->GetStaticMethodID(e, factory, "decodeByteArray",
+        "([BIILandroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;");
+    jobject opts = (*e)->NewObject(e, options, (*e)->GetMethodID(e, options, "<init>", "()V"));
+    if (raised(e) || !opts) return false;
+    jfieldID bounds = (*e)->GetFieldID(e, options, "inJustDecodeBounds", "Z");
+    (*e)->SetBooleanField(e, opts, bounds, JNI_TRUE);
+    (*e)->CallStaticObjectMethod(e, factory, read, data, 0, (int)bytes, opts);
+    if (raised(e)) return false;
+    int w = (*e)->GetIntField(e, opts, (*e)->GetFieldID(e, options, "outWidth", "I"));
+    int h = (*e)->GetIntField(e, opts, (*e)->GetFieldID(e, options, "outHeight", "I"));
+    if (w < 1 || h < 1 || w > 16384 || h > 16384) return false;
+    int scale = 1;
+    while (w > 512 * scale || h > 512 * scale) scale *= 2;
+    (*e)->SetBooleanField(e, opts, bounds, JNI_FALSE);
+    (*e)->SetIntField(e, opts, (*e)->GetFieldID(e, options, "inSampleSize", "I"), scale);
+    jobject bitmap = (*e)->CallStaticObjectMethod(e, factory, read, data, 0, (int)bytes, opts);
+    if (raised(e) || !bitmap) return false;
+    AndroidBitmapInfo info;
+    void *pixels;
+    if (AndroidBitmap_getInfo(e, bitmap, &info) || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        !info.width || !info.height || info.width > 512 || info.height > 512 ||
+        AndroidBitmap_lockPixels(e, bitmap, &pixels)) return false;
+    unsigned line = 4 * info.width;
+    p->rgba = malloc(line * info.height);
+    if (p->rgba) {
+        p->width = info.width;
+        p->height = info.height;
+        if (info.stride == line) memcpy(p->rgba, pixels, line * info.height);
+        else for (unsigned i = 0; i < info.height; ++i)
+            memcpy((uint8_t *)p->rgba + i * line, (uint8_t *)pixels + i * info.stride, line);
+    }
+    AndroidBitmap_unlockPixels(e, bitmap);
+    return p->rgba != NULL;
+}
+
+static void *reader(void *arg) {
+    struct images *c = arg;
+    JNIEnv *e = NULL;
+    bool attached = (*c->vm)->AttachCurrentThread(c->vm, &e, NULL) == JNI_OK;
+    pthread_mutex_lock(&c->lock);
+    while (!c->stop) {
+        struct photo *p = NULL;
+        for (int i = 0; i < PHOTO_SLOTS; ++i) {
+            struct photo *candidate = &c->photos[i];
+            if (candidate->state == QUEUED && (!p || candidate->used > p->used)) p = candidate;
+        }
+        if (!p) { pthread_cond_wait(&c->work, &c->lock); continue; }
+        p->state = READING;
+        pthread_mutex_unlock(&c->lock);
+        bool ok = false;
+        if (attached) {
+            if ((*e)->PushLocalFrame(e, 16) == JNI_OK) {
+                ok = decode(e, c->assets, p);
+                (*e)->PopLocalFrame(e, NULL);
+            }
+            raised(e);
+        }
+        if (!ok) ERROR("Cannot decode %s", p->path);
+        pthread_mutex_lock(&c->lock);
+        p->state = ok ? READY : FAILED;
+    }
+    pthread_mutex_unlock(&c->lock);
+    if (attached) (*c->vm)->DetachCurrentThread(c->vm);
+    return NULL;
+}
+
+struct images *rattle_images(struct host *h) {
+    struct images *c = calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->assets = h->app->activity->assetManager;
+    c->vm = h->app->activity->vm;
+    c->frame = 1;
+    if (!pthread_mutex_init(&c->lock, NULL)) {
+        if (!pthread_cond_init(&c->work, NULL)) {
+            if (!pthread_create(&c->thread, NULL, reader, c)) return c;
+            pthread_cond_destroy(&c->work);
+        }
+        pthread_mutex_destroy(&c->lock);
+    }
+    free(c);
+    return NULL;
+}
+
+void rattle_images_close(struct images *c) {
+    pthread_mutex_lock(&c->lock);
+    c->stop = true;
+    pthread_cond_signal(&c->work);
+    pthread_mutex_unlock(&c->lock);
+    pthread_join(c->thread, NULL);
+    pthread_cond_destroy(&c->work);
+    pthread_mutex_destroy(&c->lock);
+    // The renderer releases the textures with its context (also on context loss).
+    for (int i = 0; i < PHOTO_SLOTS; ++i) free(c->photos[i].rgba);
+    free(c);
+}
+
+void rattle_images_presented(struct images *c) { ++c->frame; }
+
+static uint32_t upload(struct images *c, struct photo *p, uint64_t renderer) {
+#ifdef RATTLE_VULKAN
+    unsigned index = p - c->photos;
+    return rattle_vk_photo((void *)(uintptr_t)renderer, index, p->width, p->height, p->rgba) ? index + 1 : 0;
+#else
+    (void)c;
+    if (!p->texture) glGenTextures(1, &p->texture);
+    glBindTexture(GL_TEXTURE_2D, p->texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, p->width, p->height, 0, GL_RGBA, GL_UNSIGNED_BYTE, p->rgba);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)renderer);
+    return glGetError() == GL_NO_ERROR ? p->texture : 0;
+#endif
+}
+
+// Pin until present, including transition capture and intermediate flushes.
+// Zero means pending, UINT64_MAX means unavailable (draw the alternative text).
+uint64_t rattle_photo(struct images *c, uint64_t renderer, const uint8_t *name, uint32_t n) {
+    if (!n || n > 96 || memchr(name, '/', n) || memchr(name, 0, n)) return UINT64_MAX;
+    char path[sizeof("images/") + 96] = "images/";
+    memcpy(path + 7, name, n);
+    struct photo *p = NULL, *old = NULL;
+    pthread_mutex_lock(&c->lock);
+    for (int i = 0; i < PHOTO_SLOTS; ++i) {
+        struct photo *slot = &c->photos[i];
+        if (!strcmp(slot->path, path)) { p = slot; break; }
+        if (slot->state != READING && slot->used < c->frame && (!old || slot->used < old->used)) old = slot;
+    }
+    if (!p && old) {
+        p = old;
+        free(p->rgba);
+        p->rgba = NULL;
+        memcpy(p->path, path, sizeof path);
+        p->state = QUEUED;
+        pthread_cond_signal(&c->work);
+    }
+    if (p) p->used = c->frame;
+    enum state state = p ? p->state : FAILED;
+    pthread_mutex_unlock(&c->lock);
+    if (state == READY) {
+        uint32_t texture = upload(c, p, renderer);
+        free(p->rgba);
+        p->rgba = NULL;
+        pthread_mutex_lock(&c->lock);
+        p->texture = texture;
+        p->state = state = texture ? UPLOADED : FAILED;
+        pthread_mutex_unlock(&c->lock);
+    }
+    return state == UPLOADED ? p->texture : state == FAILED ? UINT64_MAX : 0;
+}

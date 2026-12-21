@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // No platform services: both native and LLVM backends can run this exact MIR.
+use core::simd::prelude::*;
 use inventory::{Stock, try_post};
 
 #[derive(Clone, Copy)]
@@ -15,10 +16,46 @@ fn advance(count: &mut u32, value: u32) -> (u64, u64) {
 #[inline(never)]
 fn window(n: i32) -> bool { n >= 0 && n < 65536 }
 
+// A by-value record must remain a snapshot when the caller's copy changes.
+#[inline(never)]
+fn replace(mut record: [u8; 48], value: u8) -> [u8; 48] {
+    record[15] = record[47];
+    record[16] = record[31];
+    record[32] = value;
+    record
+}
+
+#[inline(never)]
+fn update(mut rows: [[u8; 17]; 65], i: usize) -> [[u8; 17]; 65] {
+    rows[i][0] = rows[64][16];
+    rows[64][16] = i as u8;
+    rows
+}
+
+#[inline(never)]
+fn matches_mark(bytes: [u8; 64], mark: u8) -> u64 {
+    u8x64::from_array(bytes).simd_eq(u8x64::splat(mark)).to_bitmask()
+}
+
+#[inline(never)]
+fn arithmetic(n: u32, wide: u64) -> bool {
+    n > u32::MAX - 2 && wide >= u64::MAX - 4094
+        && n / 10 == 429496729 && n % 10 == 4
+        && wide / 64 == 0x03ff_ffff_ffff_ffc0 && wide % 64 == 1
+}
+
 fn main() -> u8 {
     // A repeat can read the previous element in 16-byte chunks only
     // when the initial element already contains that many bytes.
     let pattern = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+    // Large homes may share space after their last use, not across
+    // an overlapping input/result or a loop-carried value.
+    let batch = [pattern; 65];
+    let first = update(batch, 20);
+    let mut next = update(first, 21);
+    for i in 22..26 { next = update(next, i); }
+    if batch[64][16] != 17 || first[64][16] != 20 || first[21][0] != 1
+        || next[21][0] != 20 || next[25][0] != 24 || next[64][16] != 25 { return 15; }
     let narrow = [[1u8, 2, 3]; 23];
     let exact = [[0x0123456789abcdefu64, 0xfedcba9876543210]; 17];
     let odd = [pattern; 11];
@@ -56,6 +93,23 @@ fn main() -> u8 {
     }
     if count != 12 || total != 60 { return 9; }
     if window(-1) || !window(65535) || window(65536) { return 10; }
+    let mut record = [0xa5u8; 48];
+    record[31] = 37;
+    record[47] = 92;
+    let copy = replace(record, 51);
+    if copy[15] != 92 || copy[16] != 37 || copy[32] != 51 || copy[33] != 0xa5
+        || record[15] != 0xa5 || record[16] != 0xa5 || record[32] != 0xa5 { return 11; }
+    // Every eight-lane group has a different pattern, including adjacent
+    // set bits and both ends. Distinguish byte order from lane order.
+    let mut bytes = [0u8; 64];
+    let expected = 0xfe10_8155_aaff_0003u64;
+    for i in 0..64 {
+        if (expected >> i) & 1 != 0 { bytes[i] = 0xa5; }
+    }
+    if matches_mark(bytes, 0xa5) != expected || matches_mark(bytes, 0) != !expected { return 12; }
+    if !arithmetic(u32::MAX - 1, u64::MAX - 4094) || arithmetic(u32::MAX - 2, u64::MAX - 4094) {
+        return 14;
+    }
     let stock = Stock { free: 4, held: 8, sent: 10 };
     let after = try_post(stock, 3);
     if after.free != 4 || after.held != 5 || after.sent != 13 { return 1; }

@@ -31,6 +31,8 @@ pub enum Element<'a> {
     Label(Style, &'a str),
     Text(Style, Align, u32, &'a str),
     Icon(Symbol, u32),
+    /// NativeActivity packaged image: asset name, corner radius in dp, loading/error text.
+    Image(&'a str, u16, &'a str),
     Stack(&'a [Element<'a>]),
     Progress(u32),
     Inset(u32, u32, &'a Element<'a>),
@@ -142,6 +144,11 @@ impl Rect {
     fn leaf<M: Copy>(&self, ui: &mut Screen<M>, element: &Element) {
         if self.w == 0 || self.h == 0 { return; }
         match element {
+            Element::Image(asset, radius, alt) => {
+                assert!(!asset.is_empty() && asset.len() <= 96 && !alt.is_empty());
+                ui.widget(50, self.x | (self.y << 16), self.w | (self.h << 16), "");
+                ui.image_data(asset, *radius, alt);
+            }
             Element::Icon(symbol, color) => {
                 ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color, 0x10000 | *symbol as u32, "");
             }
@@ -199,6 +206,14 @@ impl<'a, M: Copy> Screen<'a, M> {
     /// A single press action. A return action also handles system Back.
     pub fn scene_action(&mut self, key: u32, message: M, back: bool, height: u32, root: &Element) {
         self.control(if back { 34 } else { 33 }, key, "", PRESS, message);
+        self.contents(height.max(48), root);
+    }
+
+    /// A native editor. Submit receives the complete UTF-8 value, never a partial composition.
+    pub fn scene_editor<const N: usize>(&mut self, key: u32, message: M, title: &str,
+        value: &crate::Text<N>, search: bool, height: u32, root: &Element) {
+        assert!(N > 0 && N <= 16384 && !title.is_empty() && title.len() <= 1024);
+        self.editor_data(key, message, title, value.as_str(), N as u32, search);
         self.contents(height.max(48), root);
     }
 

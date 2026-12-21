@@ -23,6 +23,8 @@ struct Host {
 
 unsafe extern "C" {
     fn rattle_snapshot(host: *const Host, mode: i32, size: u32, scroll: u32) -> i64;
+    fn rattle_edit(host: *const Host, token: u32, title: *const u8, title_n: u32,
+        value: *const u8, value_n: u32, limit: u32, search: u32) -> u8;
 }
 
 impl Host {
@@ -46,11 +48,36 @@ impl Host {
     }
 }
 
+// Damped displacement from rest, in pixels. Bound integration steps across
+// frames of different lengths and snap after a suspended frame clock.
+struct Spring { x: f32, speed: f32, last: u32 }
+
+impl Spring {
+    fn new(now: u32, x: i32, speed: i32) -> Self {
+        Self { x: x as f32, speed: speed as f32, last: now }
+    }
+    fn step(&mut self, now: u32) -> Option<i32> {
+        let mut ms = now.wrapping_sub(self.last) as i32;
+        if ms > 250 { return None; }
+        if ms > 0 { self.last = now; }
+        while ms > 0 {
+            let dt = ms.min(4) as f32 * 0.001;
+            self.speed -= (1600.0 * self.x + 72.0 * self.speed) * dt;
+            self.x += self.speed * dt;
+            ms -= 4;
+        }
+        if self.x > -0.5 && self.x < 0.5 && self.speed > -12.0 && self.speed < 12.0 { None }
+        else { Some(self.x as i32) }
+    }
+}
+
 struct Runtime {
     display: Display,
     page: Page, modal: Option<Page>,
     viewport: u32, initial: i64, persistent: bool, active: bool,
-    handle: Option<i32>, pull: i32, entering: Option<u32>,
+    handle: Option<i32>, pull: i32, entering: Option<Spring>,
+    start_x: i32, drag: i32, rebound: Option<Spring>, remainder: i32,
+    editor: Option<u32>,
     pointer: bool, pressed: u32, focused: u32, slide: Option<i32>, outside: bool,
     velocity: i32, last: u32,
 }
@@ -59,6 +86,8 @@ impl Runtime {
     fn new() -> Self {
         Self { display: Display::new(), page: Page::new(), modal: None, viewport: 0, initial: 0,
             handle: None, pull: 0, entering: None,
+            start_x: 0, drag: 0, rebound: None, remainder: 0,
+            editor: None,
             active: false, persistent: false, pointer: false, pressed: 0, focused: 0, slide: None,
             outside: false, velocity: 0, last: 0 }
     }
@@ -71,6 +100,10 @@ impl Runtime {
         self.pressed = 0;
         self.slide = None;
         self.velocity = 0;
+        self.remainder = 0;
+        self.drag = 0;
+        self.rebound = None;
+        self.entering = None;
         self.outside = false;
         self.handle = None;
         self.pull = 0;
@@ -85,15 +118,17 @@ impl Runtime {
             } else {
                 if !opening && self.modal.is_none() && h.animate != 0 && self.display.live()
                     && data[0] == 35 && frame::word(data.get(5..9)?) != self.page.id {
-                    self.display.capture(h, &self.page)?;
+                    self.display.capture(h, &self.page, self.drag)?;
+                    self.drag = 0;
                 }
+                self.editor = None;
                 self.page.read(&mut data, h, false)?;
                 if matches!(data.first(), Some(46 | 47)) {
                     if self.page.step != 0 { return None; }
                     let entering = self.modal.is_none() && !opening && h.animate != 0;
                     let mut modal = self.modal.take().unwrap_or_else(Page::new);
                     modal.read(&mut data, h, false)?;
-                    if entering && modal.layer == 46 { self.entering = Some(h.now); }
+                    if entering && modal.layer == 46 { self.entering = Some(Spring::new(h.now, modal.view(h), 0)); }
                     self.modal = Some(modal);
                 } else {
                     self.modal = None;
@@ -134,6 +169,18 @@ impl Runtime {
     fn action(&mut self, h: &Host, i: usize, value: u32) -> Option<()> {
         let row = &self.top().rows[i];
         let result = match row.kind {
+            49 => {
+                let mut parts = self.top().parts(row);
+                let (_, _, token, data) = frame::record(&mut parts)?;
+                let spec = frame::word(data.get(..4)?);
+                let n = frame::word(data.get(4..8)?);
+                let title = data.get(8..8+n as usize)?;
+                let value = &data[8+n as usize..];
+                if unsafe { rattle_edit(h, token, title.as_ptr(), n, value.as_ptr(), value.len() as u32,
+                    spec & 65535, spec >> 16) } == 0 { return None; }
+                self.editor = Some(token);
+                return Some(());
+            }
             42 => {
                 if value == row.value { return Some(()); }
                 h.model(14, row.token, value)
@@ -165,16 +212,20 @@ impl Runtime {
     }
     fn touch(&mut self, h: &Host, op: u64, x: i32, y: i32) -> Option<u64> {
         if op == 10 {
+            let pull = self.pull;
+            let drag = self.drag;
             self.cancel();
+            self.display.interrupt();
             self.pointer = true;
+            self.start_x = x - drag;
             self.focused = 0;
-            self.entering = None;
             let page = self.top();
             let origin = page.origin(h);
             let outside = self.modal.is_some() && (y < origin || y >= origin + page.view(h)
                 || page.layer == 47 && (x < h.gutter()/2 || x >= h.width-h.gutter()/2));
-            if page.layer == 46 && y >= origin && y < origin + page.padding {
-                self.handle = Some(y);
+            if page.layer == 46 && y >= origin + pull && y < origin + pull + page.padding {
+                self.handle = Some(y - pull);
+                self.pull = pull;
                 return Some(OK);
             }
             if let Some(i) = page.hit(h, x, y) {
@@ -188,7 +239,12 @@ impl Runtime {
             self.pull = (y - start).clamp(0, self.top().view(h));
             if op == 12 {
                 if self.pull >= h.px(48) { return self.back(h); }
+                let rest = self.pull;
                 self.cancel();
+                if rest > 0 && h.animate != 0 {
+                    self.pull = rest;
+                    self.entering = Some(Spring::new(h.now, rest, 0));
+                }
             }
             return Some(FRAME);
         }
@@ -217,11 +273,25 @@ impl Runtime {
                     self.action(h, i, 0)?;
                 }
             }
-            4 if self.top().back.is_some() => return self.back(h),
-            5 => self.pressed = 0,
+            4 if self.top().back.is_some() => {
+                let i = self.top().back?;
+                self.action(h, i, 0)?;
+                self.cancel();
+                return Some(FRAME);
+            }
+            5 => {
+                self.pressed = 0;
+                if h.animate != 0 && self.modal.is_none() && self.page.back.is_some() {
+                    self.drag = (x - self.start_x).clamp(0, h.width);
+                }
+            }
             _ => {}
         }
-        if op == 12 { self.pointer = false; self.pressed = 0; }
+        if op == 12 {
+            self.pointer = false;
+            self.pressed = 0;
+            if self.drag > 0 { self.rebound = Some(Spring::new(h.now, self.drag, 0)); }
+        }
         Some(FRAME)
     }
     fn key(&mut self, h: &Host, key: u32, action: u32) -> Option<u64> {
@@ -269,26 +339,30 @@ impl Runtime {
         if let Some(x) = self.slide { self.slider(h, x)?; }
         if self.velocity != 0 {
             let elapsed = (h.now.wrapping_sub(self.last) as i32).clamp(0, 40);
-            self.last = h.now;
-            self.scroll(h, self.velocity * elapsed / 1000);
-            self.velocity = self.velocity * (200 - elapsed) / 200;
+            if elapsed > 0 { self.last = h.now; }
+            let travel = self.velocity * elapsed + self.remainder;
+            self.remainder = travel % 1000;
+            self.scroll(h, travel / 1000);
+            self.velocity = self.velocity * (400 - elapsed) / (400 + elapsed);
             if self.velocity.abs() < 80 { self.velocity = 0; }
         }
         self.page.populate(h)?;
         let selected = if self.slide.is_some() { 0 } else { self.pressed.max(self.focused) };
-        if let Some(start) = self.entering {
-            let elapsed = (h.now.wrapping_sub(start) as i32).max(0);
-            let left = (190 - elapsed).max(0) as f32 / 190.0;
-            self.pull = (self.top().view(h) as f32 * left * left * left) as i32;
+        if let Some(ref mut spring) = self.entering {
+            self.pull = spring.step(h.now).unwrap_or(0).max(0);
             if self.pull == 0 { self.entering = None; }
         }
-        let status = self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull)?;
+        if let Some(ref mut spring) = self.rebound {
+            self.drag = spring.step(h.now).unwrap_or(0).max(0);
+            if self.drag == 0 { self.rebound = None; }
+        }
+        let status = self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull, self.drag)?;
         if status == 2 {
             self.display.close();
             self.display.open(h)?;
-            if self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull)? != 1 { return None; }
+            if self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull, self.drag)? != 1 { return None; }
         } else if status != 1 { return None; }
-        Some(if self.display.animating() || self.velocity != 0 || self.entering.is_some() { FRAME } else { OK })
+        Some(if self.display.animating() || self.velocity != 0 || self.entering.is_some() || self.rebound.is_some() { FRAME } else { OK })
     }
     fn event(&mut self, h: &Host, op: u64, a: u32, b: u32) -> Option<u64> {
         match op {
@@ -318,6 +392,14 @@ impl Runtime {
             10..=12 if self.active && self.display.live() => return self.touch(h, op, a as i32, b as i32),
             13 => { self.cancel(); if self.display.live() { return Some(FRAME); } }
             14 if !self.display.live() => self.display.close(),
+            15 => {
+                // Dialog results may arrive after a configuration change. Never
+                // dispatch an obsolete binding against a different page.
+                if self.editor.take() == Some(a) && self.top().rows.iter().any(|r| r.kind == 49 && r.token == a) {
+                    self.apply(h, h.model(3, a, b), false)?;
+                    return Some(FRAME);
+                }
+            }
             _ => {}
         }
         Some(OK)

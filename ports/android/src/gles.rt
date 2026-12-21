@@ -46,12 +46,13 @@ fn program(assets: *mut u8, vert: &[u8], frag: &[u8]) -> Option<u32> {
 pub struct Renderer {
     window: Window, assets: *mut u8,
     scene: u32, viewport: u32, shift: u32, blur: u32, step: u32,
+    pub(crate) scroll: i32, pub(crate) array: u32, pub(crate) retained: u32,
 }
 
 impl Renderer {
     pub fn new() -> Self {
         Self { window: Window::new(), assets: core::ptr::null_mut(),
-            scene: 0, viewport: 0, shift: 0, blur: 0, step: 0 }
+            scene: 0, viewport: 0, shift: 0, blur: 0, step: 0, scroll: -1, array: 0, retained: 0 }
     }
 
     pub fn live(&self) -> bool { self.scene != 0 && self.window.attached() }
@@ -71,6 +72,7 @@ impl Renderer {
                 self.scene = program(assets, b"scene_vert.glsl\0", b"scene_frag.glsl\0")?;
                 self.viewport = glGetUniformLocation(self.scene, b"viewport\0".as_ptr()) as u32;
                 self.shift = glGetUniformLocation(self.scene, b"shift\0".as_ptr()) as u32;
+                self.scroll = glGetUniformLocation(self.scene, b"scroll\0".as_ptr());
             }
         }
         Some(())

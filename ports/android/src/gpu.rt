@@ -18,6 +18,8 @@ const BLEND: u32 = 0x0be2;
 
 unsafe extern "C" {
     fn glGenBuffers(n: i32, out: *mut u32);
+    fn glGenVertexArrays(n: i32, out: *mut u32);
+    fn glBindVertexArray(array: u32);
     fn glGenTextures(n: i32, out: *mut u32);
     fn glGenFramebuffers(n: i32, out: *mut u32);
     fn glDeleteFramebuffers(n: i32, names: *const u32);
@@ -57,9 +59,19 @@ unsafe fn attribute(i: u32, size: i32, ty: u32, offset: usize) {
     }
 }
 
+unsafe fn instances() {
+    unsafe {
+        attribute(0, 4, FLOAT, 0);
+        attribute(1, 4, SHORT, 16);
+        attribute(2, 4, BYTE, 24);
+        attribute(3, 4, BYTE, 28);
+        attribute(4, 2, FLOAT, 32);
+    }
+}
+
 const FBO: u32 = 0x8d40;
 const SCISSOR: u32 = 0x0c11;
-const BATCH: u32 = 128;
+const BATCH: u32 = 512;
 
 // Header of the direct command buffer. Owned by a single EGL context.
 // Only the atlas name is needed by the Android text uploader.
@@ -136,20 +148,18 @@ unsafe fn command(res: &mut Resources, data: *mut u8, op: u32, object: u32, byte
                              (bg & 255) as f32 / 255.0, 1.0);
                 glBindBuffer(BUFFER, res.vbo);
                 glBufferData(BUFFER, (BATCH * STRIDE) as isize, core::ptr::null(), STREAM);
-                attribute(0, 4, FLOAT, 0);
-                attribute(1, 4, SHORT, 16);
-                attribute(2, 4, BYTE, 24);
-                attribute(3, 4, BYTE, 28);
-                attribute(4, 2, FLOAT, 32);
+                instances();
             }
-            1 | 9 if bytes <= BATCH * 44 => {
+            1 | 9 | 12 if bytes <= BATCH * 44 => {
                 let used = if op == 1 { geometry::pack(data, bytes) }
                     else if bytes <= BATCH * STRIDE && bytes % STRIDE == 0 { bytes }
                     else { return 0; };
                 if used == 0 { return 0; }
                 glBindBuffer(BUFFER, res.vbo);
                 glBufferSubData(BUFFER, 0, used as isize, data);
+                if op == 12 { glBindTexture(TEXTURE, object); }
                 glDrawArraysInstanced(STRIP, 0, 4, (used / STRIDE) as i32);
+                if op == 12 { glBindTexture(TEXTURE, res.atlas); }
             }
             2 if bytes == 20 => {
                 glUseProgram(object);
@@ -219,7 +229,32 @@ unsafe fn submit(mut data: *mut u8, mut bytes: u32, mut native: Option<&mut Rend
                 let Some(program) = renderer.bind(op, args) else { return 0; };
                 object = program;
             }
-            if command(res, data, op, object, size) == 0 { return 0; }
+            if op == 10 || op == 11 {
+                let Some(renderer) = &mut native else { return 0; };
+                let count = if op == 10 {
+                    if size == 0 || size % STRIDE != 0 || size > BATCH * STRIDE { return 0; }
+                    if renderer.array == 0 {
+                        glGenVertexArrays(1, &mut renderer.array);
+                        glGenBuffers(1, &mut renderer.retained);
+                        glBindVertexArray(renderer.array);
+                        glBindBuffer(BUFFER, renderer.retained);
+                        instances();
+                    } else {
+                        glBindVertexArray(renderer.array);
+                        glBindBuffer(BUFFER, renderer.retained);
+                    }
+                    glBufferData(BUFFER, size as isize, data, STREAM);
+                    size / STRIDE
+                } else {
+                    if renderer.array == 0 || size != 4 || object == 0 || object > BATCH { return 0; }
+                    glBindVertexArray(renderer.array);
+                    glUniform1f(renderer.scroll, *(data as *const f32));
+                    object
+                };
+                glDrawArraysInstanced(STRIP, 0, 4, count as i32);
+                if op == 11 { glUniform1f(renderer.scroll, 0.0); }
+                glBindVertexArray(0);
+            } else if command(res, data, op, object, size) == 0 { return 0; }
             data = data.add(size as usize);
             bytes -= size;
         }

@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native scene recorder. Pack the same instances for GLES and Vulkan;
 //! the build selects the scene_gpu implementation.
-use crate::Host;
+use crate::{Host, Spring};
 use crate::frame::{Page, Row, record, word};
 
 unsafe extern "C" {
     fn rattle_assets(h: *const Host) -> *mut u8;
     fn rattle_mask(h: *const Host, text: *const u8, length: u32, style: u32, width: i32) -> u64;
     fn rattle_upload(h: *const Host, texture: u64, x: i32, y: i32) -> i32;
+    fn rattle_images(h: *const Host) -> *mut u8;
+    fn rattle_images_close(cache: *mut u8);
+    fn rattle_images_presented(cache: *mut u8);
+    fn rattle_photo(cache: *mut u8, renderer: u64, name: *const u8, len: u32) -> u64;
 }
 
 struct Mask {
@@ -15,14 +19,22 @@ struct Mask {
 }
 
 const HEADER: usize = 7;
-const BATCH: usize = 128;
+const BATCH: usize = 512;
+
+// One overscanned GPU batch. Page edits, new list windows, atlas eviction
+// and surface changes all invalidate it independently.
+struct Retained {
+    revision: u64, generation: u32, width: i32, height: i32,
+    offset: i32, slack: i32, instances: u32,
+}
 
 pub struct Display {
     renderer: scene_gpu::Renderer,
     commands: Vec<u32>, start: usize, basis: [u32; 11], need_basis: bool,
     masks: Vec<Mask>, keys: Vec<u8>, digits: [u16; 60],
     generation: u32, skyline: [u16; 64], width: i32, height: i32,
-    transition: Option<u32>, direction: f32,
+    transition: Option<Spring>, retained: Option<Retained>,
+    images: *mut u8, pending: bool,
 }
 
 impl Display {
@@ -30,7 +42,8 @@ impl Display {
         Self { renderer: scene_gpu::Renderer::new(),
             commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, basis: [0; 11], need_basis: true,
             masks: Vec::new(), keys: Vec::new(), digits: [0; 60],
-            generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, direction: 1.0 }
+            generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, retained: None,
+            images: core::ptr::null_mut(), pending: false }
     }
     pub fn live(&self) -> bool { self.renderer.live() }
     pub fn detach(&mut self) {
@@ -41,6 +54,12 @@ impl Display {
         }
     }
     pub fn close(&mut self) {
+        if !self.images.is_null() {
+            unsafe { rattle_images_close(self.images); }
+            self.images = core::ptr::null_mut();
+        }
+        self.pending = false;
+        self.retained = None;
         self.renderer.close();
         self.transition = None;
         self.start = 0;
@@ -259,11 +278,33 @@ impl Display {
     }
     fn item(&mut self, h: &Host, r: &Row, mut data: &[u8], y: i32, selected: bool) -> Option<()> {
         let scale = self.row(h, y, r.column, r.columns, r.width, r.height);
+        if r.kind == 49 { record(&mut data)?; record(&mut data)?; }
         let mut inverse = false;
         while !data.is_empty() {
             let (op, xy, size, p) = record(&mut data)?;
             let rect = [(xy & 65535) as f32, (xy >> 16) as f32, (size & 65535) as f32, (size >> 16) as f32];
-            if op == 32 {
+            if op == 50 {
+                let radius = word(p.get(..4)?) as f32;
+                let end = 8 + word(p.get(4..8)?) as usize;
+                let asset = p.get(8..end)?;
+                if self.images.is_null() {
+                    self.images = unsafe { rattle_images(h) };
+                    if self.images.is_null() { return None; }
+                }
+                let texture = unsafe { rattle_photo(self.images, self.renderer.texture(self.commands[0]),
+                    asset.as_ptr(), asset.len() as u32) };
+                if texture == 0 || texture == u64::MAX {
+                    self.pending |= texture == 0;
+                    self.label(h, &p[end..], 2, 1, h.muted(), rect, scale)?;
+                } else {
+                    // Preserve paint order with the surrounding mask/shape batches.
+                    self.seal();
+                    self.draw(2, rect, 0, 0, radius, -1.0, (0, 0))?;
+                    self.commands[self.start - 3] = 12;
+                    self.commands[self.start - 2] = texture as u32;
+                    self.seal();
+                }
+            } else if op == 32 {
                 if p.len() != 12 { return None; }
                 let effect = word(&p[8..]);
                 let radius = (effect & 65535) as f32;
@@ -311,6 +352,17 @@ impl Display {
         self.command(2, 0, &[0, h.width as u32, h.height as u32, 0, shift.to_bits()]);
         let origin = p.origin(h) + pull;
         let view = p.view(h);
+        let cache = p.layer == 35 && p.bar == 0 && selected == 0 && !p.images;
+        if cache && let Some(ref saved) = self.retained {
+            let distance = saved.offset - p.scroll;
+            if saved.revision == p.revision && saved.generation == self.generation
+                && saved.width == h.width && saved.height == h.height && distance.abs() <= saved.slack {
+                self.command(11, saved.instances, &[(distance as f32).to_bits()]);
+                return Some(());
+            }
+        }
+        let base = self.commands.len();
+        let slack = if cache && p.step == 0 { view / 3 } else { 0 };
         if p.layer != 35 {
             let inset = if p.layer == 46 { 0.0 } else { h.gutter() as f32 / 2.0 };
             let round = 24.0 * h.dp();
@@ -331,7 +383,7 @@ impl Display {
                 }
                 view
             } else {
-                if row.bottom <= p.scroll || row.top >= p.scroll + view { continue; }
+                if row.bottom <= p.scroll - slack || row.top >= p.scroll + view + slack { continue; }
                 origin + row.top - p.scroll
             };
             self.item(h, row, p.parts(row), top, selected == row.key)?;
@@ -345,29 +397,37 @@ impl Display {
             let scale = self.row(h, y, 0, 1, 1, 1);
             self.label(h, text, 1, 0, h.ink(), [0.0, 0.0, 1.0, p.step as f32/h.dp()], scale)?;
         }
+        // A flush (atlas recycle or capacity) leaves a new batch at HEADER,
+        // never at the original position following the page setup command.
+        if cache && self.start == base + 3 {
+            self.seal();
+            self.commands[base] = 10;
+            self.retained = Some(Retained { revision: p.revision, generation: self.generation,
+                width: h.width, height: h.height, offset: p.scroll, slack,
+                instances: self.commands[base + 2] / 40 });
+        }
         if p.layer != 35 { self.command(8, 0, &[]); }
         Some(())
     }
-    pub fn capture(&mut self, h: &Host, previous: &Page) -> Option<()> {
+    pub fn capture(&mut self, h: &Host, previous: &Page, drag: i32) -> Option<()> {
         let size = [h.width as u32, h.height as u32];
         self.command(5, 1, &size);
         self.command(6, 0, &[]);
         self.page(h, previous, 0, 0.0, 0)?;
         self.command(5, 2, &size);
         self.command(3, 0, &[0, 0]);
-        self.direction = if previous.back.is_some() { -1.0 } else { 1.0 };
-        self.transition = Some(h.now);
+        let from = if previous.back.is_some() { drag - h.width } else { h.width };
+        self.transition = Some(Spring::new(h.now, from, 0));
         Some(())
     }
-    pub fn present(&mut self, h: &Host, page: &Page, modal: Option<&Page>, selected: u32, pull: i32) -> Option<u64> {
+    pub fn present(&mut self, h: &Host, page: &Page, modal: Option<&Page>, selected: u32, pull: i32, drag: i32) -> Option<u64> {
+        self.pending = false;
         self.command(5, 0, &[h.width as u32, h.height as u32, h.left, h.bottom]);
-        if modal.is_some() || h.animate == 0 { self.transition = None; }
-        let mut shift = 0.0;
-        if let Some(start) = self.transition {
-            let time = h.now.wrapping_sub(start) as i32;
-            if time < 220 {
-                let left = 1.0 - time.max(0) as f32 / 220.0;
-                shift = self.direction * h.width as f32 * left * left * left;
+        if modal.is_some() || h.animate == 0 || drag > 0 { self.transition = None; }
+        let mut shift = drag as f32;
+        if let Some(ref mut motion) = self.transition {
+            if let Some(next) = motion.step(h.now) {
+                shift = next as f32;
                 self.command(6, 0, &[]);
                 self.command(3, 0, &[0, 1]);
             } else { self.transition = None; }
@@ -376,7 +436,9 @@ impl Display {
         self.page(h, page, if modal.is_some() { 0 } else { selected }, shift, 0)?;
         if let Some(top) = modal { self.page(h, top, selected, 0.0, pull)?; }
         self.flush()?;
+        if !self.images.is_null() { unsafe { rattle_images_presented(self.images); } }
         Some(self.renderer.present())
     }
-    pub fn animating(&self) -> bool { self.transition.is_some() }
+    pub fn interrupt(&mut self) { self.transition = None; }
+    pub fn animating(&self) -> bool { self.transition.is_some() || self.pending }
 }

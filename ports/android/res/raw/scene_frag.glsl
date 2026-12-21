@@ -11,7 +11,17 @@ flat in vec4 effect;
 out vec4 outColor;
 void main() {
     vec4 color = firstColor;
-    if (effect.z > 0.5) {
+    if (effect.y < 0.0) {
+        vec2 uv = local / extent - 0.5;
+        vec2 ratio = extent / vec2(textureSize(atlas, 0));
+        uv *= ratio / max(ratio.x, ratio.y);
+        float r = min(effect.x, min(extent.x, extent.y) * 0.5);
+        vec2 q = abs(local - 0.5 * extent) - 0.5 * extent + r;
+        float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+        // Android decodes premultiplied RGBA. Do not premultiply it again.
+        outColor = texture(atlas, uv + 0.5) * (1.0 - smoothstep(-0.65, 0.65, d));
+        return;
+    } else if (effect.z > 0.5) {
         color.a *= texture(atlas, texel).r;
     } else {
         float radius = min(effect.x, min(extent.x, extent.y) * 0.5);

@@ -15,8 +15,7 @@
 #include <unistd.h>
 #include <zlib.h>
 
-extern uint64_t rattle_entry(uint8_t *, uint64_t, uint32_t, uint32_t);
-enum { SIZE, START, WINDOW, TERM, RESUME, PAUSE, FRAME, SAVE, STOP, KEY, DOWN, MOVE, UP, CANCEL, LOW_MEMORY };
+enum { SIZE, START, WINDOW, TERM, RESUME, PAUSE, FRAME, SAVE, STOP, KEY, DOWN, MOVE, UP, CANCEL, LOW_MEMORY, EDIT };
 enum { OK = 1, REDRAW = 2, FINISH = 4, PASS = 8 };
 
 // Same envelope as LocalStore: big-endian length, CRC32, model bytes.
@@ -80,9 +79,40 @@ int64_t rattle_snapshot(struct host *h, int mode, uint32_t size, uint32_t scroll
 // both installing it and dispatching focus are confined to the main thread.
 extern ANativeActivity_createFunc rattle_glue_start;
 static void (*glue_focus)(ANativeActivity *, int);
+static void (*glue_start)(ANativeActivity *);
+static void (*glue_pause)(ANativeActivity *);
+static void (*glue_destroy)(ANativeActivity *);
+
+// The glue's start handshake publishes userData before returning; destroy
+// waits for android_main to exit, so unregister UI callbacks before that wait.
+static void start(ANativeActivity *a) {
+    glue_start(a);
+    struct android_app *app = a->instance;
+    editor_attach(app->userData);
+}
+
+static void pause_activity(ANativeActivity *a) {
+    struct android_app *app = a->instance;
+    editor_collect(app->userData, false);
+    glue_pause(a);
+}
+
+static void destroy(ANativeActivity *a) {
+    struct android_app *app = a->instance;
+    // An Activity can finish in onCreate without ever starting.
+    pthread_mutex_lock(&app->mutex);
+    struct host *h = app->userData;
+    pthread_mutex_unlock(&app->mutex);
+    if (h) editor_detach(h);
+    glue_destroy(a);
+}
 
 static void focus(ANativeActivity *a, int focused) {
     if (focused) {
+        struct android_app *app = a->instance;
+        editor_collect(app->userData, true);
+    }
+    if (focused && android_get_device_api_level() >= 30) {
         JNIEnv *e = a->env;
         jclass activity = (*e)->GetObjectClass(e, a->clazz);
         jmethodID window = (*e)->GetMethodID(e, activity, "getWindow", "()Landroid/view/Window;");
@@ -97,10 +127,14 @@ static void focus(ANativeActivity *a, int focused) {
 
 JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *a, void *state, size_t bytes) {
     rattle_glue_start(a, state, bytes);
-    if (android_get_device_api_level() >= 30) {
-        glue_focus = a->callbacks->onWindowFocusChanged;
-        a->callbacks->onWindowFocusChanged = focus;
-    }
+    glue_start = a->callbacks->onStart;
+    glue_pause = a->callbacks->onPause;
+    glue_focus = a->callbacks->onWindowFocusChanged;
+    glue_destroy = a->callbacks->onDestroy;
+    a->callbacks->onStart = start;
+    a->callbacks->onPause = pause_activity;
+    a->callbacks->onWindowFocusChanged = focus;
+    a->callbacks->onDestroy = destroy;
 }
 
 #ifndef RATTLE_VULKAN
@@ -117,14 +151,7 @@ static void *load_driver(void *unused) {
 
 static void frame(long ns, void *opaque);
 
-static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
-    // Even after finish(), release EGL before the framework takes the window back.
-    if (h->failed && op != TERM) return 0;
-    int status = (int)rattle_entry((uint8_t *)h, op, a, b);
-    // A move after idle should not pay an extra vsync. Keep a one-tick
-    // gate afterwards so bursts coalesce and the looper can service input.
-    bool leading = op == MOVE && (status & REDRAW) && !h->pending;
-    if (leading) status = (int)rattle_entry((uint8_t *)h, FRAME, 0, 0);
+static int complete(struct host *h, unsigned op, int status, bool leading) {
     if (!(status & OK) || (status & FINISH)) {
         if (status == 16) ERROR("--native requires Application::scene_only(); use the default host for widgets");
         else if (status == 32) ERROR("Cannot open saved data; the original file has not been changed");
@@ -146,6 +173,17 @@ static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
     return !(status & PASS);
 }
 
+static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
+    // Even after finish(), release EGL before the framework takes the window back.
+    if (h->failed && op != TERM) return 0;
+    int status = (int)rattle_entry((uint8_t *)h, op, a, b);
+    // A move after idle should not pay an extra vsync. Keep a one-tick
+    // gate afterwards so bursts coalesce and the looper can service input.
+    bool leading = op == MOVE && (status & REDRAW) && !h->pending;
+    if (leading) status = (int)rattle_entry((uint8_t *)h, FRAME, 0, 0);
+    return complete(h, op, status, leading);
+}
+
 static void frame(long ns, void *opaque) {
     struct host *h = opaque;
     h->pending = false;
@@ -157,6 +195,8 @@ static void frame(long ns, void *opaque) {
 
 static int32_t input(struct android_app *app, AInputEvent *event) {
     struct host *h = app->userData;
+    // Also cover events queued just before the dialog took input focus.
+    if (h->editor.draft) return 1;
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
         h->now = AKeyEvent_getEventTime(event) / 1000000;
         return dispatch(h, KEY, AKeyEvent_getKeyCode(event), AKeyEvent_getAction(event));
@@ -173,6 +213,10 @@ static int32_t input(struct android_app *app, AInputEvent *event) {
 
 static void command(struct android_app *app, int32_t cmd) {
     struct host *h = app->userData;
+    if (!h->failed && (cmd == APP_CMD_GAINED_FOCUS || cmd == APP_CMD_PAUSE || cmd == APP_CMD_DESTROY)) {
+        int result = editor_deliver(h);
+        if (result) complete(h, EDIT, result > 0 ? OK | REDRAW : 0, false);
+    }
     switch (cmd) {
         case APP_CMD_INIT_WINDOW:
         case APP_CMD_WINDOW_RESIZED:
@@ -220,7 +264,7 @@ static void command(struct android_app *app, int32_t cmd) {
 }
 
 void android_main(struct android_app *app) {
-    struct host h = {.app = app, .clock = AChoreographer_getInstance()};
+    struct host h = {.app = app, .clock = AChoreographer_getInstance(), .editor.fd = -1};
 #ifndef RATTLE_VULKAN
     pthread_t driver;
     bool loading = pthread_create(&driver, NULL, load_driver, NULL) == 0;
@@ -229,7 +273,9 @@ void android_main(struct android_app *app) {
     bool attached = (*vm)->AttachCurrentThread(vm, &h.env, NULL) == JNI_OK;
     h.model = calloc(1, 81920);
     h.engine = calloc(1, rattle_entry(NULL, SIZE, 0, 0));
+    pthread_mutex_lock(&app->mutex);
     app->userData = &h;
+    pthread_mutex_unlock(&app->mutex);
     bool initialized = attached && h.clock && h.engine && h.model && init_masks(&h);
     if (initialized) {
         app->onAppCmd = command;
@@ -250,6 +296,8 @@ void android_main(struct android_app *app) {
 #ifndef RATTLE_VULKAN
     if (loading) pthread_join(driver, NULL);
 #endif
+    h.dirty = false;
+    editor_release(&h);
     if (initialized) rattle_entry((uint8_t *)&h, STOP, 0, 0);
 #ifdef RATTLE_NATIVE_TEXT
     release_text(&h);

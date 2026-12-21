@@ -125,6 +125,19 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.append(label);
     }
 
+    pub(crate) fn editor_data(&mut self, key: u32, message: M, title: &str, value: &str, limit: u32, search: bool) {
+        self.bind(49, key, "", SUBMIT, message, limit);
+        self.out.word(limit | ((search as u32) << 16));
+        self.out.text(title);
+        self.append(value);
+    }
+
+    pub(crate) fn image_data(&mut self, asset: &str, radius: u16, alt: &str) {
+        self.out.word(radius as u32);
+        self.out.text(asset);
+        self.append(alt);
+    }
+
     pub(crate) fn foreground(&mut self) {
         // Reject even a valid token from the obscured part of this very frame.
         self.bindings.first = self.bindings.count;

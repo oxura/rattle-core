@@ -18,7 +18,7 @@
 #define TRANSFER VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
 #define PRESENT VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
 
-enum { STRIDE = 40, BATCH = 128, FRAMES = 2 };
+enum { STRIDE = 40, BATCH = 512, FRAMES = 2 };
 static const VkImageSubresourceRange color_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
 static bool checked(VkResult result, int line) {
@@ -56,6 +56,8 @@ struct frame {
     VkSemaphore available;
     VkCommandBuffer cmd;
     struct page *pages;
+    struct page *borrowed;
+    size_t through;
     struct image *retired;
 };
 
@@ -63,6 +65,9 @@ struct renderer {
     ANativeWindow *window;
     AAssetManager *assets;
     VkInstance instance;
+    pthread_t loader;
+    bool loading;
+    uint32_t family;
     VkPhysicalDevice gpu;
     VkPhysicalDeviceMemoryProperties memory;
     VkDevice device;
@@ -73,6 +78,10 @@ struct renderer {
     VkExtent2D extent;
     uint32_t count, index;
     struct image *windows, *atlas, *layers[2], *target;
+    struct image *photos[PHOTO_SLOTS];
+    struct page *retained;
+    VkDeviceSize offset;
+    uint32_t instances;
     VkRenderPass load, clear;
     VkDescriptorSetLayout binding;
     VkPipelineLayout layout;
@@ -84,20 +93,45 @@ struct renderer {
     VkCommandBuffer cmd;
     struct page *page, *uploads;
     VkClearValue background;
-    float params[3]; // viewport.xy and horizontal transition shift
+    float params[4]; // viewport.xy, transition shift, retained scroll delta
     int64_t x, bottom, width, height;
     bool initialized, acquired, recreate, suboptimal, drawing, clearing, clipped;
 };
 
-static bool device(struct renderer *v) {
+// Instance creation needs neither a window nor an Android UI thread.
+static void *load(void *opaque) {
+    struct renderer *v = opaque;
     const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
     // Some Android loaders expose zero devices without application metadata.
     VkApplicationInfo app = {INFO(APPLICATION_INFO), .pApplicationName = "Rattle", .apiVersion = VK_API_VERSION_1_0};
     VkInstanceCreateInfo instance = {INFO(INSTANCE_CREATE_INFO), .pApplicationInfo = &app,
         .enabledExtensionCount = 2, .ppEnabledExtensionNames = extensions};
-    if (!OK(vkCreateInstance(&instance, NULL, &v->instance))) return false;
+    if (!OK(vkCreateInstance(&instance, NULL, &v->instance))) v->instance = VK_NULL_HANDLE;
+    return NULL;
+}
+
+void *rattle_vk_prepare(void) {
+    struct renderer *v = calloc(1, sizeof *v);
+    if (!v) return NULL;
+    v->loading = pthread_create(&v->loader, NULL, load, v) == 0;
+    if (!v->loading) load(v);
+    return v;
+}
+
+static void join(struct renderer *v) {
+    if (v->loading) pthread_join(v->loader, NULL);
+    v->loading = false;
+}
+
+static bool device(struct renderer *v) {
+    join(v);
+    if (!v->instance) return false;
     VkAndroidSurfaceCreateInfoKHR surface = {INFO(ANDROID_SURFACE_CREATE_INFO_KHR), .window = v->window};
     if (!OK(vkCreateAndroidSurfaceKHR(v->instance, &surface, NULL, &v->surface))) return false;
+    if (v->device) {
+        VkBool32 supported;
+        return OK(vkGetPhysicalDeviceSurfaceSupportKHR(v->gpu, v->family, v->surface, &supported)) && supported;
+    }
     uint32_t count;
     if (!OK(vkEnumeratePhysicalDevices(v->instance, &count, NULL))) return false;
     if (!count) {
@@ -130,6 +164,7 @@ static bool device(struct renderer *v) {
     VkDeviceCreateInfo info = {INFO(DEVICE_CREATE_INFO), .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &queue, .enabledExtensionCount = 1, .ppEnabledExtensionNames = &swap};
     if (!OK(vkCreateDevice(v->gpu, &info, NULL, &v->device))) return false;
+    v->family = family;
     vkGetDeviceQueue(v->device, family, 0, &v->queue);
     VkCommandPoolCreateInfo pool = {INFO(COMMAND_POOL_CREATE_INFO), .queueFamilyIndex = family,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT};
@@ -144,13 +179,15 @@ static bool swapchain(struct renderer *v) {
     VkSurfaceFormatKHR formats[n];
     if (!OK(vkGetPhysicalDeviceSurfaceFormatsKHR(v->gpu, v->surface, &n, formats))) return false;
     // Scene colors are already encoded. An sRGB attachment would encode them twice.
+    VkFormat previous = v->format;
+    v->format = VK_FORMAT_UNDEFINED;
     for (uint32_t i = 0; i < n; i++) {
         VkFormat f = formats[i].format;
         if (formats[i].colorSpace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) continue;
         if (f == VK_FORMAT_UNDEFINED) f = VK_FORMAT_R8G8B8A8_UNORM;
         if (f == VK_FORMAT_R8G8B8A8_UNORM || f == VK_FORMAT_B8G8R8A8_UNORM) { v->format = f; break; }
     }
-    if (!v->format) return false;
+    if (!v->format || (previous && previous != v->format)) return false;
     v->extent = caps.currentExtent;
     if (v->extent.width == UINT32_MAX) {
         v->extent.width = ANativeWindow_getWidth(v->window);
@@ -260,11 +297,11 @@ static bool allocate(struct renderer *v, VkMemoryRequirements req, VkMemoryPrope
     return false;
 }
 
-static bool view(struct renderer *v, struct image *im, VkFormat format) {
+static bool view(struct renderer *v, struct image *im, VkFormat format, bool target) {
     VkImageViewCreateInfo info = {INFO(IMAGE_VIEW_CREATE_INFO), .image = im->handle,
         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format, .subresourceRange = color_range};
     if (!OK(vkCreateImageView(v->device, &info, NULL, &im->view))) return false;
-    if (format == VK_FORMAT_R8_UNORM) return true;
+    if (!target) return true;
     VkFramebufferCreateInfo fb = {INFO(FRAMEBUFFER_CREATE_INFO), .renderPass = v->load, .attachmentCount = 1,
         .pAttachments = &im->view, .width = im->size.width, .height = im->size.height, .layers = 1};
     return OK(vkCreateFramebuffer(v->device, &fb, NULL, &im->framebuffer));
@@ -283,8 +320,9 @@ static bool buffers(struct renderer *v) {
         struct image *im = &v->windows[i];
         im->handle = images[i];
         im->size = v->extent;
-        if (!view(v, im, v->format) || !OK(vkCreateSemaphore(v->device, &sem, NULL, &im->ready))) return false;
+        if (!view(v, im, v->format, true) || !OK(vkCreateSemaphore(v->device, &sem, NULL, &im->ready))) return false;
     }
+    if (v->frames[0].done) return true;
     VkFenceCreateInfo fence = {INFO(FENCE_CREATE_INFO), .flags = VK_FENCE_CREATE_SIGNALED_BIT};
     VkCommandBufferAllocateInfo cmd = {INFO(COMMAND_BUFFER_ALLOCATE_INFO), .commandPool = v->commands,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -297,19 +335,22 @@ static bool buffers(struct renderer *v) {
     return true;
 }
 
-static bool texture(struct renderer *v, struct image **out, VkExtent2D size, bool mask) {
+enum usage { LAYER, MASK, PHOTO };
+
+static bool texture(struct renderer *v, struct image **out, VkExtent2D size, enum usage use) {
     struct image *im = *out = calloc(1, sizeof *im);
     if (!im) return false;
     im->size = size;
     VkImageCreateInfo info = {INFO(IMAGE_CREATE_INFO), .imageType = VK_IMAGE_TYPE_2D,
-        .format = mask ? VK_FORMAT_R8_UNORM : v->format, .extent = {size.width, size.height, 1},
+        .format = use == MASK ? VK_FORMAT_R8_UNORM : use == PHOTO ? VK_FORMAT_R8G8B8A8_UNORM : v->format,
+        .extent = {size.width, size.height, 1},
         .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | (mask ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)};
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | (use == LAYER ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT)};
     if (!OK(vkCreateImage(v->device, &info, NULL, &im->handle))) return false;
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(v->device, im->handle, &req);
     if (!allocate(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &im->memory) ||
-        !OK(vkBindImageMemory(v->device, im->handle, im->memory, 0)) || !view(v, im, info.format)) return false;
+        !OK(vkBindImageMemory(v->device, im->handle, im->memory, 0)) || !view(v, im, info.format, use == LAYER)) return false;
     // A descriptor, like the image, stays immutable until its last frame retires.
     VkDescriptorPoolSize one = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
     VkDescriptorPoolCreateInfo pool = {INFO(DESCRIPTOR_POOL_CREATE_INFO), .maxSets = 1,
@@ -346,14 +387,40 @@ static void collect(VkDevice device, struct frame *f) {
     }
 }
 
+static void release_windows(struct renderer *v) {
+    for (uint32_t i = 0; i < v->count; i++) {
+        struct image *im = &v->windows[i];
+        vkDestroySemaphore(v->device, im->ready, NULL);
+        vkDestroyFramebuffer(v->device, im->framebuffer, NULL);
+        vkDestroyImageView(v->device, im->view, NULL);
+    }
+    free(v->windows);
+    v->windows = NULL;
+    v->count = 0;
+    vkDestroySwapchainKHR(v->device, v->swapchain, NULL);
+    v->swapchain = VK_NULL_HANDLE;
+}
+
+int32_t rattle_vk_detach(void *ctx) {
+    struct renderer *v = ctx;
+    if (!v || v->cmd || v->acquired || !OK(vkDeviceWaitIdle(v->device))) return 0;
+    release_windows(v);
+    vkDestroySurfaceKHR(v->instance, v->surface, NULL);
+    v->surface = VK_NULL_HANDLE;
+    v->window = NULL;
+    return 1;
+}
+
 void rattle_vk_close(void *ctx) {
     struct renderer *v = ctx;
     if (!v) return;
+    join(v);
     VkDevice d = v->device;
     if (d) {
         vkDeviceWaitIdle(d);
         vkDestroyCommandPool(d, v->commands, NULL);
         retire(v, &v->atlas);
+        for (unsigned i = 0; i < PHOTO_SLOTS; i++) retire(v, &v->photos[i]);
         retire(v, &v->layers[0]);
         retire(v, &v->layers[1]);
         for (unsigned i = 0; i < FRAMES; i++) {
@@ -370,13 +437,7 @@ void rattle_vk_close(void *ctx) {
             vkDestroyFence(d, f->done, NULL);
             vkDestroySemaphore(d, f->available, NULL);
         }
-        for (uint32_t i = 0; i < v->count; i++) {
-            struct image *im = &v->windows[i];
-            vkDestroySemaphore(d, im->ready, NULL);
-            vkDestroyFramebuffer(d, im->framebuffer, NULL);
-            vkDestroyImageView(d, im->view, NULL);
-        }
-        free(v->windows);
+        release_windows(v);
         vkDestroyPipeline(d, v->scene, NULL);
         vkDestroyPipeline(d, v->blur, NULL);
         vkDestroyPipelineLayout(d, v->layout, NULL);
@@ -384,7 +445,6 @@ void rattle_vk_close(void *ctx) {
         vkDestroySampler(d, v->sampler, NULL);
         vkDestroyRenderPass(d, v->load, NULL);
         vkDestroyRenderPass(d, v->clear, NULL);
-        vkDestroySwapchainKHR(d, v->swapchain, NULL);
         vkDestroyDevice(d, NULL);
     }
     if (v->instance) {
@@ -394,17 +454,14 @@ void rattle_vk_close(void *ctx) {
     free(v);
 }
 
-void *rattle_vk_open(struct host *h) {
-    if (!h || !h->window) return NULL;
-    struct renderer *v = calloc(1, sizeof *v);
-    if (!v) return NULL;
+int32_t rattle_vk_open(void *ctx, struct host *h) {
+    struct renderer *v = ctx;
+    if (!v || !h || !h->window) return 0;
     v->window = h->window;
     v->assets = h->app->activity->assetManager;
-    if (device(v) && swapchain(v) && pass(v, VK_ATTACHMENT_LOAD_OP_LOAD, &v->load) &&
-        pass(v, VK_ATTACHMENT_LOAD_OP_CLEAR, &v->clear) && layout(v) && pipeline(v, false) && buffers(v)) return v;
-    ERROR("Cannot initialize Vulkan scene");
-    rattle_vk_close(v);
-    return NULL;
+    return device(v) && swapchain(v) &&
+        (v->scene || (pass(v, VK_ATTACHMENT_LOAD_OP_LOAD, &v->load) &&
+        pass(v, VK_ATTACHMENT_LOAD_OP_CLEAR, &v->clear) && layout(v) && pipeline(v, false))) && buffers(v);
 }
 
 static bool begin(struct renderer *v) {
@@ -412,7 +469,15 @@ static bool begin(struct renderer *v) {
     struct frame *f = &v->frames[v->slot];
     if (!OK(vkWaitForFences(v->device, 1, &f->done, VK_TRUE, UINT64_MAX))) return false;
     collect(v->device, f);
-    for (struct page *p = f->pages; p; p = p->next) p->used = 0;
+    // A later frame may still be reading this immutable vertex range. Only
+    // reuse its tail until the retained draw is replaced in command order.
+    struct frame *other = &v->frames[1 - v->slot];
+    f->borrowed = NULL;
+    for (struct page *p = f->pages; p; p = p->next) {
+        p->used = p == v->retained ? v->offset + STRIDE * v->instances : 0;
+        // The other frame can capture the old page and replace it in the same submission.
+        if (p == other->borrowed && p->used < other->through) p->used = other->through;
+    }
     v->page = f->pages;
     VkCommandBufferBeginInfo info = {INFO(COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (!OK(vkBeginCommandBuffer(f->cmd, &info))) return false;
@@ -535,6 +600,25 @@ static bool uploads(struct renderer *v) {
     return true;
 }
 
+int32_t rattle_vk_photo(void *ctx, unsigned index, unsigned w, unsigned h, const void *pixels) {
+    struct renderer *v = ctx;
+    if (index >= PHOTO_SLOTS || !w || !h || w > 512 || h > 512 || !begin(v)) return 0;
+    struct image **slot = &v->photos[index];
+    retire(v, slot);
+    if (!texture(v, slot, (VkExtent2D){w, h}, PHOTO)) return 0;
+    VkDeviceSize offset;
+    void *dst = reserve(v, 4 * w * h, &offset);
+    if (!dst) return 0;
+    memcpy(dst, pixels, 4 * w * h);
+    VkBufferImageCopy copy = {.bufferOffset = offset,
+        .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
+    end_pass(v);
+    barrier(v, *slot, TRANSFER);
+    vkCmdCopyBufferToImage(v->cmd, v->page->buffer, (*slot)->handle, TRANSFER, 1, &copy);
+    barrier(v, *slot, SAMPLED);
+    return 1;
+}
+
 static bool acquire(struct renderer *v) {
     if (v->acquired) return true;
     VkResult result = vkAcquireNextImageKHR(v->device, v->swapchain, UINT64_MAX,
@@ -564,7 +648,7 @@ static bool target(struct renderer *v, uint32_t layer, uint32_t w, uint32_t h, i
             if (layer != 1) return false;
             for (int i = 0; i < 2; i++) {
                 retire(v, &v->layers[i]);
-                if (!texture(v, &v->layers[i], (VkExtent2D){w, h}, false)) return false;
+                if (!texture(v, &v->layers[i], (VkExtent2D){w, h}, LAYER)) return false;
             }
         }
         v->target = v->layers[layer - 1];
@@ -626,14 +710,33 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         v->initialized = true;
         return true;
     }
-    case 9: { // geometry::pack has already compacted this native batch.
+    case 11: {
+        if (bytes != 4 || !v->retained || v->instances != object) return false;
+        memcpy(&v->params[3], p, sizeof(float));
+        struct frame *f = &v->frames[v->slot];
+        if (!f->borrowed) {
+            f->borrowed = v->retained;
+            f->through = v->offset + STRIDE * v->instances;
+        }
+        vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->retained->buffer, &v->offset);
+        bool ok = draw(v, v->atlas, v->scene, v->params, object);
+        v->params[3] = 0;
+        return ok;
+    }
+    case 9: case 10: case 12: {
         if (!bytes || bytes > BATCH * STRIDE || bytes % STRIDE || !v->params[0]) return false;
         VkDeviceSize offset;
         void *instances = reserve(v, bytes, &offset);
         if (!instances) return false;
         memcpy(instances, p, bytes);
         vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->page->buffer, &offset);
-        return draw(v, v->atlas, v->scene, v->params, bytes / STRIDE);
+        if (op == 10) {
+            v->retained = v->page;
+            v->offset = offset;
+            v->instances = bytes / STRIDE;
+        }
+        if (op == 12 && (!object || object > PHOTO_SLOTS)) return false;
+        return draw(v, op == 12 ? v->photos[object-1] : v->atlas, v->scene, v->params, bytes / STRIDE);
     }
     case 2:
         if (bytes != 20 || !p[1] || !p[2]) return false;
@@ -645,7 +748,7 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         if (bytes != 8 || p[1] > 1 || !v->layers[p[1]]) return false;
         if (!v->blur && !pipeline(v, true)) return false;
         struct image *source = v->layers[p[1]];
-        float step[3] = {0};
+        float step[4] = {0};
         step[p[1]] = 1.f / (p[1] ? source->size.height : source->size.width);
         return draw(v, source, v->blur, step, 1);
     }
@@ -660,7 +763,7 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
             }
         }
         retire(v, &v->atlas);
-        return texture(v, &v->atlas, (VkExtent2D){p[0], p[1]}, true) && uploads(v);
+        return texture(v, &v->atlas, (VkExtent2D){p[0], p[1]}, MASK) && uploads(v);
     case 5:
         if (bytes == 8 && object <= 2) return target(v, object, p[0], p[1], 0, 0);
         if (bytes == 16 && !object) return target(v, 0, p[0], p[1], p[2], p[3]);

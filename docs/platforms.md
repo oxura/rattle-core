@@ -114,7 +114,30 @@ The APK contains one native library and no application Java classes. This does *
 
 The default GLES renderer starts loading the driver while Android prepares the window. On a surface change it releases the window and its buffers but can keep an idle EGL context, shaders and atlas for the next surface. This trades some background memory for faster resume. A low-memory callback while detached, a lost context or a changed atlas width discards the cache.
 
-This mode is experimental. Set `Application::scene_only()` to true and emit only scenes. A widget app launched this way quits with a `Rattle` logcat error. Use the default host for a screen reader's virtual view hierarchy, editable fields, IME, mixed screens or background scene work. Model updates and durable saves run on the native looper; blocking work delays input. `--probe` tests a separate static build of the same model, not the window or renderer.
+This mode is experimental. Set `Application::scene_only()` to true and emit only scenes. A widget app launched this way quits with a `Rattle` logcat error. Use the default host for a screen reader's virtual view hierarchy, inline editable fields, mixed screens or background scene work. Model updates and durable saves run on the native looper; blocking work delays input. `--probe` tests a separate static build of the same model, not the window or renderer.
+
+For an unpressed page without a bottom bar or bitmap images, a single batch of up to 512 records can stay on the GPU. The renderer scrolls the batch with a vertex offset and rebuilds it when the viewport leaves the prefetched range. A changed page, list window, mask atlas or viewport invalidates the batch. Larger pages still stream in batches. Drag right on a detail page to navigate back; short drags spring back. Animated pages, sheet settling and fling motion respect the system's animation setting.
+
+### Fieldbook: native images and editing
+
+[Fieldbook](../examples/fieldbook.rt) is an offline notebook. Build it for an ARM64 device:
+
+```sh
+./ports/android/apk.py --native --images examples/fieldbook-images \
+  --probe ports/android/tests/fieldbook.c examples/fieldbook.rt
+adb install -r build/android/fieldbook-native.apk
+adb shell am start -n org.oxura.rattle.scene.fieldbook/android.app.NativeActivity
+```
+
+Search for `Japan`, open Mount Fuji, save a note and mark the place visited. Swipe back, clear the search and find the place by a word from the note. Search folds ASCII case and otherwise matches exact UTF-8 sequences. A cold launch keeps the visits and notes but not the query. Android instance restoration also preserves the page and query.
+
+These two scene APIs require `--native` and work with GLES or Vulkan:
+
+- `Element::Image("fuji.webp", 16, "Mount Fuji")` crops a packaged image to fill its cell, with a radius in dp. Pass a dedicated flat directory of PNG, JPEG or WebP files with `--images`. The build packages all files in it. Names are at most 96 ASCII characters: letters, digits, `_` or `-`, then `.png`, `.jpg`, `.jpeg` or `.webp`. Do not put private media here. No network or external storage access is needed.
+- A worker decodes one static bitmap at a time. Each source is limited to 8 MiB and 16,384 pixels on either axis. Downsampling bounds each texture to 512 × 512. Twelve cache slots are shared by the visible pages and transition capture. Alternative text appears while loading, on failure or if all slots are in use. This is not a full-resolution photo viewer.
+- `ui.scene_editor(key, message, title, &value, search, height, &face)` opens a single-line Android `EditText` dialog. The platform handles IME composition, cursor placement, selection and clipboard. `search` selects the Search or Save button. Only confirming sends `Event::Submit`; cancellation leaves the model alone. `value` is a `ui::Text<N>` with a limit of 1–16,384 UTF-8 bytes. Unconfirmed drafts are not part of the model snapshot. An editor result from a superseded page is ignored.
+
+### Native lifecycle tests
 
 For the [input and process-death check](../ports/android/tests/native.py), use an unlocked, disposable Android 11 emulator in portrait at 750×1500, 320 dpi, light mode and default font scale. The test installs Level and Catalog, kills their background processes and checks the restored slider, label, Reset button and last page of parcels.
 
@@ -126,7 +149,7 @@ python3 ports/android/tests/native.py emulator-5554
 
 ### Experimental Vulkan renderer
 
-Use `--native --vulkan` on a Vulkan 1.0 device. The APK contains the [Vulkan backend](../ports/android/vulkan.c) and SPIR-V compiled with the pinned NDK's `glslc`, **not** a second copy of the GLES renderer. Initialization errors stop the app and appear under the `Rattle` logcat tag. There is no automatic renderer fallback. On window loss this backend releases the device, swapchain and atlas. Resume costs and peak memory may differ from GLES.
+Use `--native --vulkan` on a Vulkan 1.0 device. The APK contains the [Vulkan backend](../ports/android/vulkan.c) and SPIR-V compiled with the pinned NDK's `glslc`, **not** a second copy of the GLES renderer. Initialization errors stop the app and appear under the `Rattle` logcat tag. There is no automatic renderer fallback. Instance creation overlaps window setup. A clean detach releases the surface and swapchain; a compatible replacement can reuse the device, pipelines, textures and vertex data. Low memory while detached, an incompatible window or a rendering error discards these resources.
 
 ```sh
 for app in freight level catalog; do

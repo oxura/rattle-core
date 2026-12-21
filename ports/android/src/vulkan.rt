@@ -1,36 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
-//! NativeActivity Vulkan backend. A context belongs to exactly one surface.
+//! Device resources survive a clean window detach. Never retain a surface.
 #![dialect(Rust)]
 pub mod geometry;
 
 unsafe extern "C" {
-    fn rattle_vk_open(host: *const u8) -> *mut u8;
+    fn rattle_vk_prepare() -> *mut u8;
+    fn rattle_vk_open(context: *mut u8, host: *const u8) -> i32;
+    fn rattle_vk_detach(context: *mut u8) -> i32;
     fn rattle_vk_submit(context: *mut u8, words: *const u32, bytes: u32) -> u64;
     fn rattle_vk_present(context: *mut u8) -> u64;
     fn rattle_vk_close(context: *mut u8);
 }
 
-pub struct Renderer { context: *mut u8 }
+pub struct Renderer { context: *mut u8, attached: bool }
 
 impl Renderer {
-    pub fn new() -> Self { Self { context: core::ptr::null_mut() } }
-    pub fn live(&self) -> bool { !self.context.is_null() }
+    pub fn new() -> Self { Self { context: unsafe { rattle_vk_prepare() }, attached: false } }
+    pub fn live(&self) -> bool { self.attached }
 
     pub unsafe fn open(&mut self, host: *const u8, _native: *mut u8, _assets: *mut u8) -> Option<()> {
-        self.context = unsafe { rattle_vk_open(host) };
-        if self.live() { Some(()) } else { None }
+        if self.context.is_null() { self.context = unsafe { rattle_vk_prepare() }; }
+        self.attached = unsafe { rattle_vk_open(self.context, host) != 0 };
+        if self.attached { Some(()) } else { None }
     }
 
     pub fn close(&mut self) {
-        if self.live() {
+        if !self.context.is_null() {
+            self.attached = false;
             unsafe { rattle_vk_close(self.context); }
             self.context = core::ptr::null_mut();
         }
     }
 
     pub fn detach(&mut self) -> bool {
-        self.close();
-        false // The swapchain and atlas were both released.
+        self.attached = false;
+        unsafe { rattle_vk_detach(self.context) != 0 }
     }
 
     pub fn texture(&self, _atlas: u32) -> u64 { self.context as u64 }

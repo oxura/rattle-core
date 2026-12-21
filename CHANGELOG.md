@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Build [Fieldbook](docs/platforms.md#fieldbook-native-images-and-editing) with `--native --images examples/fieldbook-images` for offline images, note editing and search. Native scenes now reuse GPU batches during scrolling, support interactive back gestures and keep compatible Vulkan resources across window changes.
+
 - Try the [Vulkan renderer](docs/platforms.md#experimental-vulkan-renderer) with `--native --vulkan`. GLES remains the default. NativeActivity requests unbuffered pointer delivery on Android 11 and later.
 - Exercise retained cards and transitions with Air freight, and [measure device energy](docs/platforms.md#measure-device-energy) on phones with power rails.
 

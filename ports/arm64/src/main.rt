@@ -34,7 +34,16 @@ fn optimized(crates: Vec<Bodies>, name: &str, limits: CompilationConfig) -> Resu
     let run = {
         let library = Library::new(std::slice::from_ref(&program), limits);
         let lent = library.lend();
-        let budget = Budget { specializes_pointers: false, ..Budget::large() };
+        // Unlike the x86 optimizer, this emitter gives most MIR locals
+        // permanent frame slots. Keep small helpers inline but bound
+        // aggregate expansion under the scalar entry's 64 KiB guard.
+        let budget = Budget {
+            specializes_pointers: false,
+            inlining_fuel: 250,
+            tiny_size: 5,
+            hot_size: 32,
+            ..Budget::large()
+        };
         mir_optimizer::rewrite(ItemId::root("scalar program"), &program, lent, lent, budget, &Pool::new(4))
     };
     let original = [unit(program)?];
