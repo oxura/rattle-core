@@ -1,0 +1,167 @@
+#!/usr/bin/env -S python3 -I -S -B
+# SPDX-License-Identifier: Apache-2.0
+"""Create, build and run native Rattle applications for Android."""
+
+import argparse
+import fcntl
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / 'ports/android'))
+import apk
+
+
+def app_name(name):
+    if not isinstance(name, str) or not re.fullmatch('[a-z][a-z0-9_-]{0,62}', name):
+        raise ValueError('use a name of up to 63 lowercase letters, digits, - or _, starting with a letter')
+    return name
+
+
+def new(folder):
+    name = app_name(folder.name)
+    package = 'com.example.' + name.replace('-', '_')
+    template = (ROOT / 'examples/reading.rt').read_bytes()
+    folder.mkdir()
+    (folder / 'main.rt').write_bytes(template)
+    (folder / 'rattle.toml').write_text(f'name = "{name}"\npackage = "{package}"\n'
+                                        'version_code = 1\nversion_name = "1.0"\n')
+    (folder / '.gitignore').write_text('/build/\n*.jks\n*.p12\n')
+    print(f'Created {folder}. From that directory, run `rattle run android` or `rattle build apk --release`.')
+
+
+def project():
+    if not Path('rattle.toml').is_file() or not Path('main.rt').is_file():
+        raise ValueError('run from a Rattle project containing rattle.toml and main.rt')
+    with open('rattle.toml', 'rb') as file:
+        config = tomllib.load(file)
+    if config.keys() != {'name', 'package', 'version_code', 'version_name'}:
+        raise ValueError('rattle.toml expects exactly name, package, version_code and version_name')
+    package, code, label = config['package'], config['version_code'], config['version_name']
+    if not isinstance(package, str) or len(package) > 249 or not re.fullmatch(
+            r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+', package):
+        raise ValueError('package must be an Android application ID such as com.example.my_app')
+    if type(code) is not int or not 1 <= code <= 2100000000:
+        raise ValueError('version_code must be an integer between 1 and 2100000000')
+    if not isinstance(label, str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,62}', label):
+        raise ValueError('version_name must be a short version string such as "1.0.0-beta.1"')
+    return app_name(config['name']), package, (code, label)
+
+
+def device(serial, native_text):
+    # Pin the selected device before compiling: never install on a different one after a disconnect.
+    adb = shutil.which('adb') or apk.SDK / 'platform-tools/adb'
+    if not serial:
+        serial = subprocess.check_output([adb, 'get-serialno'], text=True, timeout=10).strip()
+        if not serial or serial == 'unknown':
+            raise ValueError('connect one authorized Android device or specify --serial')
+    command = [adb, '-s', serial]
+
+    def prop(key):
+        return subprocess.check_output([*command, 'shell', 'getprop', key], text=True, timeout=10).strip()
+
+    minimum = 29 if native_text else 26
+    if int(prop('ro.build.version.sdk')) < minimum:
+        raise ValueError(f'this build needs Android API {minimum} or newer')
+    abi = prop('ro.product.cpu.abi')
+    if abi not in apk.TRIPLES:
+        raise ValueError(f'unsupported Android device ABI: {abi}')
+    print(f'Device: {serial} ({abi})', flush=True)
+    return command, abi
+
+
+def signing_key(args):
+    # Only apksigner should inherit the passwords, not compilers, adb or probes.
+    passwords = {k: os.environ.pop(k) for k in ('RATTLE_STORE_PASSWORD', 'RATTLE_KEY_PASSWORD') if k in os.environ}
+    if not args.keystore and args.alias is None:
+        return None
+    if not args.release or not args.keystore or not args.alias:
+        raise ValueError('signing requires --release, --keystore and --alias together')
+    if not args.keystore.is_file():
+        raise ValueError(f'keystore not found: {args.keystore}')
+    debug = apk.OUT / 'debug.p12'
+    if debug.exists() and debug.samefile(args.keystore):
+        raise ValueError('the SDK debug keystore cannot sign a release')
+    if not passwords.get('RATTLE_STORE_PASSWORD'):
+        raise ValueError('set RATTLE_STORE_PASSWORD for the release keystore')
+    return args.keystore.resolve(), args.alias, passwords
+
+
+def android(args):
+    name, package, version = project()
+    signing = signing_key(args)
+    if not args.release:
+        package += '.debug'
+    if args.command == 'run':
+        adb, abi = device(args.serial, args.native_text)
+    else:
+        abi = args.abi
+    llvm = args.llvm.resolve() if args.llvm else None
+    if abi == apk.X64 and not llvm:
+        llvm = apk.arm64.OUT / 'llvm/rattle-arm64'
+    mode = 'debug' if not args.release else 'release' if signing else 'release-unsigned'
+    dest = Path.cwd() / 'build'
+    dest.mkdir(exist_ok=True)
+    output = dest / f'{name}-{abi}-{mode}.apk'
+    if signing and output.exists() and output.samefile(signing[0]):
+        raise ValueError('the APK output path is the release keystore')
+    # Keep a concurrent build from replacing our APK between signing and adb install.
+    lock = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        apk.build(Path.cwd() / 'main.rt', name, package, activity=True, abi=abi, llvm=llvm, version=version,
+                  native_text=args.native_text, vulkan=args.vulkan, images=args.images,
+                  release=args.release, signing=signing, output=output)
+        if args.command == 'run':
+            subprocess.run([*adb, 'install', '--no-incremental', '-r', output], check=True, timeout=120)
+            result = subprocess.check_output([*adb, 'shell', 'am', 'start', '-W', '-S', '-n',
+                                              package + '/android.app.NativeActivity'], text=True, timeout=45)
+            print(result, end='')
+            if 'Status: ok' not in result.splitlines():
+                raise ValueError('Android did not confirm the activity launch')
+        elif mode == 'release-unsigned':
+            print('Unsigned APK. Sign it with your release key before installation.')
+    finally:
+        os.close(lock)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest='command', required=True)
+    create = commands.add_parser('new', help='create a project in a new directory')
+    create.add_argument('folder', type=Path)
+    build = commands.add_parser('build', allow_abbrev=False, help='package an APK in build/')
+    build.add_argument('format', choices=['apk'])
+    build.add_argument('--abi', choices=apk.TRIPLES, default=apk.ARM)
+    build.add_argument('--release', action='store_true', help='use the release ID; unsigned unless a key is supplied')
+    build.add_argument('--keystore', type=Path, help='release key store; set RATTLE_STORE_PASSWORD')
+    build.add_argument('--alias', help='signing key alias in --keystore')
+    run = commands.add_parser('run', allow_abbrev=False, help='build, install and start on a connected device')
+    run.add_argument('platform', choices=['android'])
+    run.add_argument('--serial', help='adb serial if multiple devices are connected')
+    run.set_defaults(release=False, keystore=None, alias=None)
+    for command in (run, build):
+        command.add_argument('--llvm', type=Path, help='path to the patched Android rattle-arm64 translator')
+        command.add_argument('--vulkan', action='store_true', help='use Vulkan instead of GLES 3')
+        command.add_argument('--native-text', action='store_true', help='use the optional API 29+ text libraries')
+        command.add_argument('--images', type=Path, help='package all images from a dedicated flat directory')
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        if args.command == 'new':
+            new(args.folder)
+        else:
+            android(args)
+    except subprocess.CalledProcessError as error:
+        sys.exit(f'rattle: {Path(error.cmd[0]).name} failed (exit {error.returncode})')
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        sys.exit(f'rattle: {error}')
+
+
+if __name__ == '__main__':
+    main()

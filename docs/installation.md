@@ -55,6 +55,44 @@ This waits for an LSP client. Use `diagnostics` instead for an immediate JSON re
 
 The server links compiler crates from `language/rattle/`. The default setup downloads the pinned SDK and AnTT executable to `lsp/.toolchain/`, not another source tree. `./lsp/dev.py build` writes to `lsp/build/` and can reuse compiler interfaces. No Bazel, Rust, separate AnTT installation or Python packages are needed for this path. Building rattle-lsp uses the **unproved** upstream build mode.
 
+## Create an Android app
+
+The experimental `rattle` command runs from this checkout, not the language server archive. Use the Linux x86-64 source setup above and [install the Android SDK, NDK and JDK](platforms.md#android-apps-experimental). For a connected ARM64 phone, enable USB debugging and authorize the host. From the repository root:
+
+```sh
+./ports/arm64/setup.sh
+export PATH="$PWD:${ANDROID_HOME:-$HOME/Android/Sdk}/platform-tools:$PATH"
+cd "$HOME"
+rattle new my-app
+cd my-app
+rattle run android
+```
+
+`new` creates a directory, never overwriting an existing one. Edit `main.rt` to change the [reading log](../examples/reading.rt). The builder supplies `core`, `std` and `ui` to this single Rattle file. Use the [lower-level APK builder](platforms.md#android-apps-experimental) for multi-crate targets, C extensions or the mixed widget host.
+
+`run` chooses the device's primary ABI, builds a debug APK, installs it with `adb install -r` and starts `android.app.NativeActivity`. Give `--serial emulator-5554` if several devices are attached. An x86-64 emulator needs the [patched translator](platforms.md#optional-android-llvm-experiment): pass `--llvm /path/to/rattle-arm64` or install it as `build/arm64/llvm/rattle-arm64` in the SDK checkout. This is native x86-64 code, not a test of ARM64 execution.
+
+For an offline build without a device:
+
+```sh
+rattle build apk
+rattle build apk --release
+```
+
+The default ABI is `arm64-v8a`. Use `--abi x86_64` for the emulator. Both `build` and `run` accept `--vulkan`, `--native-text` and `--images images/`. See [renderer, text and image requirements](platforms.md#nativeactivity-without-application-dex) before opting in. The image directory is packaged in full.
+
+`rattle.toml` sets `name`, `package`, `version_code` and `version_name`. Replace `com.example.my_app` with your own application ID before distribution. Increase the integer version code with each release. The debug ID adds `.debug` so test data and the SDK's disposable debug key stay separate from release installs.
+
+- `build/my-app-arm64-v8a-debug.apk` is signed for development.
+- `build/my-app-arm64-v8a-release-unsigned.apk` is aligned but **not installable** until signed. `--release` never selects the debug key. Both modes use optimized, stripped native code.
+- To produce `build/my-app-arm64-v8a-release.apk`, use your own keystore outside the project. Supply `RATTLE_STORE_PASSWORD` through the environment and, if different, `RATTLE_KEY_PASSWORD`. Do not put passwords in `rattle.toml`, shell history or source control.
+
+```sh
+rattle build apk --release --keystore /secure/path/upload.p12 --alias upload
+```
+
+The builder verifies signed APKs, checks 16 KiB alignment and prints a SHA-256 digest. Failed builds leave any previous APK intact. [Run the host-side packaging test](../ports/android/tests/cli.py) with `./ports/android/tests/cli.py` from the checkout; it creates a temporary project and test key without using a device.
+
 ## Build the SDK locally
 
 In a **clean checkout**, use trusted Rattle and AnTT executables from the same revision instead of the downloads. To obtain them without a prebuilt Rattle compiler, follow the [upstream bootstrap](../language/rattle/README.md#building-from-source). It requires rustup, network access, substantial memory and several hours. From the repository root:

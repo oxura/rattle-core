@@ -1,0 +1,91 @@
+#!/usr/bin/env -S python3 -I -S -B
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the project CLI and actual Android signing tools without installing an app."""
+
+import hashlib
+import os
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import apk
+
+
+def cli(*args, reject=None, password=None):
+    env = {k: v for k, v in os.environ.items() if k not in ('RATTLE_STORE_PASSWORD', 'RATTLE_KEY_PASSWORD')}
+    if password:
+        env['RATTLE_STORE_PASSWORD'] = password
+    result = subprocess.run([apk.ROOT / 'rattle', *args], cwd=folder, env=env, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    if password and password in result.stdout:
+        raise AssertionError('CLI disclosed the signing password')
+    if reject is None:
+        if result.returncode:
+            raise AssertionError(result.stdout)
+    elif not result.returncode or reject not in result.stdout or 'Traceback' in result.stdout:
+        raise AssertionError((args, result.stdout))
+    return result.stdout
+
+
+def check(mode, package, signer):
+    path = folder / 'build' / f'my-app-arm64-v8a-{mode}.apk'
+    with ZipFile(path) as archive:
+        archive.getinfo('lib/arm64-v8a/librattle.so')
+        if any(name.endswith(('.dex', '.p12', '.jks')) for name in archive.namelist()):
+            raise AssertionError('unexpected application DEX or keystore')
+    manifest = subprocess.check_output([apk.TOOLS / 'aapt2', 'dump', 'badging', path], text=True)
+    if f"name='{package}' versionCode='42' versionName='2.1-beta'" not in manifest:
+        raise AssertionError(manifest)
+    apk.run(apk.TOOLS / 'zipalign', '-c', '-P', '16', '4', path)
+    verify = subprocess.run([apk.TOOLS / 'apksigner', 'verify', '--print-certs', path], text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if signer is None:
+        if not verify.returncode or 'DOES NOT VERIFY' not in verify.stdout:
+            raise AssertionError('expected an unsigned release: ' + verify.stdout)
+    elif verify.returncode or f'certificate DN: CN={signer}' not in verify.stdout:
+        raise AssertionError(verify.stdout)
+    print(f'{mode}: {package}, {path.stat().st_size} bytes, signer: {signer}')
+    return path
+
+
+with TemporaryDirectory(prefix='rattle app ') as workspace:
+    folder = Path(workspace)
+    cli('new', 'Bad!', reject='name')
+    cli('new', 'my-app')
+    folder /= 'my-app'
+    config = folder / 'rattle.toml'
+    settings = 'name = "my-app"\npackage = "dev.example.reader"\nversion_code = 42\nversion_name = "2.1-beta"\n'
+    config.write_text(settings)
+    cli('new', folder, reject='File exists')
+    if config.read_text() != settings:
+        raise AssertionError('project overwritten')
+    for old, bad, reason in [('dev.example.reader', 'dev.invalid/other', 'package'), ('42', 'true', 'version_code'),
+                             ('2.1-beta', '@string/title', 'version_name'), ('my-app', '../escape', 'name')]:
+        config.write_text(settings.replace(old, bad))
+        cli('build', 'apk', reject=reason)
+    config.write_text(settings)
+    cli('build', 'apk', '--alias', 'signer', reject='requires --release')
+    cli('build', 'apk')
+    check('debug', 'dev.example.reader.debug', 'Rattle local debug')
+    release = ['build', 'apk', '--release']
+    cli(*release)
+    check('release-unsigned', 'dev.example.reader', None)
+    cli(*release, '--keystore', apk.OUT / 'debug.p12', '--alias', 'debug', reject='debug keystore')
+    key = folder.parent / 'release.p12'
+    password = secrets.token_hex(16)
+    subprocess.run(['keytool', '-genkeypair', '-storetype', 'PKCS12', '-keyalg', 'RSA', '-keystore', key,
+                    '-storepass:env', 'TEST_PASS', '-alias', 'test', '-validity', '1', '-dname', 'CN=CLI Test'],
+                   env={**os.environ, 'TEST_PASS': password}, check=True)
+    release.extend(['--keystore', key, '--alias', 'test'])
+    cli(*release, reject='RATTLE_STORE_PASSWORD')
+    cli(*release, password=password)
+    signed = check('release', 'dev.example.reader', 'CLI Test')
+    before = hashlib.sha256(signed.read_bytes()).digest()
+    cli(*release, password=secrets.token_hex(16), reject='apksigner failed')
+    if before != hashlib.sha256(signed.read_bytes()).digest():
+        raise AssertionError('failed signing replaced a previous release')
+    print('Passed: external project, manifest validation, debug and release signing, failure isolation')

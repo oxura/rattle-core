@@ -270,13 +270,13 @@ def image_assets(folder):
 
 
 def package(work, libs, name, package_id, *, activity=False, llvm=False, native_text=False, abi=ARM,
-            vulkan=False, images=()):
+            vulkan=False, images=(), version=None, release=False, signing=None, output=None):
     res, gen = work / 'resources.zip', work / 'gen'
     gen.mkdir()
     unsigned, aligned = work / 'unsigned.apk', work / 'aligned.apk'
     manifest = work / 'AndroidManifest.xml'
     template = PORT / ('NativeManifest.xml' if activity else manifest.name)
-    xml = template.read_text().replace('@string/app_name', name.title())
+    xml = template.read_text().replace('@string/app_name', name.replace('-', ' ').title())
     if native_text:
         xml = xml.replace('android:minSdkVersion="26"', 'android:minSdkVersion="29"')
     if vulkan:
@@ -291,6 +291,9 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
     run(TOOLS / 'aapt2', 'compile', '--dir', resources, '-o', res)
     shaders = compile_spirv(work) if vulkan else PORT / 'res/raw'
     options = ['-A', shaders, '--rename-resources-package', package_id] if activity else ['--java', gen]
+    if version:
+        code, label = version
+        options.extend(['--replace-version', '--version-code', str(code), '--version-name', label])
     run(TOOLS / 'aapt2', 'link', '-I', ANDROID, '--manifest', manifest,
         '--rename-manifest-package', package_id, '--custom-package', 'org.oxura.rattle',
         *options, '-o', unsigned, res)
@@ -311,20 +314,58 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
             archive.writestr(ZipInfo(f'lib/{abi}/{lib.name}'), lib.read_bytes())
     run(TOOLS / 'zipalign', '-P', '16', '4', unsigned, aligned)
 
-    # A throwaway developer identity, never the user's Android or release keystore.
-    key = OUT / 'debug.p12'
-    if not key.exists():
-        run('keytool', '-genkeypair', '-keystore', work / key.name, '-storetype', 'PKCS12',
-            '-alias', 'debug', '-storepass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
-            '-dname', 'CN=Rattle local debug', '-validity', '3650')
-        (work / key.name).replace(key)
-    apk = work / f'{name}{apk_suffix(abi, activity, llvm, native_text, vulkan)}.apk'
-    run(TOOLS / 'apksigner', 'sign', '--ks', key, '--ks-pass', 'pass:android',
-        '--v4-signing-enabled', 'false', '--out', apk, aligned)
-    run(TOOLS / 'apksigner', 'verify', '--verbose', apk)
-    run(TOOLS / 'zipalign', '-c', '-P', '16', '4', apk)
-    result = apk.replace(OUT / apk.name)
-    print(hashlib.sha256(result.read_bytes()).hexdigest(), result)
+    if not release:
+        # Always use the SDK's disposable identity, never a project-supplied key.
+        key = OUT / 'debug.p12'
+        if not key.exists():
+            run('keytool', '-genkeypair', '-keystore', work / key.name, '-storetype', 'PKCS12',
+                '-alias', 'debug', '-storepass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
+                '-dname', 'CN=Rattle local debug', '-validity', '3650')
+            (work / key.name).replace(key)
+        signing = (key, 'debug', {'RATTLE_STORE_PASSWORD': 'android'})
+    if signing:
+        key, alias, passwords = signing
+        signed = work / 'signed.apk'
+        key_pass = 'RATTLE_KEY_PASSWORD' if 'RATTLE_KEY_PASSWORD' in passwords else 'RATTLE_STORE_PASSWORD'
+        subprocess.run([TOOLS / 'apksigner', 'sign', '--ks', key, '--ks-key-alias', alias,
+                        '--ks-pass', 'env:RATTLE_STORE_PASSWORD', '--key-pass', 'env:' + key_pass,
+                        '--v4-signing-enabled', 'false', '--out', signed, aligned],
+                       env={**os.environ, **passwords}, check=True)
+        run(TOOLS / 'apksigner', 'verify', '--verbose', signed)
+        aligned = signed
+    run(TOOLS / 'zipalign', '-c', '-P', '16', '4', aligned)
+    if output is None:
+        suffix = apk_suffix(abi, activity, llvm, native_text, vulkan)
+        output = OUT / f'{name}{suffix}.apk'
+    with aligned.open('rb') as src:
+        digest = hashlib.file_digest(src, 'sha256').hexdigest()
+    aligned.replace(output)
+    print(digest, output, flush=True)
+
+
+def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, native_text=False, vulkan=False,
+          images=None, probe=None, optimize=True, c_sources=(), version=None, release=False, signing=None,
+          output=None):
+    for path in (ANDROID, TOOLS / 'aapt2', clang(abi), NDK / 'llvm-objcopy'):
+        if not path.is_file():
+            raise ValueError(f'missing {path}; check ANDROID_HOME and the Android SDK packages')
+    if not (arm64.OUT / 'arm64-link').is_file():
+        raise ValueError('run ./ports/arm64/setup.sh first')
+    if llvm and (not llvm.is_file() or not os.access(llvm, os.X_OK)):
+        raise ValueError(f'expected an executable translator with the Android IR patch: {llvm}')
+    if native_text and not (text_dir(abi) / 'NOTICE.text').is_file():
+        raise ValueError(f'run ./ports/android/setup-text.sh {abi} first')
+    assets = image_assets(images) if images else ()
+    OUT.mkdir(parents=True, exist_ok=True)
+    # Stage beside the destination: publish by rename even for projects on another filesystem.
+    dest = output.parent if output else OUT
+    with (OUT / '.lock').open('a') as lock, TemporaryDirectory(dir=dest) as folder:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        stage = Path(folder)
+        libs = native(stage, project, probe, optimize, c_sources, activity=activity, llvm=llvm,
+                      native_text=native_text, abi=abi, vulkan=vulkan)
+        package(stage, libs, name, package_id, activity=activity, llvm=bool(llvm), native_text=native_text,
+                abi=abi, vulkan=vulkan, images=assets, version=version, release=release, signing=signing, output=output)
 
 
 if __name__ == '__main__':
@@ -354,8 +395,6 @@ if __name__ == '__main__':
         if not args.optimize:
             parser.error('--llvm uses Clang -O2; it cannot be combined with --no-optimize')
         args.llvm = args.llvm.resolve()
-        if not args.llvm.is_file() or not os.access(args.llvm, os.X_OK):
-            parser.error('expected an executable rattle-arm64 with the Android IR patch')
     project = args.project.resolve()
     if project.is_file() and project.suffix == '.rt':
         name = project.stem
@@ -370,26 +409,12 @@ if __name__ == '__main__':
     for source in args.c_source:
         if not source.is_file() or source.suffix != '.c':
             parser.error(f'expected a C source file: {source}')
-    for path in (ANDROID, TOOLS / 'aapt2', clang(args.abi), NDK / 'llvm-objcopy'):
-        if not path.is_file():
-            parser.error(f'missing {path}; check ANDROID_HOME and the Android SDK packages')
-    if not (arm64.OUT / 'arm64-link').is_file():
-        parser.error('run ./ports/arm64/setup.sh first')
     os.umask(0o077)
-    OUT.mkdir(parents=True, exist_ok=True)
+    prefix = 'org.oxura.rattle.scene.' if args.native else 'org.oxura.rattle.'
     try:
-        with (OUT / '.lock').open('w') as lock, TemporaryDirectory(dir=OUT) as folder:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            stage = Path(folder)
-            images = image_assets(args.images) if args.images else ()
-            if args.native_text and not (text_dir(args.abi) / 'NOTICE.text').is_file():
-                parser.error(f'run ./ports/android/setup-text.sh {args.abi} first')
-            libs = native(stage, project, args.probe, args.optimize, [p.resolve() for p in args.c_source],
-                          activity=args.native, llvm=args.llvm, native_text=args.native_text, abi=args.abi,
-                          vulkan=args.vulkan)
-            prefix = 'org.oxura.rattle.scene.' if args.native else 'org.oxura.rattle.'
-            package(stage, libs, name, prefix + name, activity=args.native, llvm=bool(args.llvm),
-                    native_text=args.native_text, abi=args.abi, vulkan=args.vulkan, images=images)
+        build(project, name, prefix + name, abi=args.abi, llvm=args.llvm, activity=args.native,
+              native_text=args.native_text, vulkan=args.vulkan, images=args.images, probe=args.probe,
+              optimize=args.optimize, c_sources=[p.resolve() for p in args.c_source])
     except subprocess.CalledProcessError as error:
         sys.exit(f'Android build failed at {Path(error.cmd[0]).name} (exit {error.returncode})')
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:
