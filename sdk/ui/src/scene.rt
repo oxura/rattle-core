@@ -25,9 +25,34 @@ pub struct Material {
 /// A zero span shares the remaining main-axis space with other flexible cells.
 pub struct Cell<'a>(pub u32, pub Element<'a>);
 
+#[derive(Clone, Copy)]
+pub enum Justify { Start, Center, End, Between }
+
+/// Flex basis, grow weight and preferred cross size in dp (zero stretches).
+pub struct Item<'a>(pub u16, pub u16, pub u16, pub Element<'a>);
+
+pub struct Flex<'a> {
+    pub items: &'a [Item<'a>],
+    pub gap: u16,
+    pub vertical: bool,
+    pub wrap: bool,
+    pub justify: Justify,
+    pub align: Align,
+}
+
+impl<'a> Flex<'a> {
+    pub fn row(gap: u16, items: &'a [Item<'a>]) -> Self {
+        Self { gap, items, vertical: false, wrap: false, justify: Justify::Start, align: Align::Center }
+    }
+    pub fn column(gap: u16, items: &'a [Item<'a>]) -> Self {
+        Self { vertical: true, ..Self::row(gap, items) }
+    }
+}
+
 pub enum Element<'a> {
     Row(u32, &'a [Cell<'a>]),
     Column(u32, &'a [Cell<'a>]),
+    Flow(&'a Flex<'a>),
     Label(Style, &'a str),
     Text(Style, Align, u32, &'a str),
     Icon(Symbol, u32),
@@ -35,6 +60,8 @@ pub enum Element<'a> {
     Image(&'a str, u16, &'a str),
     Stack(&'a [Element<'a>]),
     Progress(u32),
+    /// Native scene: target percentage, fill ARGB and duration in milliseconds.
+    ProgressTo(u32, u32, u16),
     Inset(u32, u32, &'a Element<'a>),
     Surface(Material, &'a Element<'a>),
     Space,
@@ -52,16 +79,89 @@ struct Cursor<'a> {
     start: u32,
     free: u32,
     flexible: u32,
+    line_end: usize,
+    cross: u32,
+    line_size: u32,
+    gap: u32,
+    remainder: u32,
+    shrink: bool,
 }
 
 impl<'a> Cursor<'a> {
     fn new(rect: Rect, node: &'a Element<'a>) -> Self {
-        Self { rect, node, index: 0, start: 0, free: 0, flexible: 0 }
+        Self { rect, node, index: 0, start: 0, free: 0, flexible: 0,
+            line_end: 0, cross: 0, line_size: 0, gap: 0, remainder: 0, shrink: false }
+    }
+
+    // One measurement and one placement per item. Distribute the remaining
+    // integer pixels and weight together so the last flexible child gets the remainder.
+    fn flow(&mut self, f: &'a Flex<'a>) -> Option<Self> {
+        let item = f.items.get(self.index)?;
+        let r = self.rect;
+        let (main, across) = if f.vertical { (r.h, r.w) } else { (r.w, r.h) };
+        if self.index == self.line_end {
+            assert!(f.items.len() <= 1024);
+            if self.index != 0 { self.cross += self.line_size + f.gap as u32; }
+            if self.cross >= across { return None; }
+            let mut basis = 0;
+            self.line_size = 0;
+            self.flexible = 0;
+            self.start = 0;
+            self.gap = f.gap as u32;
+            self.remainder = 0;
+            for part in &f.items[self.index..] {
+                let gaps = (self.line_end - self.index) as u32;
+                if f.wrap && gaps != 0 && basis + part.0 as u32 + gaps * self.gap > main { break; }
+                basis += part.0 as u32;
+                self.flexible += part.1 as u32;
+                self.line_size = self.line_size.max(part.2 as u32);
+                self.line_end += 1;
+            }
+            let gaps = (self.line_end - self.index - 1) as u32;
+            let space = main.saturating_sub(gaps * self.gap);
+            self.shrink = basis > space;
+            if self.shrink {
+                self.flexible = basis;
+                self.free = space;
+            } else {
+                self.free = space - basis;
+                if self.flexible == 0 {
+                    match f.justify {
+                        Justify::Center => self.start = self.free / 2,
+                        Justify::End => self.start = self.free,
+                        Justify::Between if gaps > 0 => {
+                            self.gap += self.free / gaps;
+                            self.remainder = self.free % gaps;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !f.wrap || self.line_size == 0 { self.line_size = across; }
+            self.line_size = self.line_size.min(across - self.cross);
+        }
+        let weight = (if self.shrink { item.0 } else { item.1 }) as u32;
+        let share = if weight == 0 { 0 } else { self.free * weight / self.flexible };
+        self.flexible -= weight;
+        self.free -= share;
+        let span = if self.shrink { share } else { share + item.0 as u32 };
+        let extent = if item.2 == 0 { self.line_size } else { self.line_size.min(item.2 as u32) };
+        let side = self.cross + match f.align {
+            Align::Start => 0, Align::Center => (self.line_size - extent) / 2, Align::End => self.line_size - extent,
+        };
+        let at = self.start.min(main);
+        self.start += span + self.gap;
+        if self.remainder > 0 { self.start += 1; self.remainder -= 1; }
+        self.index += 1;
+        let rect = if f.vertical { Rect { x: r.x + side, y: r.y + at, w: extent, h: span } }
+            else { Rect { x: r.x + at, y: r.y + side, w: span, h: extent } };
+        Some(Self::new(rect, &item.3))
     }
 
     fn next(&mut self) -> Option<Self> {
         let mut child = self.rect;
         let node = match self.node {
+            Element::Flow(f) => return self.flow(f),
             Element::Stack(items) => items.get(self.index)?,
             Element::Row(gap, cells) | Element::Column(gap, cells) => {
                 let cell = cells.get(self.index)?;
@@ -106,7 +206,7 @@ impl Rect {
     fn draw<M: Copy>(&self, ui: &mut Screen<M>, root: &Element) {
         // Simple rows don't need a traversal stack.
         if !matches!(root, Element::Surface(..) | Element::Inset(..) | Element::Row(..)
-            | Element::Column(..) | Element::Stack(..)) {
+            | Element::Column(..) | Element::Stack(..) | Element::Flow(..)) {
             self.leaf(ui, root);
             return;
         }
@@ -128,7 +228,7 @@ impl Rect {
                     let y = (*dy).min(rect.h / 2);
                     Some(Cursor::new(Rect { x: rect.x + x, y: rect.y + y, w: rect.w - 2*x, h: rect.h - 2*y }, inner))
                 }
-                Element::Stack(_) | Element::Row(_, _) | Element::Column(_, _) => current.next(),
+                Element::Stack(_) | Element::Row(..) | Element::Column(..) | Element::Flow(..) => current.next(),
                 _ => { rect.leaf(ui, current.node); None }
             };
             if let Some(child) = next {
@@ -167,6 +267,10 @@ impl Rect {
                 };
                 self.paint(ui, kind, text);
             }
+            Element::ProgressTo(percent, color, duration) => {
+                ui.meter(self.x | (self.y << 16), self.w | (self.h << 16),
+                    (*percent).min(100), *color, *duration);
+            }
             Element::Progress(value) => {
                 self.paint(ui, 30, "");
                 let mut fill = *self;
@@ -201,6 +305,13 @@ impl<'a, M: Copy> Screen<'a, M> {
     pub fn scene_page(&mut self, id: u32) {
         assert!(id > 0);
         self.widget(35, 0, id, "");
+    }
+
+    /// Start a named GPU group on a native page; zero resumes ordinary drawing.
+    /// Declare each slot once in a full frame, not during a patch.
+    pub fn layer(&mut self, slot: u32) {
+        assert!(slot <= 8);
+        self.widget(52, slot, 0, "");
     }
 
     /// A single press action. A return action also handles system Back.

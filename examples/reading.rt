@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A small native reading log. Keys identify stable rows across updates.
+#![dialect(Rust)]
+use ui::{Application, Event, Preferences, Reader, Reply, Screen, Writer};
+use ui::controls::{Button, Theme, solid};
+use ui::scene::{Align::*, Cell, Element::*, Flex, Item, Style::*};
+
+const GOAL: u32 = 30;
+
+#[derive(Clone, Copy)]
+pub enum Action { Title, Read, Reset }
+
+pub struct App { books: Preferences, minutes: u32 }
+
+impl App {
+    fn book(&self, ui: &mut Screen<Action>, t: Theme) {
+        let name = ui::Text::<96>::new(self.books.get("title").unwrap_or("")).unwrap();
+        let title = if name.as_str().is_empty() { "Add a book" } else { name.as_str() };
+        let items = [Item(0, 1, 0, Text(Body, Start, t.ink, title)),
+            Item(ui.scaled(48) as u16, 0, 0, Text(Action, End, t.accent, "Edit"))];
+        ui.scene_editor(3, Action::Title, "Book title", &name, false, ui.scaled(30) + 36,
+            &Inset(0, 4, &Surface(solid(t.surface, 14), &Inset(16, 0, &Flow(&Flex::row(8, &items))))));
+    }
+
+    fn progress(&self, ui: &mut Screen<Action>, t: Theme) {
+        let minutes = ui::Text::<12>::number("", self.minutes, " min").unwrap();
+        let reached = self.minutes >= GOAL;
+        let caption = if reached { "Goal reached" } else { "Goal: 30 minutes" };
+        let fill = if reached { 0xffffcf75 } else { 0xff75e6cd };
+        let lines = [Cell(ui.scaled(56), Text(Amount, Start, 0xffffffff, minutes.as_str())),
+            Cell(ui.scaled(30), Label(InverseBody, caption)), Cell(14, Space),
+            Cell(10, ProgressTo(self.minutes * 100 / GOAL, fill, 320))];
+        ui.panel(4, ui.scaled(86) + 84, &Inset(0, 10,
+            &Surface(solid(0xff153d44, t.radius), &Inset(20, 20, &Column(0, &lines)))));
+    }
+
+    fn button(ui: &mut Screen<Action>, t: Theme, action: Action) {
+        match action {
+            Action::Read => ui.action_button(5, action, t, Button::Primary, "Log 5 minutes"),
+            Action::Reset => ui.action_button(6, action, t, Button::Secondary, "Start over"),
+            Action::Title => {}
+        }
+    }
+}
+
+impl Application for App {
+    type Message = Action;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn persistent() -> bool { true }
+    fn init() -> Self { Self { books: Preferences::new(), minutes: 0 } }
+    fn update(&mut self, event: Event<Action>) -> Reply {
+        match event {
+            Event::Submit(Action::Title, s) => {
+                if s.is_empty() { self.books.remove("title"); }
+                else if !self.books.set("title", s) { return Reply::QUIET; }
+            }
+            Event::Press(Action::Read) if self.minutes < 1440 => self.minutes += 5,
+            Event::Press(Action::Reset) if self.minutes > 0 => self.minutes = 0,
+            _ => return Reply::QUIET,
+        }
+        Reply::PATCH.save()
+    }
+    fn view(&self, ui: &mut Screen<Action>) {
+        let t = ui.theme();
+        ui.themed_page(1, t);
+        ui.layer(1);
+        ui.panel(1, ui.scaled(66), &Text(Title, Start, t.ink, "Reading log"));
+        ui.panel(2, ui.scaled(32), &Text(Note, Start, t.muted, "Current book"));
+        self.book(ui, t);
+        ui.layer(0);
+        self.progress(ui, t);
+        ui.layer(2);
+        Self::button(ui, t, Action::Read);
+        Self::button(ui, t, Action::Reset);
+    }
+    fn redraw(&self, action: Action, ui: &mut Screen<Action>) {
+        let t = ui.theme();
+        match action {
+            Action::Title => self.book(ui, t),
+            _ => { self.progress(ui, t); Self::button(ui, t, action); }
+        }
+    }
+    fn save(&self, out: &mut Writer) {
+        out.word(self.minutes);
+        self.books.save(out);
+    }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let minutes = input.word()?;
+        let books = Preferences::read(input)?;
+        if minutes > 1440 || minutes % 5 != 0 || books.get("title").unwrap_or("").len() > 96 { return None; }
+        Some(Self { books, minutes })
+    }
+}

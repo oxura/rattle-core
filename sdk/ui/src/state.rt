@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A bounded UTF-8 value and a field-wise snapshot format. Never serialize a native struct.
+use alloc::vec::Vec;
 
 #[derive(Clone, Copy)]
 pub struct Text<const N: usize> {
@@ -42,6 +43,78 @@ impl<const N: usize> Text<N> {
     pub fn as_str(&self) -> &str {
         // new() and number() copy complete UTF-8 slices and ASCII digits.
         unsafe { core::str::from_utf8_unchecked(&self.bytes[..self.len]) }
+    }
+}
+
+/// Small, versioned application settings. Store only in the app snapshot,
+/// never as raw native structs or unvalidated lengths.
+pub struct Preferences {
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    size: usize,
+}
+
+impl Preferences {
+    pub fn new() -> Self { Self { entries: Vec::new(), size: 0 } }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        for (k, value) in &self.entries {
+            if k.as_slice() == key.as_bytes() { return core::str::from_utf8(value).ok(); }
+        }
+        None
+    }
+
+    /// A failed update leaves the previous value intact.
+    pub fn set(&mut self, key: &str, value: &str) -> bool {
+        if key.is_empty() || key.len() > 128 || value.len() > 16384 { return false; }
+        for (k, old) in &mut self.entries {
+            if k.as_slice() == key.as_bytes() {
+                let next = self.size - old.len() + value.len();
+                if next > 32768 { return false; }
+                old.clear();
+                old.extend_from_slice(value.as_bytes());
+                self.size = next;
+                return true;
+            }
+        }
+        let next = self.size + 8 + key.len() + value.len();
+        if next > 32768 || self.entries.len() == 128 { return false; }
+        let mut name = Vec::with_capacity(key.len());
+        name.extend_from_slice(key.as_bytes());
+        let mut text = Vec::with_capacity(value.len());
+        text.extend_from_slice(value.as_bytes());
+        self.entries.push((name, text));
+        self.size = next;
+        true
+    }
+
+    pub fn remove(&mut self, key: &str) -> bool {
+        if let Some(i) = self.entries.iter().position(|(k, _)| k.as_slice() == key.as_bytes()) {
+            let (k, value) = self.entries.remove(i);
+            self.size -= 8 + k.len() + value.len();
+            return true;
+        }
+        false
+    }
+
+    pub fn save(&self, out: &mut Writer) {
+        out.word(self.entries.len() as u32);
+        for (key, value) in &self.entries {
+            out.word(key.len() as u32);
+            out.append(key);
+            out.word(value.len() as u32);
+            out.append(value);
+        }
+    }
+
+    pub fn read(input: &mut Reader) -> Option<Self> {
+        let mut prefs = Self::new();
+        let count = input.word()?;
+        if count > 128 { return None; }
+        for _ in 0..count {
+            let key = input.text()?;
+            if prefs.get(key).is_some() || !prefs.set(key, input.text()?) { return None; }
+        }
+        Some(prefs)
     }
 }
 

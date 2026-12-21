@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Compare matching shipment numbers without blocking the Activity's input looper.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Text, TextList, Writer};
+use ui::controls::Button;
+use ui::scene::{Align, Element, Flex, Item, Justify, Style};
+
+const ROWS: usize = 50000;
+
+pub struct App {
+    query: u32,
+    count: Option<u32>,
+    priority: bool,
+}
+
+impl Application for App {
+    type Message = u32;
+    const VERSION: u32 = 1;
+    fn init() -> Self { Self { query: 0, count: None, priority: false } }
+    fn scene_only() -> bool { true }
+    fn update(&mut self, event: Event<u32>) -> Reply {
+        match event {
+            Event::Press(id) => {
+                self.query = id;
+                self.count = None;
+                Reply::RENDER.run(id)
+            }
+            Event::Toggle(_, on) => { self.priority = on; Reply::PATCH }
+            _ => Reply::QUIET,
+        }
+    }
+    fn request(&self, _id: u32, out: &mut Writer) {
+        out.text(if self.query == 1 { "42" } else { "123" });
+    }
+    fn work(_id: u32, input: &mut Reader, out: &mut Writer) {
+        let query = input.text().unwrap();
+        let mut list = TextList::with_capacity(ROWS, 12 * ROWS);
+        for i in 1..=ROWS {
+            let label = Text::<12>::number("Parcel ", i as u32, "").unwrap();
+            list.push(label.as_str());
+        }
+        list.filter(query);
+        out.word(list.len() as u32);
+    }
+    fn completed(&mut self, id: u32, result: &mut Reader) -> Reply {
+        let n = result.word().unwrap();
+        if self.query != id { return Reply::QUIET; }
+        self.count = Some(n);
+        Reply::RENDER
+    }
+    fn redraw(&self, _changed: u32, ui: &mut Screen<u32>) {
+        ui.switch(7, 3, ui.theme(), "Priority shipment", self.priority);
+    }
+    fn view(&self, ui: &mut Screen<u32>) {
+        let t = ui.theme();
+        ui.themed_page(1, t);
+        ui.layer(1);
+        ui.panel(1, ui.scaled(64), &Element::Text(Style::Title, Align::Start, t.ink, "Parcel search"));
+        let line = ui.scaled(32) as u16;
+        let items = [Item(160, 1, line, Element::Label(Style::Body, "50,000 parcels")),
+            Item(120, 1, line, Element::Text(Style::Note, Align::End, t.muted, "All regions"))];
+        let mut flex = Flex::row(12, &items);
+        flex.wrap = true;
+        flex.justify = Justify::Between;
+        let height = if ui.width() < 292 { line as u32 * 2 + 12 } else { line as u32 };
+        ui.panel(2, height, &Element::Flow(&flex));
+        ui.layer(0);
+        let label = match self.count {
+            Some(count) => Text::<24>::number("", count, " matches").unwrap(),
+            None => Text::<24>::new(if self.query == 0 { "Choose a filter" } else { "Searching…" }).unwrap(),
+        };
+        ui.panel(3, ui.scaled(76), &Element::Text(Style::Body, Align::Start, t.ink, label.as_str()));
+        ui.action_button(4, 1, t, if self.query == 1 { Button::Primary } else { Button::Secondary }, "Contains 42");
+        ui.action_button(5, 2, t, if self.query == 2 { Button::Primary } else { Button::Secondary }, "Contains 123");
+        self.redraw(3, ui);
+    }
+    // A worker belongs to this Activity. Do not restore a pending spinner.
+    fn save(&self, out: &mut Writer) { out.byte(self.priority as u8); }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let mut app = Self::init();
+        app.priority = input.byte()? != 0;
+        Some(app)
+    }
+}

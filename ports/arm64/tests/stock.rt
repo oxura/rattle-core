@@ -37,6 +37,30 @@ fn matches_mark(bytes: [u8; 64], mark: u8) -> u64 {
     u8x64::from_array(bytes).simd_eq(u8x64::splat(mark)).to_bitmask()
 }
 
+// A comparison's mask has signed lanes even when its inputs are unsigned.
+#[inline(never)]
+fn byte_lanes(bytes: [u8; 64]) -> bool {
+    let input = u8x64::from_array(bytes);
+    let pivot = u8x64::splat(128);
+    let sum = (input + pivot).to_array();
+    let difference = (input - u8x64::splat(1)).to_array();
+    let clipped = input.saturating_sub(pivot).to_array();
+    let unequal = input.simd_ne(pivot).to_simd().to_array();
+    let high = input.simd_ge(pivot).to_bitmask();
+    let low = input.simd_lt(pivot).to_bitmask();
+    for i in 0..64 {
+        let x = bytes[i];
+        if sum[i] != x.wrapping_add(128) || difference[i] != x.wrapping_sub(1)
+            || clipped[i] != x.saturating_sub(128) || unequal[i] != if x == 128 { 0 } else { -1 }
+            || (high >> i) & 1 != (x >= 128) as u64 || (low >> i) & 1 != (x < 128) as u64 {
+            return false;
+        }
+    }
+    let signed = i8x16::from_array([-128, -1, 0, 127, -1, 1, -2, 2, 0, 1, 2, 3, -4, -5, -6, -7]);
+    let zero = i8x16::splat(0);
+    signed.simd_le(zero).to_bitmask() == 0xf157 && signed.simd_gt(zero).to_bitmask() == 0x0ea8
+}
+
 #[inline(never)]
 fn arithmetic(n: u32, wide: u64) -> bool {
     n > u32::MAX - 2 && wide >= u64::MAX - 4094
@@ -59,6 +83,16 @@ fn main() -> u8 {
     let narrow = [[1u8, 2, 3]; 23];
     let exact = [[0x0123456789abcdefu64, 0xfedcba9876543210]; 17];
     let odd = [pattern; 11];
+    // Exactly 32 bytes can use paired loads. The second load must see
+    // the first store, and a 33-byte stride leaves an exact scalar tail.
+    let mut pair = [9u8; 32];
+    pair[0] = 10;
+    pair[31] = 11;
+    let twice = [pair; 3];
+    let mut unaligned = [5u8; 33];
+    unaligned[32] = 6;
+    let wide = [unaligned; 8];
+    if twice[2][0] != 10 || twice[2][31] != 11 || wide[7][0] != 5 || wide[7][32] != 6 { return 17; }
     for i in 0..23 {
         if narrow[i][i % 3] != (i % 3) as u8 + 1 { return 4; }
     }
@@ -107,6 +141,11 @@ fn main() -> u8 {
         if (expected >> i) & 1 != 0 { bytes[i] = 0xa5; }
     }
     if matches_mark(bytes, 0xa5) != expected || matches_mark(bytes, 0) != !expected { return 12; }
+    bytes[0] = 255;
+    bytes[15] = 127;
+    bytes[16] = 128;
+    bytes[31] = 129;
+    if !byte_lanes(bytes) { return 16; }
     if !arithmetic(u32::MAX - 1, u64::MAX - 4094) || arithmetic(u32::MAX - 2, u64::MAX - 4094) {
         return 14;
     }

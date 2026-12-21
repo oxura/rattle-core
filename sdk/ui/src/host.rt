@@ -10,6 +10,10 @@ const CLOSE: u64 = 5;
 const CONFIG: u64 = 6;
 const STORE: u64 = 7;
 const LIST_ROWS: u64 = 15;
+const REQUEST: u64 = 16;
+const WORK: u64 = 17;
+const COMPLETED: u64 = 18;
+const PAYLOAD: usize = 32768;
 const SCRATCH: usize = 65536;
 const SESSION: usize = 16384;
 const MAX_INPUT: usize = 16384;
@@ -56,6 +60,16 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         return A::persistent() as u64 | ((A::scene_only() as u64) << 1)
             | (((A::scene_only() && A::scene_worker()) as u64) << 2);
     }
+    // The worker has exactly 64 KiB and no Session. Do not even compute
+    // the model pointer until after this branch.
+    if op == WORK {
+        if value as usize > PAYLOAD { return 0; }
+        let (request, result) = unsafe { core::slice::from_raw_parts_mut(buffer, SCRATCH) }.split_at_mut(PAYLOAD);
+        let mut input = Reader { rest: &request[..value as usize] };
+        let mut out = Writer::new(result);
+        A::work(token, &mut input, &mut out);
+        return if out.failed || !input.rest.is_empty() { 0 } else { out.used as u64 + 1 };
+    }
     if core::mem::size_of::<Session<A>>() >= SESSION { return 0; }
     let ptr = unsafe { buffer.add(SCRATCH) } as *mut Session<A>;
     if !ptr.is_aligned() { return 0; }
@@ -77,6 +91,11 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     }
     if *live == 0 { return 0; }
     let session = unsafe { &mut *ptr };
+    if op == REQUEST {
+        let mut out = Writer::new(&mut bytes[..PAYLOAD]);
+        session.app.request(token, &mut out);
+        return if out.failed { 0 } else { out.used as u64 + 1 };
+    }
     if op == LIST_ROWS {
         if n == 0 || n > 64 || token > 0x00ff_ffff { return 0; }
         let mut out = Writer::new(bytes);
@@ -98,7 +117,12 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         return if out.failed { 0 } else { out.used as u64 };
     }
     let mut patch = None;
-    if op != OPEN {
+    if op == COMPLETED {
+        if n > PAYLOAD { return 0; }
+        let mut result = Reader { rest: &bytes[..n] };
+        flags = session.app.completed(token, &mut result).flags;
+        if !result.rest.is_empty() || flags & (1 << 28) != 0 { return 0; }
+    } else if op != OPEN {
         let Some(binding) = session.bindings.lookup(token) else { return 0; };
         if op != binding.kind && !(op == SUBMIT && binding.kind == CHANGE) { return 0; }
         let message = binding.message;
@@ -117,7 +141,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         };
         flags = session.app.update(event).flags;
         if flags & Reply::PATCH.flags != 0 {
-            if !matches!(op, TOGGLE | SLIDE | PRESS) { return 0; }
+            if !matches!(op, TOGGLE | SLIDE | PRESS | SUBMIT) { return 0; }
             patch = Some(binding);
         }
     }
@@ -125,8 +149,10 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     if op == OPEN || flags & Reply::QUIET.flags == 0 {
         let partial = op != OPEN && flags & Reply::BODY.flags != 0;
         let mut ui = Screen::new(bytes, &mut session.bindings, partial, session.viewport, patch);
-        if !partial { session.app.view(&mut ui); }
-        if patch.is_none() {
+        if let Some(binding) = patch {
+            session.app.redraw(binding.message, &mut ui);
+        } else {
+            if !partial { session.app.view(&mut ui); }
             if !partial { ui.start_body(); }
             session.app.body(&mut ui);
         }

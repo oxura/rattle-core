@@ -47,7 +47,12 @@ static uint64_t trace_event(uint8_t *data, uint64_t op, uint32_t token, uint32_t
     }
 #endif
     fwrite(&result, sizeof result, 1, stdout);
-    fwrite(data, 1, n, stdout);
+    // Job requests and results encode length + 1; WORK writes to its own
+    // output half. Never compare uninitialized padding or obsolete input.
+    if (op == 16 || op == 17) {
+        if (n > 32769) __builtin_trap();
+        if (n) fwrite(data + (op == 17 ? 32768 : 0), 1, n - 1, stdout);
+    } else fwrite(data, 1, n, stdout);
     return result;
 }
 #define rattle_entry trace_event
@@ -64,7 +69,8 @@ static uint32_t word(const uint8_t *p) {
 
 static uint32_t token_for(uint32_t key) {
     for (unsigned i = 0; i + 11 <= frame && session[i]; ) {
-        if (word(session + i + 1) == key && session[i] != 10) return word(session + i + 5);
+        if (word(session + i + 1) == key && session[i] != 10 && session[i] != 52)
+            return word(session + i + 5);
         i += 11 + session[i + 9] + 256 * session[i + 10];
     }
     return 0;

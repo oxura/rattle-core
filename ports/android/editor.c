@@ -4,23 +4,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/eventfd.h>
+#include <sys/timerfd.h>
 #include <unistd.h>
 
-// A single outstanding edit owns the input bytes until the UI has made its
-// Strings. Reuse that storage for the reply; never retain model pointers.
+// The app lends neither model pointers nor scene geometry to the UI thread.
+// Reuse the input buffer for the reply once Android has made its Strings.
 struct draft {
     uint32_t token, title_n, value_n, limit;
-    int inset;
-    bool search;
+    int x, y, width, height, padding, action_width, font;
+    bool search, dark;
     uint8_t bytes[];
 };
 
-enum { MAX_BYTES = 16384, POSITIVE = -1, NEGATIVE = -2, SUBMIT = 1 };
+enum { MAX_BYTES = 16384, CANCEL = 1, SUBMIT = 2, BORDERLESS_BUTTON = 16843563 };
 
 #define CLASS(s) (*e)->FindClass(e, s)
 #define METHOD(c,n,s) (*e)->GetMethodID(e, c, n, s)
-#define STATIC(c,n,s) (*e)->GetStaticMethodID(e, c, n, s)
 #define STR(s) (*e)->NewStringUTF(e, s)
 #define OBJ(o,m,...) (*e)->CallObjectMethod(e, o, m, ##__VA_ARGS__)
 #define VOID(o,m,...) (*e)->CallVoidMethod(e, o, m, ##__VA_ARGS__)
@@ -34,48 +33,41 @@ static void report(JNIEnv *e) {
     }
 }
 
-// AlertDialog can send a Message instead of calling a Java listener. Give
-// it a mailbox on the existing app thread, not the main (Java) message loop
-// which would consume it. The app polls only its native looper; hasMessages
-// therefore records an explicit positive click, even for an unchanged value.
-static bool mailbox(struct host *h) {
-    struct editor *ed = &h->editor;
-    JNIEnv *e = h->env;
-    if (ed->handler) return true;
-    jclass looper = CLASS("android/os/Looper");
-    jclass handler = CLASS("android/os/Handler");
-    if (!ed->looper) {
-        CHECK((*e)->CallStaticVoidMethod(e, looper, STATIC(looper, "prepare", "()V")));
-        CHECK(ed->looper = (*e)->CallStaticObjectMethod(e, looper,
-            STATIC(looper, "myLooper", "()Landroid/os/Looper;")));
+// The first expiration posts the request to the UI looper. While editing,
+// sample only the framework's latched button choice and visibility, not
+// text or input events. No timer runs when the field is hidden or paused.
+static bool arm(int fd, bool active) {
+    struct itimerspec t = {0};
+    if (active) {
+        t.it_value.tv_nsec = 1;
+        t.it_interval.tv_nsec = 32000000;
     }
-    jobject local;
-    CHECK(local = (*e)->NewObject(e, handler, METHOD(handler, "<init>", "(Landroid/os/Looper;)V"), ed->looper));
-    CHECK(ed->handler = (*e)->NewGlobalRef(e, local));
-    (*e)->DeleteLocalRef(e, local);
-    (*e)->DeleteLocalRef(e, handler);
-    (*e)->DeleteLocalRef(e, looper);
-    return true;
-failed:
-    report(e);
-    return false;
+    return timerfd_settime(fd, 0, &t, NULL) == 0;
 }
 
 bool rattle_edit(struct host *h, uint32_t token, const uint8_t *title, uint32_t title_n,
-                 const uint8_t *value, uint32_t value_n, uint32_t limit, uint32_t search) {
+                 const uint8_t *value, uint32_t value_n, uint32_t limit, uint32_t search,
+                 const int32_t *bounds) {
     struct editor *ed = &h->editor;
-    if (limit > MAX_BYTES || value_n > limit || title_n > INT32_MAX || ed->draft || !mailbox(h)) return false;
+    if (limit > MAX_BYTES || value_n > limit || title_n > INT32_MAX || ed->draft ||
+        bounds[2] <= 0 || bounds[3] <= 0) return false;
     size_t size = (size_t)title_n + value_n;
     struct draft *d = malloc(sizeof *d + (size > limit ? size : limit));
     if (!d) return false;
-    *d = (struct draft){token, title_n, value_n, limit, (int)((20*h->dpi + 80)/160), search == 1};
+    int button = (64 * h->dpi * h->font + 8000) / 16000;
+    *d = (struct draft){
+        .token = token, .title_n = title_n, .value_n = value_n, .limit = limit,
+        .x = bounds[0], .y = bounds[1] < 0 ? 0 : bounds[1],
+        .width = bounds[2], .height = bounds[3], .padding = (8 * h->dpi + 80) / 160,
+        .action_width = button < bounds[2] / 4 ? button : bounds[2] / 4,
+        .font = (14 * h->font + 50) / 100, .search = search == 1, .dark = h->dark
+    };
     if (title_n) memcpy(d->bytes, title, title_n);
     if (value_n) memcpy(d->bytes + title_n, value, value_n);
-    // onDestroy removes and closes the fd on the looper that owns its
-    // callback. Serialize just the enqueue with that close, never a JNI call.
+    // Serialize the enqueue with resume/pause and closing the descriptor.
     pthread_mutex_lock(&h->app->mutex);
     ed->draft = d;
-    bool queued = ed->fd >= 0 && TEMP_FAILURE_RETRY(eventfd_write(ed->fd, 1)) == 0;
+    bool queued = ed->fd >= 0 && (!ed->resumed || arm(ed->fd, true));
     if (!queued) ed->draft = NULL;
     pthread_mutex_unlock(&h->app->mutex);
     if (!queued) free(d);
@@ -92,118 +84,161 @@ static jstring decode(JNIEnv *e, const uint8_t *data, jsize n) {
     return (*e)->NewObject(e, string, METHOD(string, "<init>", "([BLjava/lang/String;)V"), bytes, STR("UTF-8"));
 }
 
-static void forget(JNIEnv *e, struct editor *ed) {
-    (*e)->DeleteGlobalRef(e, ed->dialog);
+static void keyboard(JNIEnv *e, struct editor *ed, bool show) {
+    jclass view = CLASS("android/view/View"), imm = CLASS("android/view/inputmethod/InputMethodManager");
+    jobject context, manager;
+    CHECK(context = OBJ(ed->field, METHOD(view, "getContext", "()Landroid/content/Context;")));
+    CHECK(manager = OBJ(context, METHOD(CLASS("android/content/Context"), "getSystemService",
+                                         "(Ljava/lang/String;)Ljava/lang/Object;"), STR("input_method")));
+    if (show) {
+        CHECK((*e)->CallBooleanMethod(e, manager, METHOD(imm, "showSoftInput", "(Landroid/view/View;I)Z"), ed->field, 1));
+    } else {
+        jobject token;
+        CHECK(token = OBJ(ed->field, METHOD(view, "getWindowToken", "()Landroid/os/IBinder;")));
+        if (token) CHECK((*e)->CallBooleanMethod(e, manager, METHOD(imm, "hideSoftInputFromWindow",
+                                                                   "(Landroid/os/IBinder;I)Z"), token, 0));
+    }
+    return;
+failed:
+    report(e);
+}
+
+static void finish(struct host *h, bool submit) {
+    struct editor *ed = &h->editor;
+    JNIEnv *e = h->app->activity->env;
+    if (ed->resumed) arm(ed->fd, false);
+    if (ed->panel) {
+        keyboard(e, ed, false);
+        VOID(ed->panel, METHOD(CLASS("android/app/Dialog"), "dismiss", "()V"));
+        if ((*e)->ExceptionCheck(e)) report(e);
+    }
+    (*e)->DeleteGlobalRef(e, ed->panel);
+    (*e)->DeleteGlobalRef(e, ed->actions);
     (*e)->DeleteGlobalRef(e, ed->field);
-    ed->dialog = ed->field = NULL;
+    ed->panel = ed->actions = ed->field = NULL;
+    if (submit) {
+        ed->submitted = true;
+        ALooper_wake(h->app->looper);
+    } else {
+        free(atomic_exchange(&ed->draft, NULL));
+    }
 }
 
-static void dismiss(JNIEnv *e, struct editor *ed) {
-    if (!ed->dialog) return;
-    VOID(ed->dialog, METHOD(CLASS("android/app/Dialog"), "dismiss", "()V"));
-    if ((*e)->ExceptionCheck(e)) report(e);
-    forget(e, ed);
-}
-
-static bool show(JNIEnv *e, struct editor *ed, jobject activity) {
+static void show(struct host *h, JNIEnv *e) {
+    struct editor *ed = &h->editor;
     struct draft *d = ed->draft;
-    jclass builder = CLASS("android/app/AlertDialog$Builder");
-    jclass alert = CLASS("android/app/AlertDialog");
-    jclass edit = CLASS("android/widget/EditText");
-    jobject b, dialog, context, field, window, message;
-    CHECK(b = (*e)->NewObject(e, builder, METHOD(builder, "<init>", "(Landroid/content/Context;)V"), activity));
-    CHECK(dialog = OBJ(b, METHOD(builder, "create", "()Landroid/app/AlertDialog;")));
-    CHECK(context = OBJ(dialog, METHOD(alert, "getContext", "()Landroid/content/Context;")));
-    CHECK(field = (*e)->NewObject(e, edit, METHOD(edit, "<init>", "(Landroid/content/Context;)V"), context));
+    jobject activity = h->app->activity->clazz;
+    jclass view = CLASS("android/view/View"), group = CLASS("android/widget/RadioGroup");
+    jclass edit = CLASS("android/widget/EditText"), button = CLASS("android/widget/RadioButton");
+    jclass params = CLASS("android/widget/RadioGroup$LayoutParams"), panel = CLASS("android/app/Dialog");
+    jclass window = CLASS("android/view/Window"), attributes = CLASS("android/view/WindowManager$LayoutParams");
+    jobject host, row, field, layout, proxy;
+    CHECK(row = (*e)->NewObject(e, group, METHOD(group, "<init>", "(Landroid/content/Context;)V"), activity));
+    CHECK(VOID(row, METHOD(group, "setOrientation", "(I)V"), 0));
+    CHECK(VOID(row, METHOD(group, "setBaselineAligned", "(Z)V"), JNI_FALSE));
+    CHECK(VOID(row, METHOD(view, "setBackgroundColor", "(I)V"), d->dark ? 0xff101c20 : 0xfffafcfb));
+    // An autofill service must not be able to select a submit action.
+    CHECK(VOID(row, METHOD(view, "setImportantForAutofill", "(I)V"), 8));
+    CHECK(field = (*e)->NewObject(e, edit, METHOD(edit, "<init>", "(Landroid/content/Context;)V"), activity));
     jstring title, value;
     CHECK(title = decode(e, d->bytes, d->title_n));
     CHECK(value = decode(e, d->bytes + d->title_n, d->value_n));
-    CHECK(VOID(dialog, METHOD(alert, "setTitle", "(Ljava/lang/CharSequence;)V"), title));
     CHECK(VOID(field, METHOD(edit, "setHint", "(Ljava/lang/CharSequence;)V"), title));
-
-    // Never clip a paste or an IME composition. Some Android releases add
-    // a 5000 UTF-16-unit filter in setSingleLine. Validate bytes on submit.
+    // Some releases install a 5000 UTF-16-unit filter here. Never clip a
+    // paste or composition: validate the complete byte string at submit.
     CHECK(VOID(field, METHOD(edit, "setSingleLine", "()V")));
     jobjectArray filters;
     CHECK(filters = (*e)->NewObjectArray(e, 0, CLASS("android/text/InputFilter"), NULL));
     CHECK(VOID(field, METHOD(edit, "setFilters", "([Landroid/text/InputFilter;)V"), filters));
-    // IME_FLAG_NO_EXTRACT_UI | IME_ACTION_DONE: keep dialog actions reachable
-    // in landscape. Done hides the keyboard; only Save/Search commits.
-    CHECK(VOID(field, METHOD(edit, "setImeOptions", "(I)V"), 0x10000006));
-    CHECK(VOID(field, METHOD(edit, "setMinHeight", "(I)V"), d->inset * 48 / 20));
+    // NO_FULLSCREEN | NO_EXTRACT_UI | DONE. Done hides the keyboard, but
+    // only the explicit Save/Search action commits the draft.
+    CHECK(VOID(field, METHOD(edit, "setImeOptions", "(I)V"), 0x12000006));
+    CHECK(VOID(field, METHOD(edit, "setTextSize", "(F)V"), 16.f));
+    CHECK(VOID(field, METHOD(view, "setPadding", "(IIII)V"), d->padding, 0, d->padding, 0));
     CHECK(VOID(field, METHOD(edit, "setText", "(Ljava/lang/CharSequence;)V"), value));
     CHECK(VOID(field, METHOD(edit, "setSelection", "(I)V"), (*e)->GetStringLength(e, value)));
-    CHECK(VOID(dialog, METHOD(alert, "setView", "(Landroid/view/View;IIII)V"),
-               field, d->inset, d->inset/2, d->inset, 0));
-    CHECK(message = OBJ(ed->handler, METHOD(CLASS("android/os/Handler"), "obtainMessage", "(I)Landroid/os/Message;"), SUBMIT));
-    jmethodID button = METHOD(alert, "setButton", "(ILjava/lang/CharSequence;Landroid/os/Message;)V");
-    CHECK(VOID(dialog, button, NEGATIVE, STR("Cancel"), NULL));
-    CHECK(VOID(dialog, button, POSITIVE, STR(d->search ? "Search" : "Save"), message));
-    CHECK(window = OBJ(dialog, METHOD(alert, "getWindow", "()Landroid/view/Window;")));
-    // SOFT_INPUT_ADJUST_RESIZE | SOFT_INPUT_STATE_ALWAYS_VISIBLE
-    CHECK(VOID(window, METHOD(CLASS("android/view/Window"), "setSoftInputMode", "(I)V"), 0x15));
-    CHECK((*e)->CallBooleanMethod(e, field, METHOD(edit, "requestFocus", "()Z")));
-    CHECK(ed->dialog = (*e)->NewGlobalRef(e, dialog));
+    jmethodID add = METHOD(group, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
+    jmethodID dimensions = METHOD(params, "<init>", "(IIF)V");
+    CHECK(layout = (*e)->NewObject(e, params, dimensions, 0, -1, 1.f));
+    CHECK(VOID(row, add, field, layout));
+
+    // RadioGroup supplies the OS checked-change listener. Borderless actions
+    // latch a choice for touch, keyboard and accessibility clicks alike.
+    for (int id = CANCEL; id <= SUBMIT; ++id) {
+        jobject action;
+        CHECK(action = (*e)->NewObject(e, button, METHOD(button, "<init>",
+            "(Landroid/content/Context;Landroid/util/AttributeSet;I)V"), activity, NULL, BORDERLESS_BUTTON));
+        CHECK(VOID(action, METHOD(view, "setId", "(I)V"), id));
+        CHECK(VOID(action, METHOD(button, "setButtonDrawable", "(Landroid/graphics/drawable/Drawable;)V"), NULL));
+        CHECK(VOID(action, METHOD(button, "setAllCaps", "(Z)V"), JNI_FALSE));
+        CHECK(VOID(action, METHOD(button, "setGravity", "(I)V"), 17));
+        CHECK(VOID(action, METHOD(view, "setPadding", "(IIII)V"), 0, 0, 0, 0));
+        CHECK(VOID(action, METHOD(button, "setMaxLines", "(I)V"), 1));
+        CHECK(VOID(action, METHOD(button, "setAutoSizeTextTypeUniformWithConfiguration", "(IIII)V"),
+                   10, d->font > 10 ? d->font : 11, 1, 1));
+        if (id == SUBMIT) CHECK(VOID(action, METHOD(button, "setTextColor", "(I)V"), d->dark ? 0xff65d7b1 : 0xff08775e));
+        CHECK(VOID(action, METHOD(button, "setText", "(Ljava/lang/CharSequence;)V"),
+                   STR(id == CANCEL ? "Cancel" : d->search ? "Search" : "Save")));
+        CHECK(layout = (*e)->NewObject(e, params, dimensions, d->action_width, -1, 0.f));
+        CHECK(VOID(row, add, action, layout));
+    }
+
+    // NativeActivity owns the surface. PopupWindow subwindows disable
+    // selection handles, so use a real DecorView as a row-sized, nonmodal
+    // window. Android fits it to the area above the IME and handles Back.
+    int theme = d->dark ? 16974376 : 16974396; // Theme.Material[.Light].Dialog.NoActionBar
+    CHECK(proxy = (*e)->NewObject(e, panel, METHOD(panel, "<init>", "(Landroid/content/Context;I)V"), activity, theme));
+    CHECK(host = OBJ(proxy, METHOD(panel, "getWindow", "()Landroid/view/Window;")));
+    CHECK(VOID(host, METHOD(window, "setBackgroundDrawableResource", "(I)V"), 17170445)); // transparent
+    CHECK(VOID(host, METHOD(window, "setElevation", "(F)V"), 0.f));
+    CHECK(VOID(proxy, METHOD(panel, "setContentView", "(Landroid/view/View;)V"), row));
+    CHECK(VOID(proxy, METHOD(panel, "setCanceledOnTouchOutside", "(Z)V"), JNI_TRUE));
+    CHECK(VOID(host, METHOD(window, "clearFlags", "(I)V"), 2)); // DIM_BEHIND
+    CHECK(VOID(host, METHOD(window, "addFlags", "(I)V"), 0x40020)); // WATCH_OUTSIDE_TOUCH | NOT_TOUCH_MODAL
+    CHECK(VOID(host, METHOD(window, "setWindowAnimations", "(I)V"), 0));
+    CHECK(VOID(host, METHOD(window, "setSoftInputMode", "(I)V"), 0x15)); // RESIZE | ALWAYS_VISIBLE
+    CHECK(VOID(host, METHOD(window, "setGravity", "(I)V"), 0x33)); // TOP | LEFT
+    CHECK(VOID(host, METHOD(window, "setLayout", "(II)V"), d->width, d->height));
+    CHECK(layout = OBJ(host, METHOD(window, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;")));
+    CHECK((*e)->SetIntField(e, layout, (*e)->GetFieldID(e, attributes, "x", "I"), d->x));
+    CHECK((*e)->SetIntField(e, layout, (*e)->GetFieldID(e, attributes, "y", "I"), d->y));
+    CHECK(ed->showing = METHOD(panel, "isShowing", "()Z"));
+    CHECK(ed->checked = METHOD(group, "getCheckedRadioButtonId", "()I"));
     CHECK(ed->field = (*e)->NewGlobalRef(e, field));
-    CHECK(VOID(dialog, METHOD(alert, "show", "()V")));
-    return true;
+    CHECK(ed->actions = (*e)->NewGlobalRef(e, row));
+    CHECK(ed->panel = (*e)->NewGlobalRef(e, proxy));
+    ed->request_ime = true;
+    CHECK((*e)->CallBooleanMethod(e, field, METHOD(view, "requestFocus", "()Z")));
+    CHECK(VOID(proxy, METHOD(panel, "show", "()V")));
+    return;
 failed:
     report(e);
-    dismiss(e, ed);
-    return false;
+    finish(h, false);
 }
 
-static int open_dialog(int fd, int events, void *opaque) {
-    (void)events;
-    struct host *h = opaque;
-    eventfd_t count;
-    if (TEMP_FAILURE_RETRY(eventfd_read(fd, &count)) != 0) return 1;
-    ANativeActivity *a = h->app->activity;
-    JNIEnv *e = a->env;
-    if ((*e)->PushLocalFrame(e, 40) < 0) report(e);
-    else {
-        bool shown = show(e, &h->editor, a->clazz);
-        (*e)->PopLocalFrame(e, NULL);
-        if (shown) return 1;
-    }
-    free(atomic_exchange(&h->editor.draft, NULL));
-    return 1;
-}
-
-void editor_attach(struct host *h) {
-    if (h->editor.fd >= 0) return;
-    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (fd < 0 || ALooper_addFd(ALooper_forThread(), fd, ALOOPER_POLL_CALLBACK,
-                               ALOOPER_EVENT_INPUT, open_dialog, h) != 1) {
-        if (fd >= 0) close(fd);
-        ERROR("Could not register Android editor");
+static void collect(struct host *h, JNIEnv *e) {
+    struct editor *ed = &h->editor;
+    struct draft *d = ed->draft;
+    bool showing;
+    int action;
+    CHECK(showing = (*e)->CallBooleanMethod(e, ed->panel, ed->showing));
+    CHECK(action = (*e)->CallIntMethod(e, ed->actions, ed->checked));
+    if (!showing || action == CANCEL) goto cancel;
+    if (action != SUBMIT) {
+        if (!ed->resumed) return;
+        if (ed->request_ime) {
+            bool focused;
+            CHECK(focused = (*e)->CallBooleanMethod(e, ed->field, METHOD(CLASS("android/view/View"), "hasWindowFocus", "()Z")));
+            if (focused) {
+                keyboard(e, ed, true);
+                ed->request_ime = false;
+            }
+        }
         return;
     }
-    pthread_mutex_lock(&h->app->mutex);
-    h->editor.fd = fd;
-    pthread_mutex_unlock(&h->app->mutex);
-}
-
-// The dialog sends the button Message before it dismisses. A focus change
-// while the dialog is still up (home, keyboard, system overlay) is not a
-// submission. Cancel, Back and outside dismissal never send that Message.
-void editor_collect(struct host *h, bool interactive) {
-    struct editor *ed = &h->editor;
-    if (!ed->dialog) return;
-    JNIEnv *e = h->app->activity->env;
-    jclass dialog = CLASS("android/app/Dialog");
-    jclass handler = CLASS("android/os/Handler");
-    bool showing, accepted;
-    CHECK(showing = (*e)->CallBooleanMethod(e, ed->dialog, METHOD(dialog, "isShowing", "()Z")));
-    CHECK(accepted = (*e)->CallBooleanMethod(e, ed->handler, METHOD(handler, "hasMessages", "(I)Z"), SUBMIT));
-    if (!accepted && showing) return;
-    if (!accepted) goto cancel;
-    CHECK(VOID(ed->handler, METHOD(handler, "removeMessages", "(I)V"), SUBMIT));
-    if (showing) CHECK(VOID(ed->dialog, METHOD(dialog, "dismiss", "()V")));
-    struct draft *d = ed->draft;
-    jclass edit = CLASS("android/widget/EditText");
     // A UTF-16 unit costs at least one UTF-8 byte. Reject huge pastes
     // without first making two more copies of them.
+    jclass edit = CLASS("android/widget/EditText");
     uint32_t n;
     jbyteArray bytes = NULL;
     CHECK(n = (*e)->CallIntMethod(e, ed->field, METHOD(edit, "length", "()I")));
@@ -216,28 +251,73 @@ void editor_collect(struct host *h, bool interactive) {
         n = (*e)->GetArrayLength(e, bytes);
     }
     if (n > d->limit) {
-        if (!interactive) goto cancel;
-        // EditText.setError opens a popup over the dialog buttons on compact screens.
         char error[64];
         snprintf(error, sizeof error, "Limit: %u UTF-8 bytes", d->limit);
-        CHECK(VOID(ed->dialog, METHOD(dialog, "setTitle", "(Ljava/lang/CharSequence;)V"), STR(error)));
-        CHECK(VOID(ed->dialog, METHOD(dialog, "show", "()V")));
+        CHECK(VOID(ed->actions, METHOD(CLASS("android/widget/RadioGroup"), "clearCheck", "()V")));
+        CHECK((*e)->CallBooleanMethod(e, ed->field, METHOD(edit, "requestFocus", "()Z")));
+        CHECK(VOID(ed->field, METHOD(edit, "setError", "(Ljava/lang/CharSequence;)V"), STR(error)));
         return;
     }
     if (n) CHECK((*e)->GetByteArrayRegion(e, bytes, 0, n, (jbyte *)d->bytes));
     d->value_n = n;
-    forget(e, ed);
-    ed->submitted = true;
+    finish(h, true);
     return;
 failed:
     report(e);
 cancel:
-    dismiss(e, ed);
-    free(atomic_exchange(&ed->draft, NULL));
+    finish(h, false);
+}
+
+static int tick(int fd, int events, void *opaque) {
+    (void)events;
+    struct host *h = opaque;
+    uint64_t count;
+    if (TEMP_FAILURE_RETRY(read(fd, &count, sizeof count)) != sizeof count) return 1;
+    JNIEnv *e = h->app->activity->env;
+    if ((*e)->PushLocalFrame(e, 64) < 0) {
+        report(e);
+        finish(h, false);
+    } else {
+        if (h->editor.panel) collect(h, e);
+        else show(h, e);
+        (*e)->PopLocalFrame(e, NULL);
+    }
+    return 1;
+}
+
+void editor_resume(struct host *h) {
+    struct editor *ed = &h->editor;
+    int fd = ed->fd;
+    if (fd < 0) {
+        fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+        if (fd < 0 || ALooper_addFd(ALooper_forThread(), fd, ALOOPER_POLL_CALLBACK,
+                                   ALOOPER_EVENT_INPUT, tick, h) != 1) {
+            if (fd >= 0) close(fd);
+            ERROR("Could not register Android editor");
+            return;
+        }
+    }
+    pthread_mutex_lock(&h->app->mutex);
+    ed->fd = fd;
+    ed->resumed = true;
+    if (!ed->submitted && ed->draft) arm(fd, true);
+    pthread_mutex_unlock(&h->app->mutex);
+}
+
+void editor_pause(struct host *h) {
+    struct editor *ed = &h->editor;
+    pthread_mutex_lock(&h->app->mutex);
+    ed->resumed = false;
+    if (ed->fd >= 0) arm(ed->fd, false);
+    pthread_mutex_unlock(&h->app->mutex);
+    // Process a click already latched before the pause/save handshake. An
+    // unconfirmed draft stays in the EditText, never in the model snapshot.
+    if (ed->panel) collect(h, h->app->activity->env);
 }
 
 void editor_detach(struct host *h) {
     struct editor *ed = &h->editor;
+    if (ed->panel) finish(h, false);
     pthread_mutex_lock(&h->app->mutex);
     int fd = ed->fd;
     ed->fd = -1;
@@ -246,37 +326,18 @@ void editor_detach(struct host *h) {
         ALooper_removeFd(ALooper_forThread(), fd);
         close(fd);
     }
-    editor_collect(h, false);
-    dismiss(h->app->activity->env, ed);
-}
-
-static int32_t rattle_edited(struct host *h, uint32_t token, const uint8_t *text, uint32_t len) {
-    if (len > MAX_BYTES) return 0;
-    if (len) memcpy(h->model, text, len);
-    return rattle_entry((uint8_t *)h, 15, token, len) != 0;
 }
 
 int editor_deliver(struct host *h) {
     struct editor *ed = &h->editor;
-    if (!atomic_exchange(&ed->submitted, false)) return 0;
     struct draft *d = atomic_exchange(&ed->draft, NULL);
-    int status = rattle_edited(h, d->token, d->bytes, d->value_n);
+    ed->submitted = false;
+    if (d->value_n) memcpy(h->model, d->bytes, d->value_n);
+    int status = (int)rattle_entry((uint8_t *)h, 15, d->token, d->value_n);
     free(d);
-    return status ? 1 : -1;
+    return status;
 }
 
 void editor_release(struct host *h) {
-    struct editor *ed = &h->editor;
-    free(ed->draft);
-    if (!ed->looper) return;
-    JNIEnv *e = h->env;
-    (*e)->DeleteGlobalRef(e, ed->handler);
-    jclass looper = CLASS("android/os/Looper");
-    // Quit before entering loop so MessageQueue disposes its native handle
-    // without waiting for work. This thread owns no Java listeners.
-    CHECK(VOID(ed->looper, METHOD(looper, "quit", "()V")));
-    CHECK((*e)->CallStaticVoidMethod(e, looper, STATIC(looper, "loop", "()V")));
-    return;
-failed:
-    report(e);
+    free(h->editor.draft);
 }

@@ -19,11 +19,38 @@ pub fn record<'a>(data: &mut &'a [u8]) -> Option<(u8, u32, u32, &'a [u8])> {
 // its slot needs independent storage; subsequent patches reuse that buffer.
 enum Parts { Shared(usize, usize), Edited(Vec<u8>) }
 
+pub struct Group {
+    pub slot: usize, pub start: usize, pub end: usize, pub revision: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Value { amount: u32, color: u32 }
+
+struct Meter { key: u32, from: Value, to: Value, start: u32, duration: u32 }
+
+impl Meter {
+    fn sample(&self, now: u32) -> (Value, bool) {
+        let elapsed = now.wrapping_sub(self.start);
+        // The current choreographer timestamp can precede the triggering input.
+        let elapsed = if elapsed > u32::MAX - 250 { 0 } else { elapsed };
+        if elapsed >= self.duration { return (self.to, false); }
+        let t = elapsed * 1024 / self.duration;
+        let mix = t * t * (3072 - 2 * t) / (1024 * 1024);
+        let lerp = |a: u32, b: u32| (a * (1024 - mix) + b * mix + 512) / 1024;
+        let mut color = 0;
+        for bit in [0, 8, 16, 24] {
+            color |= lerp(self.from.color >> bit & 255, self.to.color >> bit & 255) << bit;
+        }
+        (Value { amount: lerp(self.from.amount, self.to.amount), color }, true)
+    }
+}
+
 pub struct Row {
     pub kind: u8, pub key: u32, pub token: u32, pub checked: bool,
     pub value: u32, pub max: u32,
     pub width: u32, pub height: u32, pub column: u32, pub columns: u32,
     pub top: i32, pub bottom: i32,
+    pub dynamic: bool, meter: usize,
     parts: Parts,
 }
 
@@ -32,7 +59,8 @@ pub struct Page {
     pub back: Option<usize>, pub bar: i32, pub scroll: i32, pub extent: i32,
     pub padding: i32, pub count: u32, pub step: i32, pub list_top: i32,
     pub first: u32, pub labels: Vec<usize>, pub text: Vec<u8>,
-    pub revision: u64, pub images: bool,
+    pub revision: u64, pub dynamic: bool, pub groups: Vec<Group>,
+    meters: Vec<Meter>,
     commands: Vec<u8>,
 }
 
@@ -40,7 +68,8 @@ impl Page {
     pub fn new() -> Self {
         Self { id: 0, color: 0, layer: 35, rows: Vec::new(), back: None, bar: 0, scroll: 0,
                extent: 0, padding: 0, count: 0, step: 0, list_top: 0, first: 0,
-               labels: Vec::new(), text: Vec::new(), commands: Vec::new(), revision: 0, images: false }
+               labels: Vec::new(), text: Vec::new(), commands: Vec::new(), revision: 0, dynamic: false,
+               groups: Vec::new(), meters: Vec::new() }
     }
 
     pub fn parts<'a>(&'a self, row: &'a Row) -> &'a [u8] {
@@ -50,13 +79,23 @@ impl Page {
         }
     }
 
+    pub fn meter(&self, row: &Row, h: &Host) -> (u32, u32, bool) {
+        let m = &self.meters[row.meter];
+        let (v, running) = if h.animate == 0 { (m.to, false) } else { m.sample(h.now) };
+        (v.amount, v.color, running)
+    }
+
     pub fn read(&mut self, data: &mut &[u8], h: &Host, patch: bool) -> Option<()> {
         let frame = *data;
         self.revision = self.revision.wrapping_add(1);
         let mut index = 0;
+        let mut layout = !patch;
+        let mut previous = Vec::new();
         if !patch {
             self.commands.clear();
-            self.images = false;
+            self.dynamic = false;
+            self.groups.clear();
+            core::mem::swap(&mut previous, &mut self.meters);
             self.rows.clear();
             let old = self.id;
             self.id = 0;
@@ -67,7 +106,7 @@ impl Page {
                 self.id = id;
                 if bg != 0 { self.color = bg; }
             }
-            if self.id != old { self.scroll = 0; }
+            if self.id != old { self.scroll = 0; previous.clear(); }
             self.bar = 0;
             self.back = None;
             self.count = 0;
@@ -82,6 +121,18 @@ impl Page {
             let kind = flags & 127;
             if kind == 17 { continue; }
             if self.step != 0 { return None; }
+            if kind == 52 {
+                if patch || self.layer != 35 || self.bar != 0 || key > 8 { return None; }
+                let slot = key as usize;
+                if slot != 0 && self.groups.iter().any(|g| g.slot == slot) { return None; }
+                if self.groups.is_empty() && index > 0 {
+                    self.groups.push(Group { slot: 0, start: 0, end: index, revision: self.revision });
+                }
+                if self.groups.len() >= 17 { return None; }
+                self.groups.push(Group { slot, start: index, end: index, revision: self.revision });
+                continue;
+            }
+            if !self.groups.is_empty() && matches!(kind, 45 | 48) { return None; }
             if kind == 48 {
                 if patch || self.layer != 35 || self.bar != 0 || key >= 1 << 24 || token == 0 || token > 65535 { return None; }
                 self.step = h.px(token).max(1);
@@ -99,22 +150,52 @@ impl Page {
             } else { (0, 0) };
             // Keep the editor metadata with its retained row, not in model scratch.
             let start = if kind == 49 { control } else { frame.len() - data.len() };
-            while matches!(data.first(), Some(26..=32 | 36..=41 | 50)) {
-                if data[0] == 50 { self.images = true; }
-                record(data)?;
+            let mut dynamic = false;
+            let mut target = None;
+            while matches!(data.first(), Some(26..=32 | 36..=41 | 50 | 51)) {
+                let (part, _, _, bytes) = record(data)?;
+                if part == 50 || part == 51 { dynamic = true; }
+                if part == 51 {
+                    if target.is_some() || bytes.len() != 8 { return None; }
+                    let spec = word(bytes);
+                    let to = Value { amount: (spec & 65535).min(100) * 100, color: word(&bytes[4..]) };
+                    target = Some((to, spec >> 16));
+                }
             }
+            self.dynamic |= dynamic;
             let end = frame.len() - data.len();
+            let (mut top, mut bottom) = (0, 0);
+            let mut meter = usize::MAX;
             if patch {
                 index = self.rows.iter().position(|r| r.key == key)?;
                 let old = &self.rows[index];
                 if old.kind != kind || old.columns != 1 || columns != 1 || kind == 45 { return None; }
+                top = old.top;
+                bottom = old.bottom;
+                meter = old.meter;
+                layout |= old.height != height;
+                for group in &mut self.groups {
+                    if group.start <= index && index < group.end { group.revision = self.revision; }
+                }
             } else {
+                if let Some(group) = self.groups.last_mut() { group.end = index + 1; }
                 if kind == 34 {
                     if self.back.is_some() { return None; }
                     self.back = Some(index);
                 }
                 if kind == 45 { self.bar = h.px(height); }
                 else if self.bar != 0 { return None; }
+            }
+            if target.is_none() && meter != usize::MAX { self.meters[meter].duration = 0; }
+            if let Some((to, millis)) = target {
+                let prior = if patch { self.meters.get(meter) } else { previous.iter().find(|m| m.key == key) };
+                let from = prior.map(|m| m.sample(h.now).0).unwrap_or(to);
+                let duration = if h.animate == 0 || from.amount == to.amount && from.color == to.color { 0 } else { millis };
+                let track = Meter { key, from, to, start: h.now, duration };
+                if meter == usize::MAX {
+                    meter = self.meters.len();
+                    self.meters.push(track);
+                } else { self.meters[meter] = track; }
             }
             let storage = if !patch {
                 Parts::Shared(start, end)
@@ -138,7 +219,7 @@ impl Page {
                 }
             };
             let row = Row { kind, key, token, checked: flags >= 128, value, max,
-                width: size & 65535, height, column, columns, top: 0, bottom: 0, parts: storage };
+                width: size & 65535, height, column, columns, top, bottom, dynamic, meter, parts: storage };
             if patch { self.rows[index] = row; } else { self.rows.push(row); }
             index += 1;
         }
@@ -148,6 +229,9 @@ impl Page {
             // page, not the following modal, in one contiguous copy.
             self.commands.extend_from_slice(&frame[..frame.len() - data.len()]);
         }
+        if !layout { return Some(()); }
+        // A changed height can move every following layer, including untouched ones.
+        for group in &mut self.groups { group.revision = self.revision; }
         let mut y = self.padding;
         let mut col = 0;
         for row in &mut self.rows {

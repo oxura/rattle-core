@@ -194,7 +194,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         text = text_flags(abi) if native_text else []
         vk = ['-DRATTLE_VULKAN', PORT / 'vulkan.c'] if vulkan else []
         return [shared('librattle.so', code, *support, work / 'glue.o', '-I', glue,
-                       PORT / 'activity.c', PORT / 'masks.c', PORT / 'editor.c', PORT / 'images.c',
+                       PORT / 'activity.c', PORT / 'masks.c', PORT / 'editor.c', PORT / 'images.c', PORT / 'jobs.c',
                        *vk, *text, '-ljnigraphics', '-lz')]
 
     # Keep EGL out of the startup path of ordinary widget applications.

@@ -2,6 +2,7 @@
 // Android calls C function pointers. App, scene, gesture and lifetime policy
 // live in native.rt; this adapter owns only OS handles and callback plumbing.
 #include "activity.h"
+#include "jobs.h"
 #include <arpa/inet.h>
 #include <android/api-level.h>
 #ifndef RATTLE_VULKAN
@@ -79,21 +80,21 @@ int64_t rattle_snapshot(struct host *h, int mode, uint32_t size, uint32_t scroll
 // both installing it and dispatching focus are confined to the main thread.
 extern ANativeActivity_createFunc rattle_glue_start;
 static void (*glue_focus)(ANativeActivity *, int);
-static void (*glue_start)(ANativeActivity *);
+static void (*glue_resume)(ANativeActivity *);
 static void (*glue_pause)(ANativeActivity *);
 static void (*glue_destroy)(ANativeActivity *);
 
-// The glue's start handshake publishes userData before returning; destroy
+// The glue's start handshake has published userData by resume. Destroy
 // waits for android_main to exit, so unregister UI callbacks before that wait.
-static void start(ANativeActivity *a) {
-    glue_start(a);
+static void resume_activity(ANativeActivity *a) {
+    glue_resume(a);
     struct android_app *app = a->instance;
-    editor_attach(app->userData);
+    editor_resume(app->userData);
 }
 
 static void pause_activity(ANativeActivity *a) {
     struct android_app *app = a->instance;
-    editor_collect(app->userData, false);
+    editor_pause(app->userData);
     glue_pause(a);
 }
 
@@ -108,10 +109,6 @@ static void destroy(ANativeActivity *a) {
 }
 
 static void focus(ANativeActivity *a, int focused) {
-    if (focused) {
-        struct android_app *app = a->instance;
-        editor_collect(app->userData, true);
-    }
     if (focused && android_get_device_api_level() >= 30) {
         JNIEnv *e = a->env;
         jclass activity = (*e)->GetObjectClass(e, a->clazz);
@@ -127,11 +124,11 @@ static void focus(ANativeActivity *a, int focused) {
 
 JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *a, void *state, size_t bytes) {
     rattle_glue_start(a, state, bytes);
-    glue_start = a->callbacks->onStart;
+    glue_resume = a->callbacks->onResume;
     glue_pause = a->callbacks->onPause;
     glue_focus = a->callbacks->onWindowFocusChanged;
     glue_destroy = a->callbacks->onDestroy;
-    a->callbacks->onStart = start;
+    a->callbacks->onResume = resume_activity;
     a->callbacks->onPause = pause_activity;
     a->callbacks->onWindowFocusChanged = focus;
     a->callbacks->onDestroy = destroy;
@@ -184,6 +181,10 @@ static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
     return complete(h, op, status, leading);
 }
 
+void job_result(struct host *h, uint32_t token, uint32_t n) {
+    dispatch(h, 16, token, n);
+}
+
 static void frame(long ns, void *opaque) {
     struct host *h = opaque;
     h->pending = false;
@@ -195,7 +196,8 @@ static void frame(long ns, void *opaque) {
 
 static int32_t input(struct android_app *app, AInputEvent *event) {
     struct host *h = app->userData;
-    // Also cover events queued just before the dialog took input focus.
+    // The inline field receives its own input. Never forward an outside
+    // dismissal gesture to the scene as a press on the underlying control.
     if (h->editor.draft) return 1;
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
         h->now = AKeyEvent_getEventTime(event) / 1000000;
@@ -213,10 +215,6 @@ static int32_t input(struct android_app *app, AInputEvent *event) {
 
 static void command(struct android_app *app, int32_t cmd) {
     struct host *h = app->userData;
-    if (!h->failed && (cmd == APP_CMD_GAINED_FOCUS || cmd == APP_CMD_PAUSE || cmd == APP_CMD_DESTROY)) {
-        int result = editor_deliver(h);
-        if (result) complete(h, EDIT, result > 0 ? OK | REDRAW : 0, false);
-    }
     switch (cmd) {
         case APP_CMD_INIT_WINDOW:
         case APP_CMD_WINDOW_RESIZED:
@@ -291,12 +289,16 @@ void android_main(struct android_app *app) {
         struct android_poll_source *source = NULL;
         int events;
         int id = ALooper_pollOnce(-1, NULL, &events, (void **)&source);
+        // A wake can coincide with another source, including a save request.
+        if (h.editor.submitted && !h.failed)
+            complete(&h, EDIT, editor_deliver(&h), false);
         if (id >= 0 && source) source->process(app, source);
     }
 #ifndef RATTLE_VULKAN
     if (loading) pthread_join(driver, NULL);
 #endif
     h.dirty = false;
+    jobs_close(&h);
     editor_release(&h);
     if (initialized) rattle_entry((uint8_t *)&h, STOP, 0, 0);
 #ifdef RATTLE_NATIVE_TEXT

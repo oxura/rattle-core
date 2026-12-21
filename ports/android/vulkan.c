@@ -18,7 +18,7 @@
 #define TRANSFER VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
 #define PRESENT VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
 
-enum { STRIDE = 40, BATCH = 512, FRAMES = 2 };
+enum { STRIDE = 40, BATCH = 512, FRAMES = 2, SLOTS = 9 };
 static const VkImageSubresourceRange color_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
 static bool checked(VkResult result, int line) {
@@ -51,13 +51,18 @@ struct page {
     uint32_t count, capacity;
 };
 
+struct batch {
+    struct page *page;
+    VkDeviceSize offset;
+    uint32_t count;
+};
+
 struct frame {
     VkFence done;
     VkSemaphore available;
     VkCommandBuffer cmd;
     struct page *pages;
-    struct page *borrowed;
-    size_t through;
+    struct batch borrowed[SLOTS];
     struct image *retired;
 };
 
@@ -79,9 +84,7 @@ struct renderer {
     uint32_t count, index;
     struct image *windows, *atlas, *layers[2], *target;
     struct image *photos[PHOTO_SLOTS];
-    struct page *retained;
-    VkDeviceSize offset;
-    uint32_t instances;
+    struct batch retained[SLOTS];
     VkRenderPass load, clear;
     VkDescriptorSetLayout binding;
     VkPipelineLayout layout;
@@ -472,11 +475,17 @@ static bool begin(struct renderer *v) {
     // A later frame may still be reading this immutable vertex range. Only
     // reuse its tail until the retained draw is replaced in command order.
     struct frame *other = &v->frames[1 - v->slot];
-    f->borrowed = NULL;
-    for (struct page *p = f->pages; p; p = p->next) {
-        p->used = p == v->retained ? v->offset + STRIDE * v->instances : 0;
-        // The other frame can capture the old page and replace it in the same submission.
-        if (p == other->borrowed && p->used < other->through) p->used = other->through;
+    memset(f->borrowed, 0, sizeof f->borrowed);
+    for (struct page *p = f->pages; p; p = p->next) p->used = 0;
+    // A slot can be captured and replaced within one submission. Protect
+    // both the current version and the range still borrowed by the other frame.
+    for (unsigned i = 0; i < SLOTS; ++i) {
+        struct batch ranges[] = {v->retained[i], other->borrowed[i]};
+        for (unsigned j = 0; j < 2; ++j) {
+            struct page *p = ranges[j].page;
+            size_t end = ranges[j].offset + STRIDE * ranges[j].count;
+            if (p && p->used < end) p->used = end;
+        }
     }
     v->page = f->pages;
     VkCommandBufferBeginInfo info = {INFO(COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -711,15 +720,14 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         return true;
     }
     case 11: {
-        if (bytes != 4 || !v->retained || v->instances != object) return false;
-        memcpy(&v->params[3], p, sizeof(float));
+        if (bytes != 8 || object >= SLOTS) return false;
+        struct batch *b = &v->retained[object];
+        if (!b->page || b->count != p[0]) return false;
+        memcpy(&v->params[3], p + 1, sizeof(float));
         struct frame *f = &v->frames[v->slot];
-        if (!f->borrowed) {
-            f->borrowed = v->retained;
-            f->through = v->offset + STRIDE * v->instances;
-        }
-        vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->retained->buffer, &v->offset);
-        bool ok = draw(v, v->atlas, v->scene, v->params, object);
+        if (!f->borrowed[object].page) f->borrowed[object] = *b;
+        vkCmdBindVertexBuffers(v->cmd, 0, 1, &b->page->buffer, &b->offset);
+        bool ok = draw(v, v->atlas, v->scene, v->params, b->count);
         v->params[3] = 0;
         return ok;
     }
@@ -731,9 +739,8 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         memcpy(instances, p, bytes);
         vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->page->buffer, &offset);
         if (op == 10) {
-            v->retained = v->page;
-            v->offset = offset;
-            v->instances = bytes / STRIDE;
+            if (object >= SLOTS) return false;
+            v->retained[object] = (struct batch){v->page, offset, bytes / STRIDE};
         }
         if (op == 12 && (!object || object > PHOTO_SLOTS)) return false;
         return draw(v, op == 12 ? v->photos[object-1] : v->atlas, v->scene, v->params, bytes / STRIDE);

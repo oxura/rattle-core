@@ -25,9 +25,11 @@ static int exercise(void) {
     uint32_t open = token_for(102);
     CHECK(open && !submit(search, "Italy"));
     CHECK(send_event(PRESS, open, 0) && label("Travel note"));
-    uint32_t note = token_for(15);
-    CHECK(note && submit(note, "Hike · 富士山") >> 58 == 1 && label("Hike · 富士山"));
-    CHECK(send_event(TOGGLE, token_for(16), 1) >> 58 == 1);
+    uint32_t note = token_for(15), visit = token_for(16);
+    enum { SAVED_PATCH = 5 };
+    CHECK(note && submit(note, "Hike · 富士山") >> 58 == SAVED_PATCH && label("Hike · 富士山"));
+    CHECK(!token_for(16) && !label("Travel note") && !submit(note, "stale"));
+    CHECK(send_event(TOGGLE, visit, 1) >> 58 == SAVED_PATCH && !token_for(15));
     CHECK(send_event(SAVE, 0, 0) && send_event(OPEN, PHONE, frame) && label("Travel note"));
     CHECK(send_event(PRESS, token_for(10), 0) && label("JaPaN") && label("Visited"));
     CHECK(send_event(STORE, 0, 0) && send_event(OPEN, PHONE, frame) && !label("JaPaN") && label("Lake Bled"));

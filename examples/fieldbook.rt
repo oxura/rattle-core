@@ -70,11 +70,19 @@ impl App {
         ui.panel(12, ui.scaled(58), &Text(Title, Start, t.ink, place.name));
         ui.panel(13, ui.scaled(30), &Text(Body, Start, t.muted, place.region));
         ui.panel(14, ui.scaled(48), &Text(Note, Start, t.muted, "Travel note"));
+        self.note(ui, t, i);
+        self.visit(ui, t, i);
+    }
+
+    fn note(&self, ui: &mut Screen<Action>, t: Theme, i: usize) {
         let note = self.notes[i].as_str();
         let line = [Cell(0, Text(Body, Start, t.ink, if note.is_empty() { "Add a note" } else { note })),
             Cell(ui.scaled(42), Text(Action, End, t.accent, "Edit"))];
         ui.scene_editor(15, Action::Note, "Travel note", &self.notes[i], false, ui.scaled(38) + 36,
             &Inset(0, 6, &Surface(solid(t.surface, 16), &Inset(16, 0, &Row(8, &line)))));
+    }
+
+    fn visit(&self, ui: &mut Screen<Action>, t: Theme, i: usize) {
         ui.switch(16, Action::Visit, t, "Visited", self.visited & (1 << i) != 0);
     }
 
@@ -84,6 +92,12 @@ impl App {
         out.word(self.visited);
         for note in &self.notes { out.text(note.as_str()); }
     }
+}
+
+fn palette(ui: &Screen<Action>) -> Theme {
+    let mut t = ui.theme();
+    if !ui.dark() { t.canvas = 0xfff6f4ee; t.ink = 0xff152e36; t.accent = 0xff006451; }
+    t
 }
 
 impl Application for App {
@@ -96,9 +110,17 @@ impl Application for App {
         for _ in 0..PLACES.len() { notes.push(ui::Text::empty()); }
         Self { selected: None, query: ui::Text::empty(), notes, visited: 0 }
     }
+    fn redraw(&self, changed: Action, ui: &mut Screen<Action>) {
+        let i = self.selected.unwrap();
+        let t = palette(ui);
+        match changed {
+            Action::Visit => self.visit(ui, t, i),
+            Action::Note => self.note(ui, t, i),
+            _ => self.view(ui),
+        }
+    }
     fn view(&self, ui: &mut Screen<Action>) {
-        let mut t = ui.theme();
-        if !ui.dark() { t.canvas = 0xfff6f4ee; t.ink = 0xff152e36; t.accent = 0xff006451; }
+        let t = palette(ui);
         if let Some(i) = self.selected { self.detail(ui, t, i); }
         else { self.index(ui, t); }
     }
@@ -110,12 +132,12 @@ impl Application for App {
             Event::Submit(Action::Search, query) => self.query = ui::Text::new(query).unwrap(),
             Event::Submit(Action::Note, note) => {
                 self.notes[self.selected.unwrap()] = ui::Text::new(note).unwrap();
-                return Reply::RENDER.save();
+                return Reply::PATCH.save();
             }
             Event::Toggle(Action::Visit, on) => {
                 let bit = 1 << self.selected.unwrap();
                 if on { self.visited |= bit; } else { self.visited &= !bit; }
-                return Reply::RENDER.save();
+                return Reply::PATCH.save();
             }
             _ => return Reply::QUIET,
         }

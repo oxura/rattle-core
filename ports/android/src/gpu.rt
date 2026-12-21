@@ -231,28 +231,32 @@ unsafe fn submit(mut data: *mut u8, mut bytes: u32, mut native: Option<&mut Rend
             }
             if op == 10 || op == 11 {
                 let Some(renderer) = &mut native else { return 0; };
+                let slot = object as usize;
+                if slot >= renderer.arrays.len() { return 0; }
+                let array = &mut renderer.arrays[slot];
+                let buffer = &mut renderer.retained[slot];
                 let count = if op == 10 {
                     if size == 0 || size % STRIDE != 0 || size > BATCH * STRIDE { return 0; }
-                    if renderer.array == 0 {
-                        glGenVertexArrays(1, &mut renderer.array);
-                        glGenBuffers(1, &mut renderer.retained);
-                        glBindVertexArray(renderer.array);
-                        glBindBuffer(BUFFER, renderer.retained);
-                        instances();
-                    } else {
-                        glBindVertexArray(renderer.array);
-                        glBindBuffer(BUFFER, renderer.retained);
+                    let fresh = *array == 0;
+                    if fresh {
+                        glGenVertexArrays(1, array);
+                        glGenBuffers(1, buffer);
                     }
+                    glBindVertexArray(*array);
+                    glBindBuffer(BUFFER, *buffer);
+                    if fresh { instances(); }
                     glBufferData(BUFFER, size as isize, data, STREAM);
                     size / STRIDE
                 } else {
-                    if renderer.array == 0 || size != 4 || object == 0 || object > BATCH { return 0; }
-                    glBindVertexArray(renderer.array);
-                    glUniform1f(renderer.scroll, *(data as *const f32));
-                    object
+                    if *array == 0 || size != 8 { return 0; }
+                    let count = *(data as *const u32);
+                    if count == 0 || count > BATCH { return 0; }
+                    glBindVertexArray(*array);
+                    if slot == 0 { glUniform1f(renderer.scroll, *(data.add(4) as *const f32)); }
+                    count
                 };
                 glDrawArraysInstanced(STRIP, 0, 4, count as i32);
-                if op == 11 { glUniform1f(renderer.scroll, 0.0); }
+                if op == 11 && slot == 0 { glUniform1f(renderer.scroll, 0.0); }
                 glBindVertexArray(0);
             } else if command(res, data, op, object, size) == 0 { return 0; }
             data = data.add(size as usize);

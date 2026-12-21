@@ -10,7 +10,7 @@ pub mod controls;
 pub mod scene;
 pub mod host;
 
-pub use state::{Reader, Text, Writer};
+pub use state::{Preferences, Reader, Text, Writer};
 pub use screen::Screen;
 pub use navigation::{Changes, Navigator};
 pub use text_list::TextList;
@@ -25,6 +25,16 @@ pub trait Application: Drop {
     fn view(&self, ui: &mut Screen<Self::Message>);
     /// A separately invalidated section after the stable part of this screen.
     fn body(&self, _ui: &mut Screen<Self::Message>) {}
+
+    /// Re-emit only the changed control and dependents for Reply::PATCH.
+    /// Existing views can instead branch on Screen::changed_control().
+    fn redraw(&self, _changed: Self::Message, ui: &mut Screen<Self::Message>) { self.view(ui); }
+
+    /// NativeActivity task protocol: snapshot on the UI thread, compute on
+    /// an isolated worker, then deliver the newest result on the UI thread.
+    fn request(&self, _id: u32, _out: &mut Writer) {}
+    fn work(_id: u32, _input: &mut Reader, _out: &mut Writer) { panic!("missing Application::work"); }
+    fn completed(&mut self, _id: u32, _result: &mut Reader) -> Reply { panic!("missing Application::completed"); }
 
     fn save(&self, out: &mut Writer);
     fn restore(input: &mut Reader) -> Option<Self>;
@@ -61,8 +71,13 @@ impl Reply {
     pub const PATCH: Self = Self { flags: 1 << 28 };
 
     pub fn save(self) -> Self { Self { flags: self.flags | (1 << 26) } }
+    /// Start a native background job. A newer request supersedes the old result.
+    pub fn run(self, id: u32) -> Self {
+        assert!(id > 0 && id <= 0x00ff_ffff && self.flags & 0x00ff_ffff == 0);
+        Self { flags: self.flags | (1 << 29) | id }
+    }
     pub fn clear(self, key: u32) -> Self {
-        assert!(key > 0 && key <= 0x00ff_ffff);
+        assert!(key > 0 && key <= 0x00ff_ffff && self.flags & (1 << 29) == 0);
         Self { flags: (self.flags & 0xff00_0000) | key }
     }
 }

@@ -132,6 +132,12 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.append(value);
     }
 
+    pub(crate) fn meter(&mut self, xy: u32, size: u32, percent: u32, color: u32, duration: u16) {
+        self.widget(51, xy, size, "");
+        self.out.word(percent | ((duration as u32) << 16));
+        self.out.word(color);
+    }
+
     pub(crate) fn image_data(&mut self, asset: &str, radius: u16, alt: &str) {
         self.out.word(radius as u32);
         self.out.text(asset);

@@ -22,6 +22,7 @@ struct host {
     jobject resources, paint, medium, bitmap;
     jstring package;
     struct editor editor;
+    void *jobs;
 #ifdef RATTLE_NATIVE_TEXT
     struct text *text;
     const uint8_t *pixels;

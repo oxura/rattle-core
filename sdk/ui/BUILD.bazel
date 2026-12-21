@@ -1,2 +1,2 @@
 rattle_library(name = "text_list", root = "src/search.rt", deps = ["//library/std"])
-rattle_library(name = "ui", deps = [":text_list"])
+rattle_library(name = "ui", deps = ["//library/alloc", ":text_list"])

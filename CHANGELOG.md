@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Create and run a Rattle Android project with `rattle new my-app`, `cd my-app` and `rattle run android`. See [native screen updates](docs/platforms.md#native-screen-updates) for the starter, flexible layouts, targeted redraws, animated meters, retained groups and settings. NativeActivity supports [background jobs](docs/platforms.md#background-jobs) and inline system text input.
+- The experimental ARM64 backend uses NEON for byte operations and emits shorter code for fixed-size copies and branches. Rebuild it with `./ports/arm64/setup.sh`.
+
 - Build [Fieldbook](docs/platforms.md#fieldbook-native-images-and-editing) with `--native --images examples/fieldbook-images` for offline images, note editing and search. Native scenes now reuse GPU batches during scrolling, support interactive back gestures and keep compatible Vulkan resources across window changes.
 
 - Try the [Vulkan renderer](docs/platforms.md#experimental-vulkan-renderer) with `--native --vulkan`. GLES remains the default. NativeActivity requests unbuffered pointer delivery on Android 11 and later.

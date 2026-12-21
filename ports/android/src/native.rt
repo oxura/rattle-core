@@ -24,7 +24,8 @@ struct Host {
 unsafe extern "C" {
     fn rattle_snapshot(host: *const Host, mode: i32, size: u32, scroll: u32) -> i64;
     fn rattle_edit(host: *const Host, token: u32, title: *const u8, title_n: u32,
-        value: *const u8, value_n: u32, limit: u32, search: u32) -> u8;
+        value: *const u8, value_n: u32, limit: u32, search: u32, bounds: *const i32) -> u8;
+    fn rattle_schedule(host: *const Host, id: u32, length: u32) -> u32;
 }
 
 impl Host {
@@ -122,7 +123,9 @@ impl Runtime {
                     self.drag = 0;
                 }
                 self.editor = None;
+                let old = self.page.id;
                 self.page.read(&mut data, h, false)?;
+                if opening || self.page.id != old { unsafe { rattle_schedule(h, 0, 0); } }
                 if matches!(data.first(), Some(46 | 47)) {
                     if self.page.step != 0 { return None; }
                     let entering = self.modal.is_none() && !opening && h.animate != 0;
@@ -139,6 +142,11 @@ impl Runtime {
             if data != [0] { return None; }
         }
         if self.persistent && flags & (1 << 26) != 0 { h.save(true, 0)?; }
+        if flags & (1 << 29) != 0 {
+            let id = flags & 0x00ff_ffff;
+            let bytes = h.model(16, id, 0) as u32;
+            if bytes == 0 || unsafe { rattle_schedule(h, id, bytes - 1) } == 0 { return None; }
+        }
         Some(())
     }
     fn window(&mut self, h: &Host) -> Option<()> {
@@ -176,8 +184,10 @@ impl Runtime {
                 let n = frame::word(data.get(4..8)?);
                 let title = data.get(8..8+n as usize)?;
                 let value = &data[8+n as usize..];
+                let bounds = [h.gutter(), self.top().origin(h) + row.top - self.top().scroll,
+                    h.width - 2 * h.gutter(), row.bottom - row.top];
                 if unsafe { rattle_edit(h, token, title.as_ptr(), n, value.as_ptr(), value.len() as u32,
-                    spec & 65535, spec >> 16) } == 0 { return None; }
+                    spec & 65535, spec >> 16, bounds.as_ptr()) } == 0 { return None; }
                 self.editor = Some(token);
                 return Some(());
             }
@@ -392,8 +402,12 @@ impl Runtime {
             10..=12 if self.active && self.display.live() => return self.touch(h, op, a as i32, b as i32),
             13 => { self.cancel(); if self.display.live() { return Some(FRAME); } }
             14 if !self.display.live() => self.display.close(),
+            16 => {
+                self.apply(h, h.model(18, a, b), false)?;
+                return Some(FRAME);
+            }
             15 => {
-                // Dialog results may arrive after a configuration change. Never
+                // Editor results may arrive after a configuration change. Never
                 // dispatch an obsolete binding against a different page.
                 if self.editor.take() == Some(a) && self.top().rows.iter().any(|r| r.kind == 49 && r.token == a) {
                     self.apply(h, h.model(3, a, b), false)?;
@@ -408,6 +422,7 @@ impl Runtime {
 
 pub unsafe fn rattle_entry(data: *mut u8, op: u64, a: u32, b: u32) -> u64 {
     if op == 0 { return core::mem::size_of::<Runtime>() as u64; }
+    if op == 17 { return unsafe { android_entry::rattle_entry(data, op, a, b) }; }
     unsafe {
         let host = &*(data as *const Host);
         if op == 1 { host.engine.write(Runtime::new()); }

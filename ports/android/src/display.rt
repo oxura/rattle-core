@@ -21,8 +21,8 @@ struct Mask {
 const HEADER: usize = 7;
 const BATCH: usize = 512;
 
-// One overscanned GPU batch. Page edits, new list windows, atlas eviction
-// and surface changes all invalidate it independently.
+// Slot zero holds an overscanned page; slots 1..8 hold explicit groups.
+#[derive(Clone, Copy)]
 struct Retained {
     revision: u64, generation: u32, width: i32, height: i32,
     offset: i32, slack: i32, instances: u32,
@@ -33,7 +33,7 @@ pub struct Display {
     commands: Vec<u32>, start: usize, basis: [u32; 11], need_basis: bool,
     masks: Vec<Mask>, keys: Vec<u8>, digits: [u16; 60],
     generation: u32, skyline: [u16; 64], width: i32, height: i32,
-    transition: Option<Spring>, retained: Option<Retained>,
+    transition: Option<Spring>, retained: [Option<Retained>; 9],
     images: *mut u8, pending: bool,
 }
 
@@ -42,7 +42,7 @@ impl Display {
         Self { renderer: scene_gpu::Renderer::new(),
             commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, basis: [0; 11], need_basis: true,
             masks: Vec::new(), keys: Vec::new(), digits: [0; 60],
-            generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, retained: None,
+            generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, retained: [None; 9],
             images: core::ptr::null_mut(), pending: false }
     }
     pub fn live(&self) -> bool { self.renderer.live() }
@@ -59,7 +59,7 @@ impl Display {
             self.images = core::ptr::null_mut();
         }
         self.pending = false;
-        self.retained = None;
+        self.retained = [None; 9];
         self.renderer.close();
         self.transition = None;
         self.start = 0;
@@ -276,14 +276,25 @@ impl Display {
         self.need_basis = true;
         content / width as f32
     }
-    fn item(&mut self, h: &Host, r: &Row, mut data: &[u8], y: i32, selected: bool) -> Option<()> {
+    fn item(&mut self, h: &Host, page: &Page, r: &Row, y: i32, selected: bool) -> Option<()> {
+        let mut data = page.parts(r);
         let scale = self.row(h, y, r.column, r.columns, r.width, r.height);
         if r.kind == 49 { record(&mut data)?; record(&mut data)?; }
         let mut inverse = false;
         while !data.is_empty() {
             let (op, xy, size, p) = record(&mut data)?;
             let rect = [(xy & 65535) as f32, (xy >> 16) as f32, (size & 65535) as f32, (size >> 16) as f32];
-            if op == 50 {
+            if op == 51 {
+                let (amount, color, running) = page.meter(r, h);
+                self.pending |= running;
+                let bg = if inverse { 0x52ffffff } else { (h.ink() & 0xffffff) | 0x26000000 };
+                self.draw(4, rect, bg, bg, 0.0, 0.0, (0, 0))?;
+                if amount > 0 {
+                    let mut fill = rect;
+                    fill[2] *= amount as f32 / 10000.0;
+                    self.draw(4, fill, color, color, 0.0, 0.0, (0, 0))?;
+                }
+            } else if op == 50 {
                 let radius = word(p.get(..4)?) as f32;
                 let end = 8 + word(p.get(4..8)?) as usize;
                 let asset = p.get(8..end)?;
@@ -346,21 +357,52 @@ impl Display {
         }
         Some(())
     }
+    fn reuse(&mut self, h: &Host, slot: usize, revision: u64, scroll: i32) -> bool {
+        if let Some(saved) = self.retained[slot] {
+            let distance = saved.offset - scroll;
+            if saved.revision == revision && saved.generation == self.generation
+                && saved.width == h.width && saved.height == h.height && distance.abs() <= saved.slack {
+                self.command(11, slot as u32, &[saved.instances, (distance as f32).to_bits()]);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn retain(&mut self, h: &Host, base: usize, slot: usize, revision: u64, scroll: i32, slack: i32) {
+        if self.start != base + 3 { return; }
+        self.seal();
+        self.commands[base] = 10;
+        self.commands[base + 1] = slot as u32;
+        self.retained[slot] = Some(Retained { revision, generation: self.generation,
+            width: h.width, height: h.height, offset: scroll, slack, instances: self.commands[base + 2] / 40 });
+    }
+
+    fn grouped(&mut self, h: &Host, p: &Page, selected: u32) -> Option<()> {
+        for group in &p.groups {
+            let rows = &p.rows[group.start..group.end];
+            let cache = group.slot != 0 && !rows.iter().any(|r| r.dynamic || r.key == selected);
+            if cache && self.reuse(h, group.slot, group.revision, p.scroll) { continue; }
+            if cache { self.seal(); }
+            let base = self.commands.len();
+            for row in rows {
+                if row.bottom > p.scroll && row.top < p.scroll + h.height {
+                    self.item(h, p, row, row.top - p.scroll, selected == row.key)?;
+                }
+            }
+            if cache && base > HEADER { self.retain(h, base, group.slot, group.revision, p.scroll, 0); }
+        }
+        Some(())
+    }
+
     fn page(&mut self, h: &Host, p: &Page, selected: u32, shift: f32, pull: i32) -> Option<()> {
         let w = h.width as f32;
         let height = h.height as f32;
         self.command(2, 0, &[0, h.width as u32, h.height as u32, 0, shift.to_bits()]);
         let origin = p.origin(h) + pull;
         let view = p.view(h);
-        let cache = p.layer == 35 && p.bar == 0 && selected == 0 && !p.images;
-        if cache && let Some(ref saved) = self.retained {
-            let distance = saved.offset - p.scroll;
-            if saved.revision == p.revision && saved.generation == self.generation
-                && saved.width == h.width && saved.height == h.height && distance.abs() <= saved.slack {
-                self.command(11, saved.instances, &[(distance as f32).to_bits()]);
-                return Some(());
-            }
-        }
+        let cache = p.layer == 35 && p.bar == 0 && selected == 0 && !p.dynamic && p.groups.is_empty();
+        if cache && self.reuse(h, 0, p.revision, p.scroll) { return Some(()); }
         let base = self.commands.len();
         let slack = if cache && p.step == 0 { view / 3 } else { 0 };
         if p.layer != 35 {
@@ -375,6 +417,7 @@ impl Display {
             let handle = if p.layer == 46 { p.padding as u32 } else { 0 };
             self.command(7, h.width as u32, &[h.height as u32 + h.bottom, origin as u32, view as u32, handle, h.left]);
         } else { self.solid([0.0, 0.0, w, height], p.color, 0.0)?; }
+        if !p.groups.is_empty() { return self.grouped(h, p, selected); }
         for row in &p.rows {
             let top = if row.kind == 45 {
                 if row.column == 0 {
@@ -386,7 +429,7 @@ impl Display {
                 if row.bottom <= p.scroll - slack || row.top >= p.scroll + view + slack { continue; }
                 origin + row.top - p.scroll
             };
-            self.item(h, row, p.parts(row), top, selected == row.key)?;
+            self.item(h, p, row, top, selected == row.key)?;
         }
         let mut start = 0;
         for (i, &end) in p.labels.iter().enumerate() {
@@ -399,13 +442,7 @@ impl Display {
         }
         // A flush (atlas recycle or capacity) leaves a new batch at HEADER,
         // never at the original position following the page setup command.
-        if cache && self.start == base + 3 {
-            self.seal();
-            self.commands[base] = 10;
-            self.retained = Some(Retained { revision: p.revision, generation: self.generation,
-                width: h.width, height: h.height, offset: p.scroll, slack,
-                instances: self.commands[base + 2] / 40 });
-        }
+        if cache { self.retain(h, base, 0, p.revision, p.scroll, slack); }
         if p.layer != 35 { self.command(8, 0, &[]); }
         Some(())
     }

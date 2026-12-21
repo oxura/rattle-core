@@ -38,12 +38,20 @@
              variable_sp: false,
          }
      }
-@@ -144,6 +154,12 @@
+@@ -144,6 +154,20 @@
          });
      }
  
 +    pub fn exit(&mut self, label: usize) {
 +        let word_idx = self.words.len();
++        // Structured MIR inserts a join jump even after a terminal arm.
++        // A label at this position may still need that jump.
++        if word_idx > self.after_label
++            && (self.words.last().is_some_and(|&w| w == RET || w == brk(3))
++                || self.patches.last().is_some_and(|p| p.word_idx.wrapping_add(1) == word_idx
++                    && matches!(p.kind, BranchKind::Exit | BranchKind::B))) {
++            return;
++        }
 +        self.words.push(NOP);
 +        self.patches.push(BranchPatch { word_idx, label, kind: BranchKind::Exit });
 +    }
@@ -51,7 +59,7 @@
      pub fn b_cond(&mut self, cond: Cond, label: usize) {
          let word_idx = self.words.len();
          self.words.push(NOP);
-@@ -199,7 +215,7 @@
+@@ -199,7 +223,7 @@
                  if let Some(Some(target_idx)) = self.labels.get(patch.label).copied() {
                      let delta_words = (target_idx as i64).wrapping_sub(patch.word_idx as i64);
                      let encoded = match patch.kind {
@@ -60,7 +68,7 @@
                          BranchKind::Cond(c) => b_cond(c, delta_words),
                          BranchKind::Cbz(rt) => cbz(rt, delta_words),
                          BranchKind::Cbnz(rt) => cbnz(rt, delta_words),
-@@ -223,8 +239,9 @@
+@@ -223,8 +247,9 @@
          let c1 = ((val >> 16) & 0xFFFF) as u32;
          let c2 = ((val >> 32) & 0xFFFF) as u32;
          let c3 = ((val >> 48) & 0xFFFF) as u32;
@@ -72,7 +80,7 @@
              return;
          }
          // Start with the first nonzero halfword. Values like 1.0 use one MOVZ.
-@@ -326,12 +343,49 @@
+@@ -326,12 +351,49 @@
                  self.variable_sp = true;
              }
          }
@@ -122,7 +130,7 @@
          } else if n < 0x100_0000 {
              let hi = (n >> 12) as u32;
              let lo = (n & 0xFFF) as u32;
-@@ -377,10 +431,15 @@
+@@ -377,10 +439,15 @@
              return false;
          }
          let Some(&last) = self.words.last() else { return false; };
@@ -139,7 +147,7 @@
          if src != rt || w != Width::B64 {
              self.emit(uxt(w, rt, src));
          }
-@@ -409,7 +468,7 @@
+@@ -409,7 +476,7 @@
              self.add_const(X15, base, off as u64);
              self.emit(ldr_uoff(w, rt, X15, 0));
          } else {
@@ -148,7 +156,7 @@
              self.emit(ldr_uoff(w, rt, X15, 0));
          }
      }
-@@ -430,16 +489,37 @@
+@@ -430,16 +497,37 @@
              self.add_const(X15, base, off as u64);
              self.emit(str_uoff(w, rt, X15, 0));
          } else {
@@ -189,35 +197,42 @@
              return;
          }
          if size <= 64 {
-@@ -478,39 +558,74 @@
+@@ -478,39 +566,81 @@
          } else {
              self.sub_const(X11, src_reg, (0i64.wrapping_sub(src_off)) as u64);
          }
 -        self.load_imm(X12, size);
 -        self.emit_memcpy_up(X10, X11, X12);
-+        // The exact byte count is known. Use pairs for full 32-byte chunks;
-+        // keep large copies bounded in code size. No speculative tail loads.
-+        let chunks = size / 32;
++        self.copy_blocks(size, true);
++    }
++
++    // Fixed forward transfer X11 -> X10. For array repetition the input
++    // grows with each store: pair loads only if at least 32 bytes are ready.
++    #[partial]
++    pub fn copy_blocks(&mut self, size: u64, pair: bool) {
++        let chunks = if pair { size / 32 } else { size / 16 };
 +        if chunks > 4 {
 +            self.load_imm(X12, chunks);
 +            let lp = self.new_label();
 +            self.bind(lp);
-+            self.copy_pair();
++            self.copy_chunk(pair);
 +            self.emit(subs_imm(X12, X12, 1));
 +            self.b_cond(Cond::Ne, lp);
 +        } else {
-+            for _ in 0..chunks { self.copy_pair(); }
++            for _ in 0..chunks { self.copy_chunk(pair); }
 +        }
-+        if size & 16 != 0 {
-+            self.emit(0x3cc1_057f); // LDR Q31, [X11], #16
-+            self.emit(0x3c81_055f); // STR Q31, [X10], #16
-+        }
++        if pair && size & 16 != 0 { self.copy_chunk(false); }
 +        self.copy_fixed(X10, 0, X11, 0, size & 15);
 +    }
 +
-+    fn copy_pair(&mut self) {
-+        self.emit(0xacc1_7d7e); // LDP Q30, Q31, [X11], #32
-+        self.emit(0xac81_7d5e); // STP Q30, Q31, [X10], #32
++    fn copy_chunk(&mut self, pair: bool) {
++        if pair {
++            self.emit(0xacc1_7d7e); // LDP Q30, Q31, [X11], #32
++            self.emit(0xac81_7d5e); // STP Q30, Q31, [X10], #32
++        } else {
++            self.emit(0x3cc1_057f); // LDR Q31, [X11], #16
++            self.emit(0x3c81_055f); // STR Q31, [X10], #16
++        }
      }
  
 -    /// Forward copy loop: `dst` (clobbered), `src` (clobbered), `count` (clobbered); scratch X9.
@@ -280,7 +295,7 @@
      pub fn emit_memmove(&mut self, dst: u32, src: u32, count: u32) {
          let l_down = self.new_label();
          let l_down_loop = self.new_label();
-@@ -525,53 +640,74 @@
+@@ -525,53 +655,74 @@
          self.bind(l_down);
          self.emit(add_reg(dst, dst, count));
          self.emit(add_reg(src, src, count));
@@ -1554,7 +1569,7 @@
                              if count > 1 {
                                  self.b.sub_const(X11, FP, h.depth);
                                  self.b.add_const(X10, X11, esz);
-                                 self.b.load_imm(X12, esz.wrapping_mul(count.wrapping_sub(1)));
+-                                self.b.load_imm(X12, esz.wrapping_mul(count.wrapping_sub(1)));
 -                                // Byte-by-byte forward overlapping spread!
 -                                let lp = self.b.new_label();
 -                                let done = self.b.new_label();
@@ -1567,14 +1582,15 @@
 -                                self.b.emit(sub_imm(X12, X12, 1));
 -                                self.b.b(lp);
 -                                self.b.bind(done);
-+                                // The source grows as we write. Never read more than
-+                                // the distance to the initialized prefix in one step.
-+                                if esz == 1 {
++                                let size = esz.wrapping_mul(count.wrapping_sub(1));
++                                if esz >= 16 {
++                                    self.b.copy_blocks(size, esz >= 32);
++                                } else if esz == 1 {
++                                    self.b.load_imm(X12, size);
 +                                    self.b.emit(ldr_uoff(Width::B8, X9, X11, 0));
 +                                    self.b.emit_memset(X10, X9, X12);
-+                                } else if esz >= 16 {
-+                                    self.b.emit_memcpy_up(X10, X11, X12);
 +                                } else {
++                                    self.b.load_imm(X12, size);
 +                                    let lp = self.b.new_label();
 +                                    self.b.bind(lp);
 +                                    self.b.emit(0x3840_1569); // LDRB W9, [X11], #1
@@ -1585,7 +1601,7 @@
                              }
                          }
                      }
-@@ -1665,6 +1886,104 @@
+@@ -1665,6 +1886,115 @@
          Ok(())
      }
  
@@ -1617,31 +1633,41 @@
 +    }
 +
 +    fn binary_bytes(&mut self, h: Home, vop: &VectorOp<'_>, pack: bool) -> bool {
-+        // Both inputs and the destination must be byte vectors. The logical
-+        // operations preserve every bit, including noncanonical sign masks.
-+        let (insn, a, b) = match vop {
-+            VectorOp::AllOnesIf(Rvalue::Binary(BinaryOp::Eq, _, a, b)) => (0x6e3f_8fde, *a, *b),
-+            VectorOp::EachLane(Rvalue::Binary(op, _, a, b)) => {
-+                let word = match op {
-+                    BinaryOp::BitAnd => 0x4e3f_1fde,
-+                    BinaryOp::BitOr => 0x4ebf_1fde,
-+                    BinaryOp::BitXor => 0x6e3f_1fde,
-+                    _ => return false,
-+                };
-+                (word, *a, *b)
-+            }
++        let (comparison, op, lane, a, b) = match vop {
++            VectorOp::AllOnesIf(Rvalue::Binary(op, ty, a, b)) => (true, *op, *ty, *a, *b),
++            VectorOp::EachLane(Rvalue::Binary(op, ty, a, b)) => (false, *op, *ty, *a, *b),
 +            _ => return false,
 +        };
++        // Signedness comes from the input operation, not the signed mask result.
++        let Ok(ty) = self.resolve_ty(lane) else { return false; };
++        let Ty::Int(kind @ (IntTy::I8 | IntTy::U8)) = self.scalar_ty_of(ty) else { return false; };
++        let signed = kind == IntTy::I8;
++        let (insn, then) = match (comparison, op) {
++            (true, BinaryOp::Eq) => (0x6e3f_8fde, None), // CMEQ
++            (true, BinaryOp::Ne) => (0x6e3f_8fde, Some(0x6e20_5bde)), // CMEQ; NOT
++            (true, BinaryOp::Gt | BinaryOp::Lt) =>
++                (if signed { 0x4e3f_37de } else { 0x6e3f_37de }, None), // CMGT / CMHI
++            (true, BinaryOp::Ge | BinaryOp::Le) =>
++                (if signed { 0x4e3f_3fde } else { 0x6e3f_3fde }, None), // CMGE / CMHS
++            (false, BinaryOp::BitAnd) => (0x4e3f_1fde, None),
++            (false, BinaryOp::BitOr) => (0x4ebf_1fde, None),
++            (false, BinaryOp::BitXor) => (0x6e3f_1fde, None),
++            (false, BinaryOp::Add(Mode::Wrapping)) => (0x4e3f_87de, None),
++            (false, BinaryOp::Sub(Mode::Wrapping)) => (0x6e3f_87de, None),
++            // UMAX(a,b) - b saturates at zero without setting FPSR.QC like UQSUB.
++            (false, BinaryOp::Sub(Mode::Saturating)) if !signed => (0x6e3f_67de, Some(0x6e3f_87de)),
++            _ => return false,
++        };
++        let (a, b) = if matches!(op, BinaryOp::Lt | BinaryOp::Le) { (b, a) } else { (a, b) };
 +        let Some(left) = self.byte_vector(a, h.size) else { return false; };
 +        let Some(right) = self.byte_vector(b, h.size) else { return false; };
 +        let lhs = self.b.vector_base(X10, left, false);
 +        let rhs = self.b.vector_base(X11, right, false);
 +        let dst = self.b.vector_base(X12, h.depth, pack);
-+        // CMEQ yields canonical 00/ff bytes. Weight each lane by its
-+        // little-endian bit, then reduce groups of eight with pairwise
-+        // adds. Logical vector results can have arbitrary low bits and
-+        // must still use the sign-bit path. V24..V31 are caller-saved.
-+        let weighted = pack && h.size == 64 && matches!(vop, VectorOp::AllOnesIf(_));
++        // Only comparisons yield canonical 00/ff bytes. Weight each lane
++        // by its little-endian bit, then reduce groups of eight with pairwise
++        // adds. Other results need the sign-bit path. V24..V31 are caller-saved.
++        let weighted = pack && h.size == 64 && comparison;
 +        if weighted {
 +            self.b.load_imm(X9, 0x8040_2010_0804_0201);
 +            self.b.emit(0x4e08_0d3d); // DUP V29.2D, X9
@@ -1651,6 +1677,7 @@
 +            self.b.emit(0x3dc0_001e | lhs.wrapping_add(off));
 +            self.b.emit(0x3dc0_001f | rhs.wrapping_add(off));
 +            self.b.emit(insn);
++            if let Some(word) = then { self.b.emit(word); }
 +            if pack {
 +                self.b.save_mask(dst, h.depth, i);
 +                if weighted {
@@ -1690,7 +1717,7 @@
      #[partial]
      fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), String> {
          let h = self.home(to);
-@@ -1699,6 +2018,15 @@
+@@ -1699,6 +2029,15 @@
                  let mty = self.operand_ty(*mask_op)?;
                  if let View::Simd(lane_ty, count) = self.types.view(mty) {
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
@@ -1706,7 +1733,7 @@
                      let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
                      let sign_shift = if is_bool {
                          0
-@@ -1709,15 +2037,9 @@
+@@ -1709,15 +2048,9 @@
                      let mut i: u64 = 0;
                      while i < count {
                          self.load_lane(*mask_op, i, X9)?;
@@ -1725,7 +1752,7 @@
                          i = i.wrapping_add(1);
                      }
                      self.store_word(to, X0);
-@@ -1743,6 +2065,11 @@
+@@ -1743,6 +2076,11 @@
              VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
                  let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
                  if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
@@ -1737,7 +1764,7 @@
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
                      let lw = Width::from_bytes(lsz);
                      let mut i: u64 = 0;
-@@ -2184,9 +2511,7 @@
+@@ -2184,9 +2522,7 @@
              }
              Mask::SetBits(op) => {
                  self.load_word(op, X0);
@@ -1748,7 +1775,7 @@
              }
              Mask::FirstLanes(op) => {
                  self.load_word(op, X0);
-@@ -2200,7 +2525,8 @@
+@@ -2200,7 +2536,8 @@
  
      #[partial]
      fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
@@ -1758,7 +1785,7 @@
              match stmt {
                  Statement::Assign(to, rval) => {
                      self.emit_assign(to, &rval)?;
-@@ -2210,6 +2536,19 @@
+@@ -2210,6 +2547,19 @@
                      self.write_operand_to(op, X10, 0)?;
                  }
                  Statement::Vector(to, vop) => {
@@ -1778,14 +1805,14 @@
                      self.emit_vector(to, &vop)?;
                  }
                  Statement::Bulk(to, bop, args) => {
-@@ -2234,8 +2573,12 @@
+@@ -2234,8 +2584,12 @@
                              {
                                  self.load_word(dst, X10);
                                  self.load_word(src, X11);
 -                                self.load_word(cnt, X12);
 -                                self.b.emit_memcpy_up(X10, X11, X12);
-+                                if let Operand::Constant(_, n) = cnt && n < 16 {
-+                                    self.b.copy_fixed(X10, 0, X11, 0, n);
++                                if let Operand::Constant(_, n) = cnt {
++                                    self.b.copy_blocks(n, true);
 +                                } else {
 +                                    self.load_word(cnt, X12);
 +                                    self.b.emit_memcpy_up(X10, X11, X12);
@@ -1793,7 +1820,7 @@
                              }
                          }
                          BulkOp::FillBytes => {
-@@ -2383,7 +2726,7 @@
+@@ -2383,7 +2737,7 @@
                          let other = self.b.new_label();
                          self.b.test(false, other);
                          self.emit_body(&t_body, cur_depth)?;
@@ -1802,12 +1829,16 @@
                          self.b.bind(other);
                          self.emit_body(&f_body, cur_depth)?;
                      }
-@@ -2421,8 +2764,12 @@
+@@ -2421,8 +2775,16 @@
                                      self.b.b_cond(Cond::Eq, albl);
                                      self.b.bind(skip);
                                  } else {
 -                                    self.b.load_imm(X9, key as u64);
 -                                    self.b.emit(cmp_reg(X0, X9));
++                                    if key == 0 {
++                                        self.b.cbz(X0, albl);
++                                        continue;
++                                    }
 +                                    if key < 4096 {
 +                                        self.b.emit(cmp_imm(X0, key as u32));
 +                                    } else {
@@ -1817,7 +1848,7 @@
                                      self.b.b_cond(Cond::Eq, albl);
                                  }
                              }
-@@ -2432,14 +2779,14 @@
+@@ -2432,14 +2794,14 @@
  
                      // Fall through to `otherwise`
                      self.emit_body(&otherwise, cur_depth)?;
@@ -1834,7 +1865,7 @@
                          }
                          ai = ai.wrapping_add(1);
                      }
-@@ -2458,12 +2805,12 @@
+@@ -2458,12 +2820,12 @@
                      self.exits.push(l_top);
                      self.emit_body(&inner, cur_depth)?;
                      let _ = self.exits.pop();
@@ -1849,7 +1880,7 @@
                      }
                  }
                  Statement::Return(op) => {
-@@ -2576,6 +2923,8 @@
+@@ -2576,6 +2938,8 @@
          });
      }
  
@@ -1858,7 +1889,7 @@
      // Reserve 16-byte scratch slot right after homes
      cursor = align_up(cursor.wrapping_add(16), 16);
      let scratch_depth = cursor;
-@@ -2675,8 +3024,8 @@
+@@ -2675,8 +3039,8 @@
  
      ctx.emit_body(&func.body, cursor)?;
      let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
