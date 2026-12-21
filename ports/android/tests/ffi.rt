@@ -124,6 +124,15 @@ fn comparisons(mark: u8) -> bool {
     a[1..] == b[1..]
 }
 
+fn labels(value: u32) -> bool {
+    ui::Text::<5>::number("€", value, "").unwrap().as_str() == "€42"
+        && ui::Text::<4>::number("€", value, "").is_none()
+        && ui::Text::<4>::number("", 0, " ₽").is_none()
+        && ui::Text::<2>::number("", 0, "%").unwrap().as_str() == "0%"
+        && ui::Text::<0>::number("", 0, "").is_none()
+        && ui::Text::<11>::number("$", u32::MAX, "").unwrap().as_str() == "$4294967295"
+}
+
 pub struct App { bits: u64, pointer_ok: bool, selected: [u8; 64] }
 
 impl Application for App {
@@ -138,7 +147,8 @@ impl Application for App {
                                 10.25, 11.5, 12.5, -13.25, 14.5, 15, -16) };
         let small = unsafe { scale(0.5, -4.5) };
         let pointer_ok = p == result && byte == 42 && spill == 0x10000002a && wide == 19.75 && small == -2.25
-            && immediates(byte) && transfers(byte) && comparisons(byte) && windows() && search(false) && search(true);
+            && labels(byte as u32) && immediates(byte) && transfers(byte) && comparisons(byte)
+            && windows() && search(false) && search(true);
         let bits = unsafe { eight(1, 2, -3, 4, 5, 6, -0x100000002, 0x80000000000000a5) };
         // A live value with both the bottom and the top lane set.
         let mask = Mask::<i8, 64>::from_bitmask(bits);

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the Level apps and parcel catalogs on a disposable API 30 emulator."""
+"""Compare Level apps and parcel catalogs on a dedicated Android test device."""
 import argparse
 import json
 import re
+import shlex
 import statistics
 import struct
 import subprocess
@@ -59,21 +60,60 @@ def pss_kib(pkg):
 
 
 def timings(layer):
-    lines = shell(f'dumpsys SurfaceFlinger --latency "{layer}"').splitlines()
+    lines = shell(f'dumpsys SurfaceFlinger --latency {shlex.quote(layer)}').splitlines()
+    if not lines or not lines[0].isdigit() or not int(lines[0]):
+        raise RuntimeError(f'no SurfaceFlinger latency data for {layer!r}')
     present = [int(row.split()[1]) for row in lines[1:] if row.strip()]
     return int(lines[0]), sorted(t for t in present if 0 < t < 2**63 - 1)
 
 
-def check_thumb(x):
-    # NativeActivity has no accessibility nodes. On the fixed benchmark
-    # viewport check the actual thumb, filled track and unfilled track.
+def surface(component):
+    # Older releases name the buffer layer directly; BLAST may also list
+    # a container with the same activity. Only accept one live buffer stream.
+    view = component in (APPS[0], CATALOGS[0])
+    candidates = []
+    for layer in shell('dumpsys SurfaceFlinger --list').splitlines():
+        if not layer.startswith(('SurfaceView', component)) or component not in layer:
+            continue
+        if view != layer.startswith('SurfaceView'):
+            continue
+        period, frames = timings(layer)
+        if frames:
+            candidates.append((layer, period, frames))
+    if len(candidates) != 1:
+        raise RuntimeError(f'{component}: expected one measured app surface, got {len(candidates)}')
+    return candidates[0]
+
+
+def slider(high=False):
+    # NativeActivity exposes no accessibility nodes. Find the filled and
+    # unfilled track around the white thumb, then the solid Reset button.
     raw = subprocess.check_output(['adb', '-s', args.serial, 'exec-out', 'screencap'], timeout=10)
-    if len(raw) != 16 + 750*1500*4 or struct.unpack_from('<III', raw) != (750, 1500, 1):
-        raise RuntimeError('--native requires the 750x1500 API 30 benchmark emulator')
-    row = memoryview(raw)[16+364*750*4:]
-    for column, color in ((x-34, '006953'), (x, 'ffffff'), (x+34, 'dbe5e3')):
-        if row[4*column:4*column+3] != bytes.fromhex(color):
-            raise RuntimeError(f'native slider thumb not at {x}; check density, font scale and theme')
+    w, h, fmt = struct.unpack_from('<III', raw)
+    header = len(raw) - w*h*4
+    if fmt != 1 or header not in (12, 16) or w >= h:
+        raise RuntimeError('expected an RGBA8888 portrait screenshot')
+    accent, track, white = (bytes.fromhex(c) for c in ('006953ff', 'dbe5e3ff', 'ffffffff'))
+    thumb, button = [], []
+    for y in range(h):
+        start = header + y*w*4
+        row = raw[start:start + w*4]
+        left, right = row.find(accent), row.rfind(track)
+        if left < 0:
+            continue
+        if right - left > w and left % 4 == right % 4 == 0:
+            a, b = row.find(white, left, right), row.rfind(white, left, right)
+            if left < a < b < right:
+                thumb.append(((a + b) // 8, y, (left + right) // 8, (right - left) // 4))
+        elif thumb and row.count(accent) > thumb[-1][3] // 2:
+            button.append(y)
+    if not thumb or not button:
+        raise RuntimeError('cannot locate Level controls; use default font scale, light mode and an unobstructed screen')
+    x, y, center, span = thumb[len(thumb) // 2]
+    fraction = (x - center) / span
+    if not 0.18 < (fraction if high else -fraction) < 0.26:
+        raise RuntimeError(f'unexpected slider position: {fraction + 0.5:.2f}')
+    return x, 2*center - x, y, center, button[len(button) // 2]
 
 
 def measure(component):
@@ -84,9 +124,7 @@ def measure(component):
     start = float(out.split()[0])
     nodes = controls()
     native = component == NATIVE
-    prefix = ('SurfaceView - ' if component in (APPS[0], CATALOGS[0]) else '') + component + '#'
-    layer, = [s for s in shell('dumpsys SurfaceFlinger --list').splitlines() if s.startswith(prefix)]
-    period, initial = timings(layer)
+    layer, period, initial = surface(component)
     pss = pss_kib(pkg)
     if component in CATALOGS:
         if '50000 parcels' not in nodes or 'Parcel 1' not in nodes:
@@ -119,8 +157,7 @@ def measure(component):
         return dict(period_ns=period, pss_kib=pss, scan_us=micros, intervals=len(intervals),
                     scroll_p95_ms=round(statistics.quantiles(intervals, n=20, method='inclusive')[18], 2))
     if native:
-        check_thumb(225)
-        down, move_to, y = 224, 526, 364
+        down, move_to, y, reset_x, reset_y = slider()
     else:
         if '25%' not in nodes or 'Reset' not in nodes:
             raise RuntimeError(nodes)
@@ -135,9 +172,10 @@ def measure(component):
     if not frames:
         raise RuntimeError(f'{pkg}: no slider response before release')
     if native:
-        check_thumb(move_to)
-        shell('input tap 375 478')
-        check_thumb(225)
+        slider(high=True)
+        shell(f'input tap {reset_x} {reset_y}')
+        controls()
+        slider()
     else:
         if not any(re.fullmatch(r'7\d%', s) for s in controls()):
             raise RuntimeError(f'{pkg}: unexpected slider value')
@@ -153,6 +191,7 @@ if __name__ == '__main__':
     parser.add_argument('serial')
     parser.add_argument('--runs', type=int, default=5)
     parser.add_argument('--native', action='store_true', help='include NativeActivity in the Level comparison')
+    parser.add_argument('--require-arm64', action='store_true', help='reject emulators, translated and non-arm64 hosts')
     parser.add_argument('--catalog', action='store_true', help='filter 50,000 labels and scroll the results')
     parser.add_argument('--index', action='store_true', help='measure optional index construction, lookup and refinement separately')
     args = parser.parse_args()
@@ -163,6 +202,14 @@ if __name__ == '__main__':
         if args.catalog or args.index:
             parser.error('--native is only available for Level')
         apps = (*APPS, NATIVE)
+    props = ('ro.product.model', 'ro.build.version.sdk', 'ro.product.cpu.abi',
+             'ro.kernel.qemu', 'ro.boot.qemu', 'ro.dalvik.vm.native.bridge')
+    device = {key: shell(f'getprop {key}').strip() for key in props}
+    emulated = args.serial.startswith('emulator-') or any(device[p] == '1' for p in props[3:5])
+    if args.require_arm64 and (emulated or device[props[2]] != 'arm64-v8a' or device[props[5]] not in ('', '0')):
+        parser.error(f'expected an ARM64 test device without native translation, got {device}')
+    print(json.dumps({'device': device, 'emulator_detected': emulated,
+                      'size': shell('wm size').strip(), 'density': shell('wm density').strip()}), flush=True)
     samples = {app: [] for app in apps}
     for i in range(args.runs):
         for j in range(len(apps)):

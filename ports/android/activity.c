@@ -90,8 +90,12 @@ static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
         h->dirty |= (status & REDRAW) != 0;
         if (!h->pending && (h->dirty || leading || op == FRAME)) {
             h->pending = true;
+#if __ANDROID_API__ >= 29
+            AChoreographer_postFrameCallback64(h->clock, frame, h);
+#else
             // On arm64 long is already 64-bit, including on API 26–28.
             AChoreographer_postFrameCallback(h->clock, frame, h);
+#endif
         }
     }
     return !(status & PASS);
@@ -161,7 +165,12 @@ static void command(struct android_app *app, int32_t cmd) {
         case APP_CMD_LOST_FOCUS:
         case APP_CMD_INPUT_CHANGED: dispatch(h, CANCEL, 0, 0); break;
         case APP_CMD_SAVE_STATE: dispatch(h, SAVE, 0, 0); break;
-        case APP_CMD_LOW_MEMORY: dispatch(h, LOW_MEMORY, 0, 0); break;
+        case APP_CMD_LOW_MEMORY:
+#ifdef RATTLE_NATIVE_TEXT
+            release_text(h);
+#endif
+            dispatch(h, LOW_MEMORY, 0, 0);
+            break;
     }
 }
 
@@ -190,6 +199,9 @@ void android_main(struct android_app *app) {
         if (id >= 0 && source) source->process(app, source);
     }
     if (initialized) rattle_entry((uint8_t *)&h, STOP, 0, 0);
+#ifdef RATTLE_NATIVE_TEXT
+    release_text(&h);
+#endif
     free(h.engine);
     free(h.model);
     if (attached) (*vm)->DetachCurrentThread(vm);

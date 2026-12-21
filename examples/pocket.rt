@@ -165,8 +165,8 @@ impl App {
                 ui.overlay(DEPOSIT, t, Overlay::Sheet);
                 ui.panel(70, ui.scaled(34), &Text(Body, Center, t.ink, NAME[i]));
             }
-            let amount = format!("${}", self.amount);
-            ui.panel(71, ui.scaled(60), &Text(Amount, Center, t.ink, &amount));
+            let amount = ui::Text::<11>::number("$", self.amount, "").unwrap();
+            ui.panel(71, ui.scaled(60), &Text(Amount, Center, t.ink, amount.as_str()));
             if max > 1 {
                 ui.slider(72, Adjust, t, "Deposit in $5 steps", self.amount / STEP - 1, max - 1);
             }

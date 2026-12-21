@@ -20,8 +20,17 @@ struct host {
     JNIEnv *env;
     jobject resources, paint, medium, bitmap;
     jstring package;
+#ifdef RATTLE_NATIVE_TEXT
+    struct text *text;
+    const uint8_t *pixels;
+    int stride, rows;
+#endif
 };
 
 #define ERROR(...) __android_log_print(ANDROID_LOG_ERROR, "Rattle", __VA_ARGS__)
 bool init_masks(struct host *h);
 void settings(struct host *h);
+#ifdef RATTLE_NATIVE_TEXT
+uint64_t text_mask(struct host *h, const uint8_t *bytes, unsigned n, int style, float px, int width);
+void release_text(struct host *h);
+#endif

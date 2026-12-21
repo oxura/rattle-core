@@ -19,8 +19,28 @@ impl<const N: usize> Text<N> {
         Some(text)
     }
 
+    /// A decimal label without a heap allocation or dynamic formatter.
+    /// The bound includes both UTF-8 affixes. Never return a truncated label.
+    pub fn number(prefix: &str, mut value: u32, suffix: &str) -> Option<Self> {
+        let mut label = Self::new(prefix)?;
+        let start = label.len;
+        loop {
+            if label.len == N { return None; }
+            label.bytes[label.len] = b'0' + (value % 10) as u8;
+            label.len += 1;
+            value /= 10;
+            if value == 0 { break; }
+        }
+        if suffix.len() > N - label.len { return None; }
+        label.bytes[start..label.len].reverse();
+        let end = label.len + suffix.len();
+        label.bytes[label.len..end].copy_from_slice(suffix.as_bytes());
+        label.len = end;
+        Some(label)
+    }
+
     pub fn as_str(&self) -> &str {
-        // Only new() and empty() write bytes, and neither splits UTF-8 sequences.
+        // new() and number() copy complete UTF-8 slices and ASCII digits.
         unsafe { core::str::from_utf8_unchecked(&self.bytes[..self.len]) }
     }
 }

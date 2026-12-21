@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Try [native Unicode shaping](docs/platforms.md#optional-native-text) on Android API 29+ with `--native --native-text`. The default APK still uses system layout. LLVM probes now compare model output against the direct ARM64 build. The Level benchmark can reject emulators and translated runtimes with `--require-arm64`.
+
 - Compare NativeActivity builds with an [optional LLVM backend](docs/platforms.md#optional-android-llvm-experiment). The direct emitter now uses paired ARM64 vector transfers for large fixed copies and tracks register lifetimes across call-free branches. Numeric labels reuse glyphs, and the native renderer can reuse an EGL context on resume.
 
 - Build scene-only Android apps with [`--native`](docs/platforms.md#nativeactivity-without-application-dex) to use NativeActivity without application DEX. The default host remains available for widgets and accessibility. Rebuild the ARM64 tools with `./ports/arm64/setup.sh`.

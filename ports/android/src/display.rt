@@ -49,7 +49,7 @@ fn program(h: &Host, vert: &[u8], frag: &[u8]) -> Option<u32> {
 }
 
 struct Mask {
-    style: u32, width: i32, text: Vec<u8>, xy: u32, size: u32, advance: u32,
+    style: u32, width: i32, offset: usize, len: usize, xy: u32, size: u32, advance: u32,
 }
 
 const HEADER: usize = 7;
@@ -59,7 +59,8 @@ pub struct Display {
     handles: [*mut u8; 4],
     program: u32, viewport: u32, shift: u32, blur: u32, step: u32,
     commands: Vec<u32>, start: usize, basis: [u32; 11], need_basis: bool,
-    masks: Vec<Mask>, generation: u32, x: i32, y: i32, line: i32, width: i32, height: i32,
+    masks: Vec<Mask>, keys: Vec<u8>, digits: [u16; 60],
+    generation: u32, x: i32, y: i32, line: i32, width: i32, height: i32,
     transition: Option<u32>, direction: f32,
 }
 
@@ -67,7 +68,8 @@ impl Display {
     pub fn new() -> Self {
         Self { handles: [core::ptr::null_mut(); 4], program: 0, viewport: 0, shift: 0, blur: 0, step: 0,
             commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, basis: [0; 11], need_basis: true,
-            masks: Vec::new(), generation: 0, x: 0, y: 0, line: 0, width: 0, height: 0, transition: None, direction: 1.0 }
+            masks: Vec::new(), keys: Vec::new(), digits: [0; 60],
+            generation: 0, x: 0, y: 0, line: 0, width: 0, height: 0, transition: None, direction: 1.0 }
     }
     fn egl(&mut self, op: u64) -> u64 {
         unsafe { scene_gpu::rattle_entry(self.handles.as_mut_ptr() as *mut u8, op, 0, 0) }
@@ -88,7 +90,8 @@ impl Display {
         self.transition = None;
         self.start = 0;
         self.commands.clear();
-        self.masks.clear();
+        self.masks = Vec::new();
+        self.keys = Vec::new();
     }
     pub fn open(&mut self, h: &Host) -> Option<()> {
         if self.program != 0 {
@@ -119,6 +122,8 @@ impl Display {
     fn reset_masks(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.masks.clear();
+        self.keys.clear();
+        self.digits = [0; 60];
         self.x = 0;
         self.y = 0;
         self.line = 0;
@@ -146,15 +151,31 @@ impl Display {
     }
     fn mask(&mut self, h: &Host, text: &[u8], style: u32, available: i32) -> Option<usize> {
         let width = available.clamp(1, self.width - 2);
-        for (i, old) in self.masks.iter().enumerate().rev() {
-            if old.style == style && old.width == width && old.text.as_slice() == text { return Some(i); }
-        }
+        // Fragments always use the full atlas width. A decimal digit can
+        // therefore be addressed by font and value alone within a generation.
+        let digit = if (128..134).contains(&style) && text.len() == 1 && text[0].is_ascii_digit() {
+            let k = (style - 128) as usize * 10 + (text[0] - b'0') as usize;
+            if self.digits[k] != 0 { return Some(self.digits[k] as usize - 1); }
+            Some(k)
+        } else {
+            for (i, old) in self.masks.iter().enumerate().rev() {
+                if old.style == style && old.width == width && old.len == text.len()
+                    && &self.keys[old.offset..old.offset + old.len] == text { return Some(i); }
+            }
+            None
+        };
         let metrics = unsafe { rattle_mask(h, text.as_ptr(), text.len() as u32, style, width) };
         let size = metrics as u32;
         if size == 0 { return None; }
         let w = (size & 65535) as i32 + 2;
         let rows = (size >> 16) as i32 + 2;
         if self.x + w > self.width { self.x = 0; self.y += self.line; self.line = 0; }
+        // Even a very long ellipsized label may occupy just a few pixels.
+        // Bound the CPU index separately from GPU texture area.
+        if self.keys.len() + text.len() > 65536 || self.masks.len() >= 2048 {
+            self.flush()?;
+            self.reset_masks();
+        }
         if self.y + rows > self.height {
             // Submit every user of the old pixels before replacing them.
             self.flush()?;
@@ -169,7 +190,10 @@ impl Display {
         self.x += w;
         self.line = self.line.max(rows);
         let index = self.masks.len();
-        self.masks.push(Mask { style, width, text: text.to_vec(), xy, size, advance: (metrics >> 32) as u32 });
+        let offset = self.keys.len();
+        self.keys.extend_from_slice(text);
+        self.masks.push(Mask { style, width, offset, len: text.len(), xy, size, advance: (metrics >> 32) as u32 });
+        if let Some(k) = digit { self.digits[k] = index as u16 + 1; }
         Some(index)
     }
 

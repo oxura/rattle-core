@@ -40,12 +40,19 @@ bool init_masks(struct host *h) {
     h->font = (*e)->GetFloatField(e, cfg, (*e)->GetFieldID(e, type, "fontScale", "F")) * 100 + 0.5f;
     h->dpi = AConfiguration_getDensity(h->app->config);
     h->dark = AConfiguration_getUiModeNight(h->app->config) == ACONFIGURATION_UI_MODE_NIGHT_YES;
+    return h->dpi > 0;
+}
+
+// Called outside the per-mask local frame so these references live until
+// the attached render thread exits. Pure native text needs neither object.
+static bool init_paint(struct host *h) {
+    JNIEnv *e = h->env;
     jclass paint = CLASS("android/text/TextPaint");
     h->paint = (*e)->NewObject(e, paint, METHOD(paint, "<init>", "(I)V"), 129);
     jclass family = CLASS("android/graphics/Typeface");
     h->medium = (*e)->CallStaticObjectMethod(e, family, STATIC(family, "create",
         "(Ljava/lang/String;I)Landroid/graphics/Typeface;"), STR("sans-serif-medium"), 0);
-    return !failed(e) && h->paint && h->medium && h->dpi > 0;
+    return !failed(e) && h->paint && h->medium;
 }
 
 static jobject icon(struct host *h, unsigned index, int side) {
@@ -63,19 +70,36 @@ static jobject icon(struct host *h, unsigned index, int side) {
     return drawable;
 }
 
-static jobject line(struct host *h, const uint8_t *bytes, int n, int style, int *width, int *height,
-                    uint32_t *advance) {
-    JNIEnv *e = h->env;
+static jstring decode(JNIEnv *e, const uint8_t *bytes, int n, bool *simple) {
+    // Most initial labels are short and entirely printable ASCII. Only
+    // these can skip the platform's bidi, line breaking and UTF-8 decoder.
+    jchar chars[128];
+    if (n <= 128) {
+        int i = 0;
+        while (i < n && bytes[i] >= 32 && bytes[i] < 127) {
+            chars[i] = bytes[i];
+            ++i;
+        }
+        if (i == n) {
+            *simple = true;
+            return (*e)->NewString(e, chars, n);
+        }
+    }
     // NewStringUTF expects modified UTF-8, not the SDK's UTF-8.
     jbyteArray utf = (*e)->NewByteArray(e, n);
     if (!utf) return NULL;
     (*e)->SetByteArrayRegion(e, utf, 0, n, (const jbyte *)bytes);
     jclass string = CLASS("java/lang/String");
-    jstring text = (*e)->NewObject(e, string, METHOD(string, "<init>", "([BLjava/lang/String;)V"), utf, STR("UTF-8"));
+    return (*e)->NewObject(e, string, METHOD(string, "<init>", "([BLjava/lang/String;)V"), utf, STR("UTF-8"));
+}
+
+static jobject line(struct host *h, const uint8_t *bytes, int n, int style, float px, int *width, int *height,
+                    uint32_t *advance, int *baseline) {
+    JNIEnv *e = h->env;
+    bool simple = false;
+    jstring text = decode(e, bytes, n, &simple);
     if (!text) return NULL;
-    static const int sizes[] = {30, 18, 14, 16, 40, 12};
     jclass paint = CLASS("android/graphics/Paint");
-    float px = sizes[style] * h->dpi * h->font / 16000.f;
     VOID(h->paint, METHOD(paint, "setTextSize", "(F)V"), (double)px);
     VOID(h->paint, METHOD(paint, "setLetterSpacing", "(F)V"), style == 4 ? -0.035 : 0.0);
     OBJ(h->paint, METHOD(paint, "setTypeface", "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;"),
@@ -88,6 +112,15 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, int 
         float dx = (*e)->CallFloatMethod(e, h->paint, METHOD(paint, "getRunAdvance",
             "(Ljava/lang/CharSequence;IIIIZI)F"), text, 0, n, 0, n, JNI_FALSE, n);
         if (dx > 0 && dx <= *width) *advance = (uint32_t)(dx * 64 + 0.5f);
+    }
+    if (simple && measured + 3 <= *width) {
+        // Match StaticLayout(includePad=false) with one left-to-right line.
+        // Canvas still shapes the whole string, including letter spacing.
+        float ascent = (*e)->CallFloatMethod(e, h->paint, METHOD(paint, "ascent", "()F"));
+        float descent = (*e)->CallFloatMethod(e, h->paint, METHOD(paint, "descent", "()F"));
+        *baseline = (int)(0.5f - ascent);
+        *height = *baseline + (int)(0.5f + descent);
+        return text;
     }
     jclass builder = CLASS("android/text/StaticLayout$Builder");
     jobject b = (*e)->CallStaticObjectMethod(e, builder, STATIC(builder, "obtain",
@@ -112,10 +145,20 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     bool fragment = style >= 128 && style < 134;
     if (fragment) style -= 128;
     if (style >= 6 && style < 256) return 0;
+    float px = 0;
+    if (style < 6) {
+        static const int sizes[] = {30, 18, 14, 16, 40, 12};
+        px = sizes[style] * h->dpi * h->font / 16000.f;
+#ifdef RATTLE_NATIVE_TEXT
+        uint64_t mask = text_mask(h, bytes, n, style, px, width);
+        if (mask) return mask;
+#endif
+        if (!h->paint && !init_paint(h)) return 0;
+    }
     if ((*e)->PushLocalFrame(e, 48) < 0) return 0;
-    int height = width;
+    int height = width, baseline = 0;
     jobject shape = style >= 256 ? icon(h, style - 256, width)
-                                 : line(h, bytes, n, style, &width, &height, fragment ? &advance : NULL);
+                                 : line(h, bytes, n, style, px, &width, &height, fragment ? &advance : NULL, &baseline);
     jobject image = NULL;
     if (!failed(e) && shape && width > 0 && height > 0 && height <= 2046) {
         jclass bitmap = CLASS("android/graphics/Bitmap"), config = CLASS("android/graphics/Bitmap$Config");
@@ -125,7 +168,10 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
         if (image) {
             jclass canvas = CLASS("android/graphics/Canvas");
             jobject target = (*e)->NewObject(e, canvas, METHOD(canvas, "<init>", "(Landroid/graphics/Bitmap;)V"), image);
-            if (target) {
+            if (target && baseline) {
+                VOID(target, METHOD(canvas, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"),
+                     shape, 1.0, 1.0 + baseline, h->paint);
+            } else if (target) {
                 VOID(target, METHOD(canvas, "translate", "(FF)V"), 1.0, 1.0);
                 jclass kind = CLASS(style >= 256 ? "android/graphics/drawable/Drawable" : "android/text/Layout");
                 VOID(shape, METHOD(kind, "draw", "(Landroid/graphics/Canvas;)V"), target);
@@ -138,14 +184,21 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
 }
 
 int rattle_upload(struct host *h, uint32_t texture, int x, int y) {
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+#ifdef RATTLE_NATIVE_TEXT
+    if (h->pixels) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, h->stride, h->rows, GL_RED, GL_UNSIGNED_BYTE, h->pixels);
+        h->pixels = NULL;
+        return 1;
+    }
+#endif
     JNIEnv *e = h->env;
     AndroidBitmapInfo info;
     void *pixels;
     int ok = AndroidBitmap_getInfo(e, h->bitmap, &info) == 0 && info.format == ANDROID_BITMAP_FORMAT_A_8 &&
              AndroidBitmap_lockPixels(e, h->bitmap, &pixels) == 0;
     if (ok) {
-        glBindTexture(GL_TEXTURE_2D, texture);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, info.stride);
         glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, info.width, info.height, GL_RED, GL_UNSIGNED_BYTE, pixels);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);

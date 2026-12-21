@@ -17,11 +17,15 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 PORT = Path(__file__).resolve().parent
 ROOT = PORT.parents[1]
 OUT = ROOT / 'build/android'
+TEXT = OUT / 'text'
 SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'Android/Sdk')).resolve()
 TOOLS = SDK / 'build-tools/36.0.0'
 NDK_ROOT = SDK / 'ndk/28.2.13676358'
 NDK = NDK_ROOT / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
 ANDROID = SDK / 'platforms/android-36/android.jar'
+TEXT_CC = NDK / 'aarch64-linux-android29-clang'
+TEXT_FLAGS = ['-DRATTLE_NATIVE_TEXT', '-I', TEXT / 'include', '-Wl,--gc-sections,--exclude-libs,ALL',
+              PORT / 'text.c', TEXT / 'harfbuzz.o', TEXT / 'bidi.o', TEXT / 'libfreetype.a', '-lm']
 sys.path.insert(0, str(ROOT / 'ports/arm64'))
 import build as arm64
 
@@ -45,11 +49,18 @@ def llvm_object(tool, cc, graph, folder, imports):
         raise ValueError(f'LLVM translation failed: {result.stderr.strip()}')
     obj = folder / 'app.o'
     run(cc, '-O2', '-fPIC', '-Werror', '-c', folder / 'app.ll', '-o', obj)
+    # Do not let an unmapped translator shim silently bind to a symbol in
+    # an extension library. Optimization can legitimately remove imports.
+    mapping = dict(line.split() for line in imports.read_text().splitlines())
+    symbols = subprocess.check_output([NDK / 'llvm-nm', '--undefined-only', '--just-symbol-name', obj], text=True)
+    missing = {s for s in symbols.splitlines() if s.startswith('rattle_shim_')} - mapping.keys()
+    if missing:
+        raise ValueError(f'no Rattle crossing for LLVM import: {", ".join(sorted(missing))}')
     run(NDK / 'llvm-objcopy', '--redefine-syms', imports, obj)
     return obj
 
 
-def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None):
+def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None, native_text=False):
     dev = arm64.dev
     ui = dev._label('//sdk/ui:ui')
     standalone = project if project.is_file() else None
@@ -69,38 +80,67 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
     cc = NDK / 'aarch64-linux-android26-clang'
     flags = ['-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden']
 
-    def compile_units(graph, folder, source=None):
-        if llvm:
+    def compile_units(graph, folder, source=None, backend=llvm):
+        if backend:
             imports = arm64.build(ROOT, graph, 'aarch64-llvm-imports', folder, source_file=source)
-            return llvm_object(llvm, cc, graph, folder, imports)
+            return llvm_object(backend, cc, graph, folder, imports)
         asm = arm64.build(ROOT, graph, target, folder, source_file=source).rename(folder / 'app.s')
         run(cc, '-c', asm, '-o', folder / 'app.o')
         return folder / 'app.o'
 
     def shared(name, *inputs):
         lib = work / name
-        run(cc, '-shared', f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
+        linker = TEXT_CC if native_text else cc
+        run(linker, '-shared', f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
             '-Wl,--build-id=sha1', '-s', *flags, *inputs, '-Wl,--as-needed',
             '-lGLESv3', '-lEGL', '-landroid', '-llog', '-o', lib)
         return lib
 
     objects = []
-    sources = [PORT / 'bridge.c', *c_sources]
-    if llvm:
-        sources.append(PORT / 'llvm.c')
-    for i, source in enumerate(sources):
+    for i, source in enumerate([PORT / 'bridge.c', *c_sources]):
         obj = work / f'extension{i}.o'
         defines = ['-DNATIVE_ACTIVITY'] if activity and not i else []
         run(cc, *flags, *defines, '-c', source, '-o', obj)
         objects.append(obj)
+    support = objects
+    if llvm:
+        adapter = work / 'llvm.o'
+        run(cc, *flags, '-c', PORT / 'llvm.c', '-o', adapter)
+        support = [*objects, adapter]
     if not activity or probe:
         model = compile_units(units, work, standalone)
     if probe:
-        test = work / 'probe'
-        run(cc, '-O2', '-static', probe, model, *objects, '-o', test)
-        subprocess.run(arm64.dev.SANDBOX + ['--ro-bind', shutil.which('qemu-aarch64-static'), '/qemu',
-                       '--ro-bind', test, '/test', '/qemu', '-cpu', 'cortex-a53', '/test'], check=True, timeout=20)
-        print(f'Passed: {probe} with the application model')
+        def exercise(obj, libraries, output=None):
+            test = work / 'probe'
+            defines = ['-DRATTLE_COMPARE'] if llvm else []
+            run(cc, '-O2', '-static', *defines, probe, obj, *libraries, '-o', test)
+            subprocess.run(dev.SANDBOX + ['--ro-bind', shutil.which('qemu-aarch64-static'), '/qemu',
+                           '--ro-bind', test, '/test', '/qemu', '-cpu', 'cortex-a53', '/test'],
+                           stdout=output, check=True, timeout=20)
+        if llvm:
+            direct = work / 'reference'
+            direct.mkdir()
+            baseline = compile_units(units, direct, standalone, backend=None)
+            # A full warehouse run emits hundreds of thousands of frames.
+            with (work / 'llvm.out').open('w+b') as a, (work / 'direct.out').open('w+b') as b:
+                exercise(model, support, a)
+                exercise(baseline, objects, b)
+                a.seek(0)
+                b.seek(0)
+                offset = 0
+                while True:
+                    left, right = a.read(65536), b.read(65536)
+                    if left != right:
+                        offset += next((i for i, (x, y) in enumerate(zip(left, right)) if x != y),
+                                       min(len(left), len(right)))
+                        raise ValueError(f'LLVM and direct probe outputs differ at byte {offset}')
+                    if not left:
+                        break
+                    offset += len(left)
+            print(f'Passed: {probe} with both backends ({offset} identical output bytes)')
+        else:
+            exercise(model, objects)
+            print(f'Passed: {probe} with the application model')
 
     draw = work / 'draw'
     draw.mkdir()
@@ -111,8 +151,9 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         glue = NDK_ROOT / 'sources/android/native_app_glue'
         run(cc, '-O2', '-fPIC', '-DNDEBUG', '-I', glue, '-c',
             glue / 'android_native_app_glue.c', '-o', work / 'glue.o')
-        return [shared('librattle.so', code, *objects, work / 'glue.o', '-I', glue,
-                       PORT / 'activity.c', PORT / 'masks.c', '-ljnigraphics', '-lz')]
+        text = TEXT_FLAGS if native_text else []
+        return [shared('librattle.so', code, *support, work / 'glue.o', '-I', glue,
+                       PORT / 'activity.c', PORT / 'masks.c', *text, '-ljnigraphics', '-lz')]
 
     # Keep EGL out of the startup path of ordinary widget applications.
     return [shared('librattle.so', model, *objects),
@@ -156,13 +197,16 @@ def runtime_dex(work, resources):
     return data
 
 
-def package(work, libs, name, package_id, *, activity=False, llvm=False):
+def package(work, libs, name, package_id, *, activity=False, llvm=False, native_text=False):
     res, gen = work / 'resources.zip', work / 'gen'
     gen.mkdir()
     unsigned, aligned = work / 'unsigned.apk', work / 'aligned.apk'
     manifest = work / 'AndroidManifest.xml'
     template = PORT / ('NativeManifest.xml' if activity else manifest.name)
-    manifest.write_text(template.read_text().replace('@string/app_name', name.title()))
+    xml = template.read_text().replace('@string/app_name', name.title())
+    if native_text:
+        xml = xml.replace('android:minSdkVersion="26"', 'android:minSdkVersion="29"')
+    manifest.write_text(xml)
     resources = PORT / 'res'
     if activity:
         # The native host reads GLSL through AAssetManager, not generated R IDs.
@@ -179,6 +223,8 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False):
         if activity:
             notice = NDK_ROOT / 'sources/android/native_app_glue/NOTICE'
             archive.writestr(ZipInfo('assets/NOTICE.android_native_app_glue'), notice.read_bytes(), ZIP_DEFLATED)
+            if native_text:
+                archive.writestr(ZipInfo('assets/NOTICE.text'), (TEXT / 'NOTICE.text').read_bytes(), ZIP_DEFLATED)
         else:
             dex = runtime_dex(work, gen / 'org/oxura/rattle/R.java')
             archive.writestr(ZipInfo('classes.dex'), dex)
@@ -194,6 +240,8 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False):
             '-dname', 'CN=Rattle local debug', '-validity', '3650')
         (work / key.name).replace(key)
     suffix = '-native-llvm' if llvm else '-native' if activity else ''
+    if native_text:
+        suffix += '-text'
     apk = work / f'{name}{suffix}.apk'
     run(TOOLS / 'apksigner', 'sign', '--ks', key, '--ks-pass', 'pass:android',
         '--v4-signing-enabled', 'false', '--out', apk, aligned)
@@ -210,10 +258,13 @@ if __name__ == '__main__':
                         help='compile a trusted C source with the NDK and link it into the app (repeatable)')
     parser.add_argument('--probe', type=Path, help='also link a static Bionic test and run it under QEMU')
     parser.add_argument('--native', action='store_true', help='use NativeActivity for scene-only apps (no DEX)')
+    parser.add_argument('--native-text', action='store_true', help='use the optional API 29+ shaping stack with --native')
     parser.add_argument('--llvm', type=Path, help='experimental --native comparison with the patched rattle-arm64 translator')
     parser.add_argument('--optimize', action=argparse.BooleanOptionalAction, default=True,
                         help='run upstream MIR optimization before ARM64 emission (default: enabled)')
     args = parser.parse_args()
+    if args.native_text and not args.native:
+        parser.error('--native-text requires --native')
     if args.llvm:
         if not args.native or not args.optimize:
             parser.error('--llvm requires --native and uses Clang -O2; it cannot be combined with --no-optimize')
@@ -245,10 +296,13 @@ if __name__ == '__main__':
         with (OUT / '.lock').open('w') as lock, TemporaryDirectory(dir=OUT) as folder:
             fcntl.flock(lock, fcntl.LOCK_EX)
             stage = Path(folder)
+            if args.native_text and not (TEXT / 'NOTICE.text').is_file():
+                parser.error('run ./ports/android/setup-text.sh first')
             libs = native(stage, project, args.probe, args.optimize, [p.resolve() for p in args.c_source],
-                          activity=args.native, llvm=args.llvm)
+                          activity=args.native, llvm=args.llvm, native_text=args.native_text)
             prefix = 'org.oxura.rattle.scene.' if args.native else 'org.oxura.rattle.'
-            package(stage, libs, name, prefix + name, activity=args.native, llvm=bool(args.llvm))
+            package(stage, libs, name, prefix + name, activity=args.native, llvm=bool(args.llvm),
+                    native_text=args.native_text)
     except subprocess.CalledProcessError as error:
         sys.exit(f'Android build failed at {Path(error.cmd[0]).name} (exit {error.returncode})')
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:

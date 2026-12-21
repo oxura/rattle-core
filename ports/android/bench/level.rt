@@ -27,8 +27,8 @@ impl Application for App {
             ui.themed_page(1, t);
             ui.panel(1, ui.scaled(56), &Text(Style::Title, Center, t.ink, "Level"));
         }
-        let text = format!("{}%", self.level);
-        ui.panel(2, ui.scaled(64), &Text(Style::Amount, Center, t.ink, &text));
+        let text = ui::Text::<4>::number("", self.level, "%").unwrap();
+        ui.panel(2, ui.scaled(64), &Text(Style::Amount, Center, t.ink, text.as_str()));
         ui.slider(3, 1, t, "Level control", self.level, 100);
         if !matches!(ui.changed_control(), Some(1)) {
             ui.action_button(4, 2, t, Button::Primary, "Reset");

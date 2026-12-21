@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#define TIMED_CATALOG
 #include "probe.h"
 
 enum { ROWS = 15, PHONE = (100 << 16) | 327 };

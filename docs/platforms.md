@@ -108,7 +108,7 @@ adb shell am start -n org.oxura.rattle.scene.pocket/android.app.NativeActivity
 
 The [native host](../ports/android/src/native.rt) uses Android's `NativeActivity` and the NDK's `android_native_app_glue`. One looper owns the model, input, EGL surface and frame callbacks. It applies keyed changes, scrolls windowed lists and submits the same GPU commands as the default host. Tap or drag a slider, press Back to dismiss a sheet, or drag its handle down. Tab and the arrow keys move focus; Home, End and Page Up/Down scroll.
 
-The APK contains one ARM64 library and no application Java classes. This does **not** remove the Android framework or ART. The [renderer](../ports/android/src/display.rt) assembles short ASCII numbers, percentages and numbered labels from cached glyphs and prefix runs. A [JNI adapter](../ports/android/masks.c) obtains glyph coverage, fractional advances and vector drawables from Android. Unicode, complex text and labels that need truncation go through the complete platform layout. Shaders ship as assets.
+The APK contains one ARM64 library and no application Java classes. This does **not** remove the Android framework or ART. The [renderer](../ports/android/src/display.rt) assembles short ASCII numbers, percentages and numbered labels from cached glyphs and prefix runs. By default a [JNI adapter](../ports/android/masks.c) obtains glyph coverage, fractional advances and vector drawables from Android. Shaders ship as assets.
 
 The first buffer is submitted as soon as the window is ready. On a surface change, the renderer releases the window and its buffers but can keep an idle EGL context, shaders and atlas for the next surface. This trades some background memory for faster resume. A low-memory callback while detached, a lost context or a changed atlas width discards the cache.
 
@@ -121,6 +121,22 @@ For the [input and process-death check](../ports/android/tests/native.py), use a
 ./ports/android/apk.py --native ports/android/bench/catalog.rt
 python3 ports/android/tests/native.py emulator-5554
 ```
+
+### Optional native text
+
+For single-line scene labels on API 29+, try the [native text backend](../ports/android/text.c). Run the setup once with Bash, curl, CMake and Ninja on the Android build host. It downloads checksum-pinned sources and builds static ARM64 objects under `build/android/text`. APK builds remain offline.
+
+```sh
+./ports/android/setup-text.sh
+./ports/android/apk.py --native --native-text examples/pocket.rt
+adb install -r build/android/pocket-native-text.apk
+```
+
+This option raises the minimum SDK of **this APK** to 29 and increases its size. It does not change the package ID. Combine it with `--llvm` for a `-native-llvm-text.apk`. For device tests, build Level and Catalog with the same options and pass `--native-text` to `ports/android/tests/native.py`. The test also exercises the shaper in a temporary NativeActivity without calling Android's Java layout or the GPU. The NDK font matcher needs an initialized application process.
+
+[SheenBidi](https://github.com/Tehreer/SheenBidi) resolves script and visual runs. Android's NDK font matcher chooses installed fonts, [HarfBuzz](https://github.com/harfbuzz/harfbuzz) shapes the runs, and [FreeType](https://freetype.org/) rasterizes glyphs. The activity owns the glyph cache. A low-memory event releases it. The renderer reuses the existing alpha atlas, not a second GPU texture. This is not a rich text editor or a color emoji renderer. Android still handles icons, truncated or unsupported lines, color fonts and runs outside the native limits (1,024 UTF-8 bytes, 64 spans, 512 glyphs). The platform layout handles a whole line on fallback, not individual characters. Font metrics and hinting can differ from the default renderer.
+
+This variant is based in part on the work of the FreeType Team. Portions of this software are copyright © 2025 The FreeType Project (www.freetype.org). All rights reserved. The APK includes third-party notices in `assets/NOTICE.text`.
 
 ### Optional Android LLVM experiment
 
@@ -143,12 +159,15 @@ adb shell am start -n org.oxura.rattle.scene.pocket/android.app.NativeActivity
 
 Both builds use the same package ID, signing key and app data. Installing the LLVM APK **replaces** the direct build on the device. To exercise both input and restoration, build `ports/android/bench/level.rt` and `ports/android/bench/catalog.rt` with the same flags (omit the Pocket probe), then run `python3 ports/android/tests/native.py emulator-5554 --llvm`.
 
+With `--llvm --probe`, both the LLVM and the direct model must pass the probe under QEMU and produce identical standard output. Keep custom probes deterministic. The included probes compare event arguments, replies and returned frame or snapshot bytes, not private model memory. The catalog normalizes the variable elapsed time in its benchmark labels. This comparison covers only exercised inputs, not the Android host, GPU or all possible programs.
+
 This path translates the original MIR, not the direct emitter's optimized assembly. The Rattle linker checks the entry and foreign calls and supplies each import's actual C symbol. The patch adds an Android entry and target triple, drops Apple CPU tuning for Android and keeps the existing Darwin mode. NDK Clang uses `-O2`; `--no-optimize` is not supported here. The [Bionic adapter](../ports/android/llvm.c) supplies the page, wait and reporting operations used by this path. Translation diagnostics fail the build rather than selecting another backend. Neither backend is verified by AnTT. Do not assume support for arbitrary operating system services, identical allocator behavior or equivalent performance on a physical device.
 
 ### Rattle UI application model
 
 - Export `pub struct App` and implement `ui::Application`. `init` creates a fresh model. The model may own `Vec` and `String`; only messages must be `Copy`. The shared entry point installs a Rattle allocator backed by Android libc and drops the model when the activity is destroyed.
 - `view` describes the stable part of the current [screen](../sdk/ui/src/screen.rt). `body` optionally describes an independently refreshed section below it. Extract reusable pieces as `Component<Message>`. Key interactive controls by identity, not display order, with unique integers from 1 to 16777215. `accessory` follows a checkbox or secondary button. A `submit` button names a preceding field; Enter submits the same field.
+- For a frequently changing integer label use `ui::Text::<4>::number("", value, "%")`, as in [Level](../ports/android/bench/level.rt). It formats a `u32` without a heap allocation and returns `None` if the full label including both affixes exceeds the UTF-8 byte limit.
 - `page` must come first when using multiple screens. Changing its ID replaces the native controls. Keep navigation state in the application; `back` binds Android Back and a visible action to the same message. `focus` requests the keyboard on entry. `edit` seeds a live field on mount; keep changes in the model if drafts must survive navigation. `date` opens the system picker and returns a calendar date as `YYYYMMDD`.
 - `update` receives a typed `Event`. `Reply::RENDER` refreshes both sections. Use `Reply::BODY` only if the header and its bindings remain valid. `Reply::QUIET` skips rendering. Chain `.clear(field_key)` to clear a draft or `.save()` to request a durable write. The host skips decoding unchanged labels. This is explicit invalidation, not automatic dependency tracking.
 - `save` and `restore` handle Android instance state. Opt into private storage with `persistent()` and implement `store` to exclude transient state from the disk snapshot. Both formats use `Writer`, `Reader` and `VERSION`; validate fields before accepting a snapshot. The host serializes disk reads and writes on a worker, checks size and CRC, and replaces the previous file only after syncing the new one. Writes are asynchronous: killing the process before completion can lose the last edit. An unreadable or incompatible file blocks opening rather than being overwritten. This is not an encrypted database or a multi-process store.
@@ -223,7 +242,7 @@ On Android, add two tasks, mark one complete, hide completed tasks, type a draft
 
 The optional [benchmarks](../ports/android/bench) use Java Views, Kotlin Views and Kotlin Compose reference apps built with R8 and local debug signing. Neither Gradle nor the reference apps are dependencies of Rattle. Use Gradle 8.11, JDK 17, SDK platforms 35 and 36, and an unlocked disposable API 30 emulator in portrait with the default font scale. Set `ANDROID_SERIAL` to its adb serial.
 
-- **Level** compares four implementations of a 0–100 slider, percentage and Reset action. Start at 25%, move into the 70s and reset. To add NativeActivity as a fifth case, install [Level without DEX](#nativeactivity-without-application-dex) and pass `--native` to `measure.py`. This mode checks thumb pixels instead of accessibility nodes for the native app and requires the same 750×1500, 320 dpi light-mode emulator as the process-death check.
+- **Level** compares four implementations of a 0–100 slider, percentage and Reset action. Start at 25%, move into the 70s and reset. To add NativeActivity as a fifth case, install [Level without DEX](#nativeactivity-without-application-dex) and pass `--native` to `measure.py`. This mode locates the thumb, track and Reset button in RGBA8888 screenshots. Use portrait, light mode, default font scale and no overlays.
 - **Parcels** compares Rattle, Java Views and Compose. Each process builds 50,000 labels (`Parcel 1` through `Parcel 50000`). **Find 42** performs a fresh substring scan with 2,475 matches. The Java and Compose samples retain the first 512 for scrolling. Rattle indexes every result and fetches visible rows on demand. `scan_us` measures selection, not construction, dispatch, layout or presentation. `scroll_p95_ms` is the 95th percentile of observed presentation intervals during a swipe. These are different implementations of a task, not a comparison of equivalent compiler instructions.
 - Run `python3 ports/android/bench/measure.py emulator-5554 --index` separately to measure the Rattle catalog's **Build index**, **Find 42** and **Refine to 420** actions, including PSS before and after construction. The index is optional, discarded on recreation and never built by `--catalog`. Do not compare `lookup_us` with another app's full scan as a language speedup.
 
@@ -246,6 +265,8 @@ python3 "$bench/measure.py" "$ANDROID_SERIAL" --catalog --runs 3
 ```
 
 The runner rotates launch order, force-stops only these apps, checks slider and Reset results, and prints JSON samples and medians. `activity_ms` is `am start -W` TotalTime. `first_surface_ms` estimates time from a shell uptime sample to the first presented app buffer (10 ms clock granularity, includes launch overhead). PSS is a point-in-time sample after UI discovery. `move_present_ms` measures from a synthetic MOVE to the next SurfaceFlinger presentation of the app layer, not the first changed pixel or physical touch-to-photon latency. On an x86 emulator the Rattle library uses ARM translation while Kotlin runs under ART. Repeat on hardware before drawing conclusions about platform performance.
+
+For hardware runs, use a dedicated, unlocked ARM64 test phone with USB debugging, a fixed refresh rate and the same installed packages and `pulse.jar`. Run `python3 ports/android/bench/measure.py "$ANDROID_SERIAL" --native --require-arm64 --runs 5`. The runner reports device properties, rejects detected emulators, non-ARM64 ABIs and native bridges, and requires a unique SurfaceFlinger buffer stream with presentation timestamps. These checks are not hardware attestation. Some Android builds restrict shell input injection or do not expose layer timings. Do not compare runs across different devices or refresh rates.
 
 ## WebAssembly
 

@@ -11,8 +11,11 @@ extern uint64_t rattle_entry(uint8_t *, uint64_t, uint32_t, uint32_t);
 struct window { ANativeWindow *native; void *display, *context, *surface; };
 
 static void release(struct window *w) {
+    // EGL detaches and clears its borrowed handle. The JNI owner still
+    // owes the original reference acquired by ANativeWindow_fromSurface.
+    ANativeWindow *native = w->native;
     rattle_entry((uint8_t *)w, 12, 0, 0);
-    ANativeWindow_release(w->native);
+    ANativeWindow_release(native);
     free(w);
 }
 

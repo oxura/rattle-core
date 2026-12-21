@@ -2,15 +2,19 @@
 """Check a slider and a virtual list on the disposable API 30 benchmark AVD."""
 import argparse
 import re
+import secrets
 import struct
 import subprocess
+import sys
 import time
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from zipfile import ZipFile
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('serial')
 parser.add_argument('--llvm', action='store_true', help='install the LLVM variants instead')
+parser.add_argument('--native-text', action='store_true', help='install the API 29+ text variants')
 args = parser.parse_args()
 if not re.fullmatch(r'emulator-\d+', args.serial):
     parser.error('use a disposable emulator')
@@ -29,7 +33,8 @@ def launch(package):
 
 def start(name):
     package = 'org.oxura.rattle.scene.' + name
-    apk = output / (name + ('-native-llvm.apk' if args.llvm else '-native.apk'))
+    suffix = '-native-llvm' if args.llvm else '-native'
+    apk = output / (name + suffix + ('-text.apk' if args.native_text else '.apk'))
     with ZipFile(apk) as archive:
         if any(path.endswith('.dex') for path in archive.namelist()):
             raise AssertionError('unexpected DEX in NativeActivity package')
@@ -94,6 +99,33 @@ def list_position():
         raise AssertionError(('expected consecutive 56 dp parcel rows', lines))
     return lines
 
+
+if args.native_text:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import apk
+    with TemporaryDirectory() as scratch:
+        folder = Path(scratch)
+        apk.OUT = folder
+        name = 'text' + secrets.token_hex(6)
+        app = 'org.oxura.rattle.test.' + name
+        lib = folder / 'librattle.so'
+        apk.run(apk.TEXT_CC, '-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-shared',
+                '-Wl,-z,defs,-z,max-page-size=16384', f'-DTEST_TAG="{name}"', '-I', apk.PORT, '-I',
+                apk.NDK_ROOT / 'sources/android/native_app_glue', apk.PORT / 'tests/text.c',
+                *apk.TEXT_FLAGS, '-lz', '-landroid', '-llog', '-o', lib)
+        (folder / 'debug.p12').symlink_to(output / 'debug.p12')
+        apk.package(folder, [lib], name, app, activity=True, native_text=True)
+        apk.run(*adb, 'install', '--no-incremental', folder / f'{name}-native-text.apk')
+        try:
+            # The probe finishes before drawing a window. Wait for its
+            # unique completion record, not ActivityManager's first frame.
+            shell(f'am start -n {app}/android.app.NativeActivity')
+            result = shell(f'logcat -m 1 -v raw -s {name}:I')
+            if 'Passed: native shaping' not in result:
+                raise AssertionError(result)
+            print(result)
+        finally:
+            apk.run(*adb, 'uninstall', app)
 
 package = start('level')
 initial = level(False)

@@ -8,6 +8,49 @@ extern uint64_t rattle_entry(uint8_t *, uint64_t, uint32_t, uint32_t);
 enum { OPEN, PRESS, TOGGLE, SUBMIT, SAVE, CLOSE, CONFIG, STORE, CHANGE, DATE };
 static _Alignas(16) uint8_t session[81920];
 static uint32_t frame;
+#ifdef RATTLE_COMPARE
+// The wire result and any returned scratch bytes, never the live Session
+// (allocator addresses and backend-specific representations are private).
+static uint64_t trace_event(uint8_t *data, uint64_t op, uint32_t token, uint32_t value) {
+    uint64_t result = rattle_entry(data, op, token, value);
+    uint32_t n = result;
+    if (op == CONFIG || op == CLOSE || (op >= 10 && op <= 13)) n = 0;
+    if (n > 65536) __builtin_trap();
+    fwrite(&op, sizeof op, 1, stdout);
+    fwrite(&token, sizeof token, 1, stdout);
+    fwrite(&value, sizeof value, 1, stdout);
+#ifdef TIMED_CATALOG
+    // Normalize only a decimal duration at the end of a label. The rest
+    // of the frame (including tokens, label prefix and reply flags) matters.
+    if (op == PRESS && n) {
+        uint32_t flags = result >> 32;
+        fwrite(&flags, sizeof flags, 1, stdout);
+        for (unsigned i = 0; i < n;) {
+            if (n - i == 1 && !data[i]) { putchar(0); break; }
+            if (n - i < 11) __builtin_trap();
+            unsigned len = data[i+9] + 256 * data[i+10];
+            unsigned end = i + 11 + len;
+            if (end > n) __builtin_trap();
+            unsigned prefix = len;
+            if (len >= 6 && !memcmp(data+end-3, " us", 3)) {
+                unsigned j = end - 3;
+                while (j > i+11 && data[j-1] >= '0' && data[j-1] <= '9') --j;
+                if (j >= i+13 && j < end-3 && !memcmp(data+j-2, ": ", 2)) prefix = j - (i+11);
+            }
+            fwrite(data+i, 1, 9, stdout);
+            fwrite(&prefix, sizeof prefix, 1, stdout);
+            fwrite(data+i+11, 1, prefix, stdout);
+            i = end;
+        }
+        return result;
+    }
+#endif
+    fwrite(&result, sizeof result, 1, stdout);
+    fwrite(data, 1, n, stdout);
+    return result;
+}
+#define rattle_entry trace_event
+#endif
 static uint64_t send_event(int op, uint32_t token, uint32_t value) {
     uint64_t result = rattle_entry(session, op, token, value);
     frame = (uint32_t)result;
