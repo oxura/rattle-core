@@ -110,7 +110,7 @@ In Today, use **Projects** to create a project and **Search** to find tasks acro
 
 ### Android native calls
 
-Use `unsafe extern "C"` for direct, fixed-signature imports. The [scalar emitter](../ports/arm64/src/scalar.rt) reads the original compiler's crossing metadata. It supports up to eight signed or unsigned 8/16/32/64-bit integers, pointer-sized integers or raw pointers, returning one such value or `()`. It does not implement aggregates, slices, floating-point parameters, variadics, callbacks or unwinding across the boundary. This does not enable foreign calls in the standalone Linux or macOS builds.
+Use `unsafe extern "C"` for direct, fixed-signature imports. The [scalar emitter](../ports/arm64/src/scalar.rt) reads the original compiler's crossing metadata. It supports up to 16 arguments: signed or unsigned 8/16/32/64-bit integers, pointer-sized integers, raw pointers, `f32` and `f64`. Return one such value or `()`. The adapter assigns integer and floating-point registers independently and passes excess arguments on the stack. Aggregates, slices, variadics, callbacks and unwinding across the boundary are unsupported. This does not enable foreign calls in standalone Linux or macOS builds.
 
 The NDK linker resolves symbols, not C types. Match headers, lifetimes, alignment and ownership yourself. Only use trusted sources. The APK can call Bionic, Android, log and GLESv3 functions, or link additional C translation units with repeated `--c-source` options. See the [Rattle calls](../ports/android/tests/ffi.rt) and [C definitions](../ports/android/tests/foreign.c):
 
@@ -126,7 +126,7 @@ The optional probe links the app and its C sources against static Bionic under Q
 
 Use `Reply::RENDER` for structural changes. For presses, toggles and slider updates, `Reply::PATCH` calls `view` with the original message in `ui.changed_control()`. Emit the initiating key exactly once and only its dependent rows, keeping their keys and kinds. Omit page and overlay boundaries. Each emitted action gets a new token; unrelated rows retain their bindings and layout. A sheet patch cannot change its background. Rebuild the full scene to change grouped tabs or navigation. Don't mix scene commands with ordinary widgets or body-only updates. The full display list must fit in 64 KiB with up to 128 actions.
 
-Scene lists require **OpenGL ES 3.0**. A single `GLSurfaceView` supplies an EGL context and input, not a view per item. The [Android host](../ports/android/src/SceneGpu.java) prepares the visible rectangles, text masks, shaders and transitions. The [Rattle submission path](../ports/android/src/gpu.rt) configures vertex attributes, uploads the populated part of a direct buffer and issues instanced draws through GLESv3. Android shapes lines into a single-channel atlas. Text is tinted, including emoji. This is not Vulkan. The ordinary widget path does not create a scene GL context.
+Scene lists require **OpenGL ES 3.0**. A single `GLSurfaceView` owns the EGL context and surface. The [Android host](../ports/android/src/SceneGpu.java) prepares visible rectangles, text masks, shaders and transitions. The [Rattle renderer](../ports/android/src/gpu.rt) configures textures, vertex attributes, blending, page and blur passes, and issues instanced draws through GLESv3. Each 40-byte instance contains float geometry, pixel coordinates in the mask atlas, two packed colors and two effect parameters. Android shapes text on demand into a growing single-channel atlas. Text is tinted, including emoji. This is not Vulkan. The ordinary widget path does not create a scene GL context.
 
 Scenes request the highest supported same-resolution mode up to 120 Hz without lowering an already higher mode. Android controls the actual rate. Frames are requested on demand, not on a fixed timer. Sliders track the pointer from touch-down and restore the original value on cancellation or vertical scrolling. Treat changes as a preview; commit irreversible work separately.
 
@@ -163,14 +163,19 @@ On Android, add two tasks, mark one complete, hide completed tasks, type a draft
 
 ### Compare Android runtimes
 
-The optional [Level comparison](../ports/android/bench) has three apps with the same initial value, 0–100 slider, percentage, Reset action and instance-state restoration. The Kotlin Views and Compose apps use R8 release builds with local debug signing. They are **not** dependencies of Rattle or its APK builder. Use Gradle 8.11, JDK 17, SDK platforms 35 and 36, and an unlocked disposable API 30 emulator in portrait with the default font scale. Set `ANDROID_SERIAL` to its adb serial.
+The optional [benchmarks](../ports/android/bench) use Java Views, Kotlin Views and Kotlin Compose reference apps built with R8 and local debug signing. Neither Gradle nor the reference apps are dependencies of Rattle. Use Gradle 8.11, JDK 17, SDK platforms 35 and 36, and an unlocked disposable API 30 emulator in portrait with the default font scale. Set `ANDROID_SERIAL` to its adb serial.
+
+- **Level** compares all four implementations of a 0–100 slider, percentage and Reset action. Start at 25%, move into the 70s and reset.
+- **Parcels** compares Rattle, Java Views and Compose. Each process builds 50,000 strings (`Parcel 1` through `Parcel 50000`). **Find 42** performs a fresh substring scan, counts all 2,475 matches and retains the first 512 for scrolling. `scan_us` measures the scan and selection, not layout, string creation or the time to display a frame. `scroll_p95_ms` is the 95th percentile of observed presentation intervals during a swipe. The Rattle scene contains 512 passive rows, not 50,000 mounted controls.
 
 ```sh
 bench=ports/android/bench
 ./ports/android/apk.py "$bench/level.rt"
-gradle -p "$bench" :views:assembleRelease :compose:assembleRelease
+./ports/android/apk.py "$bench/catalog.rt"
+gradle -p "$bench" assembleRelease
 adb install -r build/android/level.apk
-for app in views compose; do
+adb install -r build/android/catalog.apk
+for app in javaViews views compose catalog catalogCompose; do
   adb install -r "$bench/$app/build/outputs/apk/release/$app-release.apk"
 done
 platform="$ANDROID_HOME/platforms/android-35/android.jar"
@@ -178,6 +183,7 @@ javac --release 11 -cp "$platform" -d build/android "$bench/Pulse.java"
 "$ANDROID_HOME/build-tools/36.0.0/d8" --min-api 26 --lib "$platform" --output build/android/pulse.jar build/android/Pulse.class
 adb push build/android/pulse.jar /data/local/tmp/pulse.jar
 python3 "$bench/measure.py" "$ANDROID_SERIAL" --runs 5
+python3 "$bench/measure.py" "$ANDROID_SERIAL" --catalog --runs 3
 ```
 
 The runner rotates launch order, force-stops only these apps, checks slider and Reset results, and prints JSON samples and medians. `activity_ms` is `am start -W` TotalTime. `first_surface_ms` estimates time from a shell uptime sample to the first presented app buffer (10 ms clock granularity, includes launch overhead). PSS is a point-in-time sample after UI discovery. `move_present_ms` measures from a synthetic MOVE to the next SurfaceFlinger presentation of the app layer, not the first changed pixel or physical touch-to-photon latency. On an x86 emulator the Rattle library uses ARM translation while Kotlin runs under ART. Repeat on hardware before drawing conclusions about platform performance.

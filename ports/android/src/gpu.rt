@@ -5,8 +5,12 @@
 const BUFFER: u32 = 0x8892; // GL_ARRAY_BUFFER
 const STREAM: u32 = 0x88e0; // GL_STREAM_DRAW
 const FLOAT: u32 = 0x1406;
+const BYTE: u32 = 0x1401;
+const SHORT: u32 = 0x1403;
 const STRIP: u32 = 5;
-const STRIDE: u32 = 5 * 16; // rect, UV bounds, two colors and effects
+const STRIDE: u32 = 40; // rect, atlas pixels, two ARGB colors, radius, softness
+const TEXTURE: u32 = 0x0de1;
+const BLEND: u32 = 0x0be2;
 
 unsafe extern "C" {
     fn glBindBuffer(target: u32, buffer: u32);
@@ -16,25 +20,71 @@ unsafe extern "C" {
     fn glVertexAttribDivisor(index: u32, divisor: u32);
     fn glBufferSubData(target: u32, offset: isize, size: isize, data: *const u8);
     fn glDrawArraysInstanced(mode: u32, first: i32, vertices: i32, instances: i32);
+    fn glUseProgram(program: u32);
+    fn glUniform2f(location: i32, x: f32, y: f32);
+    fn glUniform1f(location: i32, x: f32);
+    fn glBindTexture(target: u32, texture: u32);
+    fn glTexParameteri(target: u32, parameter: u32, value: i32);
+    fn glTexImage2D(target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32,
+                    format: u32, ty: u32, pixels: *const u8);
+    fn glEnable(cap: u32);
+    fn glDisable(cap: u32);
+    fn glDrawArrays(mode: u32, first: i32, count: i32);
 }
 
-/// A zero length initializes the VBO. Each later call uploads just the populated prefix.
-pub unsafe fn rattle_entry(data: *mut u8, bytes: u64, vbo: u32, capacity: u32) -> u64 {
-    if bytes > capacity as u64 || capacity == 0 || capacity % STRIDE != 0 || bytes % STRIDE as u64 != 0 {
-        return 0;
-    }
+unsafe fn attribute(i: u32, size: i32, ty: u32, offset: usize) {
     unsafe {
-        glBindBuffer(BUFFER, vbo);
-        if bytes == 0 {
-            glBufferData(BUFFER, capacity as isize, core::ptr::null(), STREAM);
-            for i in 0..5u32 {
-                glEnableVertexAttribArray(i);
-                glVertexAttribPointer(i, 4, FLOAT, 0, STRIDE as i32, core::ptr::without_provenance(i as usize * 16));
-                glVertexAttribDivisor(i, 1);
+        glEnableVertexAttribArray(i);
+        glVertexAttribPointer(i, size, ty, (ty == BYTE) as u8, STRIDE as i32, core::ptr::without_provenance(offset));
+        glVertexAttribDivisor(i, 1);
+    }
+}
+
+/// Only numeric GL handles cross this boundary. No borrowed pointer survives the call.
+pub unsafe fn rattle_entry(data: *mut u8, op: u64, object: u32, bytes: u32) -> u64 {
+    let p = data as *const u32;
+    if !p.is_aligned() { return 0; }
+    unsafe {
+        match op {
+            0 if bytes > 0 && bytes % STRIDE == 0 => {
+                glBindBuffer(BUFFER, object);
+                glBufferData(BUFFER, bytes as isize, core::ptr::null(), STREAM);
+                attribute(0, 4, FLOAT, 0);
+                attribute(1, 4, SHORT, 16);
+                attribute(2, 4, BYTE, 24);
+                attribute(3, 4, BYTE, 28);
+                attribute(4, 2, FLOAT, 32);
             }
-        } else {
-            glBufferSubData(BUFFER, 0, bytes as isize, data);
-            glDrawArraysInstanced(STRIP, 0, 4, (bytes / STRIDE as u64) as i32);
+            1 if bytes > 0 && bytes % STRIDE == 0 => {
+                glBindBuffer(BUFFER, object);
+                glBufferSubData(BUFFER, 0, bytes as isize, data);
+                glDrawArraysInstanced(STRIP, 0, 4, (bytes / STRIDE) as i32);
+            }
+            2 if bytes == 24 => {
+                glUseProgram(object);
+                glUniform2f(*p as i32, *p.add(1) as f32, *p.add(2) as f32);
+                glUniform1f(*p.add(3) as i32, f32::from_bits(*p.add(4)));
+                glBindTexture(TEXTURE, *p.add(5));
+                glEnable(BLEND);
+            }
+            3 if bytes == 16 => {
+                glDisable(BLEND);
+                glUseProgram(object);
+                glBindTexture(TEXTURE, *p);
+                glUniform2f(*p.add(1) as i32, f32::from_bits(*p.add(2)), f32::from_bits(*p.add(3)));
+                glDrawArrays(STRIP, 0, 4);
+            }
+            4 if bytes == 12 => {
+                glBindTexture(TEXTURE, object);
+                glTexParameteri(TEXTURE, 0x2801, 0x2601); // min/mag linear
+                glTexParameteri(TEXTURE, 0x2800, 0x2601);
+                glTexParameteri(TEXTURE, 0x2802, 0x812f); // clamp S/T to edge
+                glTexParameteri(TEXTURE, 0x2803, 0x812f);
+                let format = if *p == 0x8229 { 0x1903 } else { 0x1908 }; // R8 or RGBA8
+                glTexImage2D(TEXTURE, 0, *p as i32, *p.add(1) as i32, *p.add(2) as i32,
+                    0, format, BYTE, core::ptr::null());
+            }
+            _ => return 0,
         }
     }
     1

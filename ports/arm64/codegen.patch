@@ -136,9 +136,61 @@
  }
  
  fn index(depth: u64) -> usize {
-@@ -213,13 +219,14 @@
+@@ -87,6 +93,7 @@
+     loops: &[(usize, usize)],
+     incoming: &[(usize, usize)],
+     wide: bool,
++    spare_ip: bool,
+ ) -> u32 {
+     let mut order: Vec<(usize, usize)> = Vec::new();
+     for i in 0..slots.len() {
+@@ -115,9 +122,9 @@
+         if let Some(slot) = slots.get_mut(i) { *slot = s; }
+     }
+     order.sort_unstable_by_key(|v| v.0);
+-    let mut live = [0usize; 11];
+-    let mut occupied = [0usize; 11];
+-    let mut quality = [0usize; 11];
++    let mut live = [0usize; 12];
++    let mut occupied = [0usize; 12];
++    let mut quality = [0usize; 12];
+     let mut used = 0;
+     for &(start, i) in &order {
+         let Some(slot) = slots.get(i).copied() else { continue; };
+@@ -125,10 +132,10 @@
+         let value = slot.reads.wrapping_add(1).wrapping_mul(4096).checked_div(span).unwrap_or(0);
+         let mut low = value;
+         let mut best = None;
+-        for n in 0usize..11 {
+-            // X17 and X8 are free within a straight-line section. X6 and X7
+-            // are also free if the function never generates a wide operation.
+-            if n < 4 && (!slot.local || (wide && n >= 2)) { continue; }
++        for n in 0usize..12 {
++            // Only use IP0 within a basic block if the emitter doesn't
++            // need it for an indirect call, import or long branch.
++            if n < 5 && (!slot.local || (wide && (n == 2 || n == 3)) || (n == 4 && !spare_ip)) { continue; }
+             if let Some(&until) = live.get(n) {
+                 if until <= start {
+                     best = Some(n);
+@@ -156,10 +163,11 @@
+                         1 => X8,
+                         2 => X6,
+                         3 => X7,
+-                        _ => X19.wrapping_add((n as u32).wrapping_sub(4)),
++                        4 => X16,
++                        _ => X19.wrapping_add((n as u32).wrapping_sub(5)),
+                     };
+                 }
+-                used = used.max((n as u32).saturating_sub(3));
++                used = used.max((n as u32).saturating_sub(4));
+             }
+         }
+     }
+@@ -212,14 +220,17 @@
+             if let Some(flag) = split.get_mut(fix.word_idx.wrapping_add(1)) { *flag = true; }
          }
          let mut wide = false;
++        let mut spare_ip = self.short_branches;
          let mut block = entry;
 +        let mut far = 0;
          for (pc, &word) in self.words.iter().enumerate() {
@@ -148,11 +200,12 @@
              }
              if (word & 31) == X6 || (word & 31) == X7 { wide = true; }
 -            if let Some((depth, load, width)) = access(word, self.frame) {
++            if (word & 31) == X16 || word == blr(X16) || word == br(X16) { spare_ip = false; }
 +            if let Some((depth, load, width, extra)) = access(self, pc, word, &mut far) {
                  if depth & 7 != 0 {
                      // An unaligned store can overlap two adjacent lanes.
                      if let Some(owner) = slots.get(index(depth)).map(|s| s.owner) {
-@@ -236,7 +243,7 @@
+@@ -236,7 +247,7 @@
                      if depth & 7 != 0 || width != slot.width { slot.ineligible = true; }
                      if slot.first < block { slot.local = false; }
                      if load { slot.reads = slot.reads.wrapping_add(1); }
@@ -161,8 +214,12 @@
                  }
              }
          }
-@@ -256,15 +263,20 @@
-         let used = assign(&mut slots, &joined, &incoming, wide);
+@@ -253,18 +264,23 @@
+             joined.push((left, b));
+         }
+         if !joined.is_empty() { incoming.sort_unstable_by_key(|edge| edge.0); }
+-        let used = assign(&mut slots, &joined, &incoming, wide);
++        let used = assign(&mut slots, &joined, &incoming, wide, spare_ip);
          let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
          let mut out = Vec::with_capacity(self.words.len());
 +        far = 0;
@@ -185,6 +242,30 @@
                      if load {
                          out.push(mov_reg(rt, reg));
                      } else {
+--- a/rattle/compiler/backend/arm64/src/buf/copies.rt
++++ b/rattle/compiler/backend/arm64/src/buf/copies.rt
+@@ -1,7 +1,8 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
++// Modified by rattle-lsp contributors: drop overwritten immediate computations.
+ // Copy propagation inside straight-line stretches. Unknown encodings and
+-// branch targets end a stretch. Only a register-to-register MOV can be erased.
++// branch targets end a stretch.
+ mod doubles;
+ 
+ use super::{BranchKind, BranchPatch, CodeBuf};
+@@ -150,7 +151,10 @@
+                     }
+                     value.set = stamp;
+                     value.source = if copy { (*word >> 16) & 31 } else { XZR };
+-                    value.discardable = copy;
++                    // MOVZ and non-flag-setting ADD/SUB immediate have no
++                    // other effects. In particular never remove a load or SP write.
++                    value.discardable = copy || *word & 0xff80_0000 == 0xd280_0000
++                        || *word & 0x3f80_0000 == 0x1100_0000;
+                 }
+             }
+         }
 --- a/rattle/compiler/backend/arm64/src/emit.rt
 +++ b/rattle/compiler/backend/arm64/src/emit.rt
 @@ -1,6 +1,7 @@
@@ -236,7 +317,38 @@
                  }
                  Projection::Unaligned => {}
              }
-@@ -1707,15 +1712,9 @@
+@@ -1338,18 +1343,18 @@
+                                 self.b.sub_const(X11, FP, h.depth);
+                                 self.b.add_const(X10, X11, esz);
+                                 self.b.load_imm(X12, esz.wrapping_mul(count.wrapping_sub(1)));
+-                                // Byte-by-byte forward overlapping spread!
+-                                let lp = self.b.new_label();
+-                                let done = self.b.new_label();
+-                                self.b.bind(lp);
+-                                self.b.cbz(X12, done);
+-                                self.b.emit(ldr_uoff(Width::B8, X9, X11, 0));
+-                                self.b.emit(str_uoff(Width::B8, X9, X10, 0));
+-                                self.b.emit(add_imm(X11, X11, 1));
+-                                self.b.emit(add_imm(X10, X10, 1));
+-                                self.b.emit(sub_imm(X12, X12, 1));
+-                                self.b.b(lp);
+-                                self.b.bind(done);
++                                // The source grows as we write. Never read more than
++                                // the distance to the initialized prefix in one step.
++                                if esz >= 16 {
++                                    self.b.emit_memcpy_up(X10, X11, X12);
++                                } else {
++                                    let lp = self.b.new_label();
++                                    self.b.bind(lp);
++                                    self.b.emit(0x3840_1569); // LDRB W9, [X11], #1
++                                    self.b.emit(0x3800_1549); // STRB W9, [X10], #1
++                                    self.b.emit(sub_imm(X12, X12, 1));
++                                    self.b.cbnz(X12, lp);
++                                }
+                             }
+                         }
+                     }
+@@ -1709,15 +1714,9 @@
                      let mut i: u64 = 0;
                      while i < count {
                          self.load_lane(*mask_op, i, X9)?;
@@ -255,7 +367,7 @@
                          i = i.wrapping_add(1);
                      }
                      self.store_word(to, X0);
-@@ -2182,9 +2181,7 @@
+@@ -2184,9 +2183,7 @@
              }
              Mask::SetBits(op) => {
                  self.load_word(op, X0);

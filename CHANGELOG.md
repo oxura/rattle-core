@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Support mixed floating-point and integer Android imports with up to 16 arguments. Use ARM64 vector copies when initializing arrays of large elements.
+- Pack scene instances into 40 bytes and grow the text atlas on demand. The optional Android benchmarks now include Java Views and a searchable parcel catalog.
+
 - Add direct ARM64 scalar C imports to the Android build and move instanced GLES submission to Rattle. Run `./ports/arm64/setup.sh` to rebuild the cross-linker before building apps.
 - Replace `Reply::TILE` and `changed_tile()` with `Reply::PATCH` and `changed_control()` for keyed scene updates, including sliders and sheets. Scenes can request 90 or 120 Hz on supported displays. Add an optional [Android comparison](docs/platforms.md#compare-android-runtimes).
 

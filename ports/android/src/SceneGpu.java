@@ -18,21 +18,21 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.FloatBuffer;
 import java.util.HashMap;
 import static android.opengl.GLES30.*;
 import static org.oxura.rattle.SceneFrame.*;
 
 /** GL-thread only. No Android widget or Canvas is used for scene composition. */
 final class SceneGpu {
-    private static final int STRIDE = 20 * 4, BATCH = 128;
+    private static final int STRIDE = 40, BATCH = 128;
+    private static final int INIT = 0, DRAW = 1, PAGE_PASS = 2, FILTER = 3, TEXTURE = 4;
+    private static final int[] SIZES = {30, 18, 14, 16, 40, 12};
     private final Context context;
     private final float dp;
     private final int ink, muted, accent, background, gutter;
-    private static native void submit(ByteBuffer data, int bytes, int vbo);
+    private static native void submit(ByteBuffer data, int op, int object, int bytes);
     private final ByteBuffer batch = ByteBuffer.allocateDirect(BATCH * STRIDE).order(ByteOrder.nativeOrder());
-    private final FloatBuffer instances = batch.asFloatBuffer();
-    private int width, height, program, viewport, shift, vbo, atlas, atlasWidth, atlasHeight;
+    private int width, height, program, viewport, shift, vbo, atlas, atlasWidth, atlasHeight, atlasLimit;
     private int blur, step, fbo, lowWidth, lowHeight;
     private final int[] layers = new int[2];
     private static final int[] ICONS = {
@@ -41,11 +41,11 @@ final class SceneGpu {
         R.drawable.ic_arrow_back_ios_new, R.drawable.ic_chevron_right
     };
     private final Mask[] icons = new Mask[ICONS.length];
-    private final TextPaint[] fonts = new TextPaint[6];
+    private final TextPaint[] fonts = new TextPaint[SIZES.length];
     private final HashMap<String, Mask>[] cache;
     private int nextX, nextY, line;
     private Bitmap scratch;
-    private final Canvas canvas = new Canvas();
+    private Canvas canvas;
     private ByteBuffer pixels;
     private SceneFrame last;
     private int lastScroll, lastPull, exitScroll, exitPull;
@@ -63,16 +63,21 @@ final class SceneGpu {
         accent = context.getColor(R.color.accent);
         background = context.getColor(R.color.background);
         cache = new HashMap[fonts.length];
-        int[] sizes = {30, 18, 14, 16, 40, 12};
-        for (int i = 0; i < fonts.length; i++) {
-            cache[i] = new HashMap<>();
-            TextPaint font = fonts[i] = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
-            font.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sizes[i],
-                context.getResources().getDisplayMetrics()));
-            font.setColor(Color.WHITE);
-            if (i != 2) font.setTypeface(Typeface.create("sans-serif-medium", 0));
-            if (i == 4) font.setLetterSpacing(-.035f);
-        }
+    }
+
+    private float sp(int size) {
+        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, size, context.getResources().getDisplayMetrics());
+    }
+
+    private TextPaint font(int i) {
+        if (fonts[i] != null) return fonts[i];
+        cache[i] = new HashMap<>();
+        TextPaint font = fonts[i] = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
+        font.setTextSize(sp(SIZES[i]));
+        font.setColor(Color.WHITE);
+        if (i != 2) font.setTypeface(Typeface.create("sans-serif-medium", 0));
+        if (i == 4) font.setLetterSpacing(-.035f);
+        return font;
     }
 
     private int shader(int type, int resource) {
@@ -103,14 +108,16 @@ final class SceneGpu {
         return id;
     }
 
+    // Pass commands and instance data use the same scratch. Flush before
+    // changing the source texture or switching passes.
+    private void send(int op, int object) {
+        submit(batch, op, object, batch.position());
+        batch.clear();
+    }
+
     private void texture(int name, int format, int w, int h) {
-        glBindTexture(GL_TEXTURE_2D, name);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glTexImage2D(GL_TEXTURE_2D, 0, format, w, h, 0, format == GL_R8 ? GL_RED : GL_RGBA,
-            GL_UNSIGNED_BYTE, null);
+        batch.putInt(format).putInt(w).putInt(h);
+        send(TEXTURE, name);
     }
 
     void create() {
@@ -120,7 +127,7 @@ final class SceneGpu {
         int[] id = new int[1];
         glGenBuffers(1, id, 0);
         vbo = id[0];
-        submit(batch, 0, vbo);
+        submit(batch, INIT, vbo, batch.capacity());
         glGenTextures(1, id, 0);
         atlas = id[0];
         glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -137,13 +144,14 @@ final class SceneGpu {
         int[] limit = new int[1];
         glGetIntegerv(GL_MAX_TEXTURE_SIZE, limit, 0);
         atlasWidth = Math.min(limit[0], Math.max(512, (w - 2 * gutter + 67) & ~63));
-        atlasHeight = Math.min(limit[0], Math.max(512, Math.round(fonts[0].getTextSize() * 8)));
+        atlasLimit = Math.min(limit[0], Math.max(512, Math.round(sp(30) * 8)));
+        atlasHeight = Math.min(atlasLimit, Math.max(128, Math.round(sp(40) * 2)));
         texture(atlas, GL_R8, atlasWidth, atlasHeight);
         clearAtlas();
     }
 
     private void clearAtlas() {
-        for (HashMap<String, Mask> map : cache) map.clear();
+        for (HashMap<String, Mask> map : cache) if (map != null) map.clear();
         java.util.Arrays.fill(icons, null);
         nextX = nextY = line = 0;
     }
@@ -155,14 +163,14 @@ final class SceneGpu {
     // Android shapes a complete line (including fallback fonts and bidi). The GPU
     // receives only its coverage, not a screenshot or a software-rendered row.
     private Mask mask(String text, int style, int available) {
+        TextPaint font = font(style);
         Mask mask = cache[style].get(text);
         if (mask != null && mask.available == available) return mask;
-        TextPaint font = fonts[style];
         int w = Math.min(Math.min(available, atlasWidth - 4), (int)Math.ceil(font.measureText(text)) + 2);
         StaticLayout layout = StaticLayout.Builder.obtain(text, 0, text.length(), font, w)
             .setAlignment(Layout.Alignment.ALIGN_NORMAL).setIncludePad(false).setMaxLines(1)
             .setEllipsize(TextUtils.TruncateAt.END).build();
-        int h = Math.min(layout.getHeight(), atlasHeight - 2);
+        int h = Math.min(layout.getHeight(), atlasLimit - 2);
         mask = upload(w, h, layout, null);
         mask.available = available;
         cache[style].put(text, mask);
@@ -182,7 +190,15 @@ final class SceneGpu {
     private Mask upload(int w, int h, StaticLayout layout, Drawable vector) {
         int stride = (w + 5) & ~3, rows = h + 2;
         if (nextX + stride > atlasWidth) { nextY += line; line = nextX = 0; }
-        if (nextY + rows > atlasHeight) { flush(); clearAtlas(); }
+        if (nextY + rows > atlasHeight) {
+            flush();
+            if (atlasHeight < atlasLimit) {
+                atlasHeight = Math.min(atlasLimit, Math.max(rows, atlasHeight * 2));
+                texture(atlas, GL_R8, atlasWidth, atlasHeight);
+            }
+            clearAtlas();
+        }
+        if (canvas == null) canvas = new Canvas();
         if (pixels == null || pixels.capacity() < stride * rows) {
             pixels = ByteBuffer.allocateDirect(stride * rows);
             scratch = Bitmap.createBitmap(stride, rows, Bitmap.Config.ALPHA_8);
@@ -205,32 +221,20 @@ final class SceneGpu {
     }
 
     private void flush() {
-        if (instances.position() == 0) return;
-        submit(batch, instances.position() * Float.BYTES, vbo);
-        instances.clear();
-    }
-
-    private void color(int argb) {
-        instances.put(Color.red(argb)/255f).put(Color.green(argb)/255f)
-            .put(Color.blue(argb)/255f).put(Color.alpha(argb)/255f);
+        if (batch.position() != 0) send(DRAW, vbo);
     }
 
     private void quad(float x, float y, float w, float h, int a, int b, float radius, float softness, Mask m) {
-        if (!instances.hasRemaining()) flush();
-        instances.put(x).put(y).put(w).put(h);
-        if (m == null) instances.put(0).put(0).put(0).put(0);
-        else instances.put((float)m.x/atlasWidth).put((float)m.y/atlasHeight)
-                      .put((float)m.width/atlasWidth).put((float)m.height/atlasHeight);
-        color(a); color(b);
-        instances.put(radius).put(softness).put(m == null ? 0 : 1).put(0);
+        if (!batch.hasRemaining()) flush();
+        batch.putFloat(x).putFloat(y).putFloat(w).putFloat(h);
+        if (m == null) batch.putLong(0);
+        else batch.putShort((short)m.x).putShort((short)m.y).putShort((short)m.width).putShort((short)m.height);
+        batch.putInt(a).putInt(b).putFloat(radius).putFloat(softness);
     }
 
     private void page(SceneFrame frame, int scroll, int focus, int pressed, float scale, float offset, int drag) {
-        glUseProgram(program);
-        glUniform2f(viewport, width, height);
-        glUniform1f(shift, offset);
-        glBindTexture(GL_TEXTURE_2D, atlas);
-        glEnable(GL_BLEND);
+        batch.putInt(viewport).putInt(width).putInt(height).putInt(shift).putFloat(offset).putInt(atlas);
+        send(PAGE_PASS, program);
         int bg = frame.background == 0 ? background : frame.background;
         int origin = frame.origin(height) + drag, view = frame.viewport(height);
         if (frame.below != null) {
@@ -312,11 +316,8 @@ final class SceneGpu {
     }
 
     private void filter(int layer, float x, float y) {
-        glDisable(GL_BLEND);
-        glUseProgram(blur);
-        glBindTexture(GL_TEXTURE_2D, layers[layer]);
-        glUniform2f(step, x, y);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        batch.putInt(layers[layer]).putInt(step).putFloat(x).putFloat(y);
+        send(FILTER, blur);
     }
 
     private void capture() {

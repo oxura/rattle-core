@@ -6,6 +6,10 @@ use ui::{Application, Event, Reader, Reply, Screen, Writer};
 unsafe extern "C" {
     fn seven(p: *mut u8, b: i8, c: u16, d: i32, e: u64, f: usize, g: u64) -> *mut u8;
     fn eight(a: u32, b: u64, c: i32, d: u64, e: u32, f: u64, g: i64, h: u64) -> u64;
+    fn mix(a: f32, b: u64, c: f64, d: i32, e: f32, f: u32, g: f64, h: i64, i: f32,
+           j: f64, k: f32, l: f32, m: f64, n: f32, o: i64, p: i64) -> f64;
+    fn last(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, p: *mut u8) -> u64;
+    fn scale(factor: f32, value: f32) -> f32;
 }
 
 pub struct App { bits: u64, pointer_ok: bool, selected: [u8; 64] }
@@ -17,7 +21,11 @@ impl Application for App {
         let mut byte = 0u8;
         let p = &mut byte as *mut u8;
         let result = unsafe { seven(p, -5, 60000, -123456, 0x100000001, 9, 0x200000003) };
-        let pointer_ok = p == result && byte == 42;
+        let spill = unsafe { last(1, 2, 3, 4, 5, 6, 7, 8, p) };
+        let wide = unsafe { mix(0.5, 0x100000001, -0.25, -4, 5.5, 6, 7.25, -8, 9.5,
+                                10.25, 11.5, 12.5, -13.25, 14.5, 15, -16) };
+        let small = unsafe { scale(0.5, -4.5) };
+        let pointer_ok = p == result && byte == 42 && spill == 0x10000002a && wide == 19.75 && small == -2.25;
         let bits = unsafe { eight(1, 2, -3, 4, 5, 6, -0x100000002, 0x80000000000000a5) };
         // A live value with both the bottom and the top lane set.
         let mask = Mask::<i8, 64>::from_bitmask(bits);

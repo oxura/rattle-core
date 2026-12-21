@@ -99,7 +99,15 @@ impl Rect {
         }
     }
 
+    // Keep the stack and both dispatch paths out of each widget call site.
+    #[inline(never)]
     fn draw<M: Copy>(&self, ui: &mut Screen<M>, root: &Element) {
+        // Simple rows don't need a traversal stack.
+        if !matches!(root, Element::Surface(..) | Element::Inset(..) | Element::Row(..)
+            | Element::Column(..) | Element::Stack(..)) {
+            self.leaf(ui, root);
+            return;
+        }
         let mut path = [Cursor::new(*self, root); 17];
         let mut depth = 0;
         loop {
@@ -130,6 +138,7 @@ impl Rect {
         }
     }
 
+    #[inline(never)]
     fn leaf<M: Copy>(&self, ui: &mut Screen<M>, element: &Element) {
         if self.w == 0 || self.h == 0 { return; }
         match element {

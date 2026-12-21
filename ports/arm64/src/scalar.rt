@@ -10,7 +10,7 @@ use codegen::Unit;
 use foreign::{Crossing, Role};
 use layout::{ItemMap, Types};
 use limits::CompilationConfig;
-use mir::{Declaration, Entry, IntTy, PackedFunction, Ty};
+use mir::{Declaration, Entry, Format, IntTy, PackedFunction, Ty};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -96,8 +96,17 @@ fn word(ty: Ty) -> bool {
                 IntTy::I32 | IntTy::U32 | IntTy::I64 | IntTy::U64))
 }
 
-// Rattle passes six integer registers, then eight-byte stack slots. AAPCS64
-// has eight registers. A tail branch leaves LR and the callee-saved set intact.
+fn float(ty: Ty) -> Option<(&'static str, &'static str)> {
+    match ty {
+        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => Some(("s", "w")),
+        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => Some(("d", "x")),
+        _ => None,
+    }
+}
+
+// Rattle uses six GPRs, then eight-byte slots. AAPCS64 counts GPRs and
+// FP registers independently. Consume sources left to right: a destination
+// register or outgoing stack slot can only overwrite an already-read input.
 #[partial]
 fn import(out: &mut String, id: u64, crossing: &Crossing) -> Result<(), String> {
     let name = crossing.name().as_str();
@@ -112,14 +121,45 @@ fn import(out: &mut String, id: u64, crossing: &Crossing) -> Result<(), String> 
     let header = crossing.header().get();
     let count = header.parameters.len();
     if !matches!(crossing.role(), Role::Import) || header.generics.parameter_count != 0
-        || count > 8 || !header.parameters.clone().enumerate().all(|(i, ty)| !crossing.is_slice(i) && word(ty))
-        || !(header.result == Ty::Unit || word(header.result)) {
-        return Err(format!("scalar: unsupported C ABI for `{name}`; expected up to eight integer/pointer arguments and an integer, pointer or unit result"));
+        || count > 16 || !header.parameters.clone().enumerate().all(|(i, ty)|
+            !crossing.is_slice(i) && (word(ty) || float(ty).is_some()))
+        || !(header.result == Ty::Unit || word(header.result) || float(header.result).is_some()) {
+        return Err(format!("scalar: unsupported C ABI for `{name}`; expected up to 16 scalar arguments and a scalar or unit result"));
     }
-    write!(out, ".Lc{id}:\n").map_err(|_| String::from("scalar: cannot write C adapter"))?;
-    if count == 7 { out.push_str("    ldr x6, [sp]\n"); }
-    if count == 8 { out.push_str("    ldp x6, x7, [sp]\n"); }
-    write!(out, "    b {symbol}\n").map_err(|_| String::from("scalar: cannot write C branch"))
+    let error = |_| String::from("scalar: cannot write C adapter");
+    write!(out, ".Lc{id}:\n").map_err(error)?;
+    let result = float(header.result);
+    let mut frame = 0usize;
+    if result.is_some() {
+        // A floating result needs a return trampoline. Leave room for
+        // up to eight spilled arguments below the saved FP/LR pair.
+        frame = 16 + ((count.saturating_sub(8) + 1) / 2) * 16;
+        write!(out, "    sub sp, sp, #{frame}\n    stp x29, x30, [sp, #{}]\n", frame - 16).map_err(error)?;
+    }
+    let (mut gp, mut fp, mut spill) = (0usize, 0usize, 0usize);
+    for (i, ty) in header.parameters.clone().enumerate() {
+        let format = float(ty);
+        let offset = frame + i.saturating_sub(6) * 8;
+        let reg = if format.is_some() { fp } else { gp };
+        if reg >= 8 {
+            write!(out, "    ldr x9, [sp, #{offset}]\n    str x9, [sp, #{spill}]\n").map_err(error)?;
+            spill += 8;
+        } else if let Some((v, x)) = format {
+            if i < 6 { write!(out, "    fmov {v}{fp}, {x}{i}\n").map_err(error)?; }
+            else { write!(out, "    ldr {v}{fp}, [sp, #{offset}]\n").map_err(error)?; }
+            fp += 1;
+        } else {
+            if i >= 6 { write!(out, "    ldr x{gp}, [sp, #{offset}]\n").map_err(error)?; }
+            else if i != gp { write!(out, "    mov x{gp}, x{i}\n").map_err(error)?; }
+            gp += 1;
+        }
+    }
+    if let Some((v, x)) = result {
+        write!(out, "    bl {symbol}\n    fmov {x}0, {v}0\n    ldp x29, x30, [sp, #{}]\n    add sp, sp, #{frame}\n    ret\n", frame - 16).map_err(error)?;
+    } else {
+        write!(out, "    b {symbol}\n").map_err(error)?;
+    }
+    Ok(())
 }
 
 #[partial]

@@ -1,10 +1,2 @@
 // SPDX-License-Identifier: Apache-2.0
-apply plugin: 'org.jetbrains.kotlin.plugin.compose'
-android {
-    defaultConfig { applicationId 'org.oxura.bench.compose' }
-    buildFeatures { compose = true }
-}
-dependencies {
-    implementation 'androidx.activity:activity-compose:1.9.3'
-    implementation 'androidx.compose.material:material:1.7.6'
-}
+android.defaultConfig.applicationId 'org.oxura.bench.compose'

@@ -174,6 +174,7 @@ final class SceneFrame {
                     || item.columns != 1 || previous.rows[index].columns != 1 || kind == NAV)
                     throw new IllegalStateException("Patch changed item identity");
                 resize |= updated[index].height != item.height;
+                item.reuse(updated[index]);
                 updated[index] = item;
             } else {
                 if (index >= 0) throw new IllegalStateException("Duplicate scene key " + item.key);

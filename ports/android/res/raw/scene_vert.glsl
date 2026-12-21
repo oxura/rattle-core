@@ -5,7 +5,8 @@ layout(location = 0) in vec4 rect;
 layout(location = 1) in vec4 uv;
 layout(location = 2) in vec4 startColor;
 layout(location = 3) in vec4 endColor;
-layout(location = 4) in vec4 params;
+layout(location = 4) in vec2 params;
+uniform sampler2D atlas;
 uniform vec2 viewport;
 uniform float shift;
 out vec2 local;
@@ -21,8 +22,9 @@ void main() {
     vec2 point = rect.xy + local + vec2(shift, 0.0);
     gl_Position = vec4(point / viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
     extent = rect.zw;
-    texel = uv.xy + uv.zw * corner;
-    firstColor = startColor;
-    lastColor = endColor;
-    effect = params;
+    texel = (uv.xy + uv.zw * corner) / vec2(textureSize(atlas, 0));
+    // Little-endian ARGB words arrive as normalized BGRA bytes.
+    firstColor = startColor.bgra;
+    lastColor = endColor.bgra;
+    effect = vec4(params, uv.z, 0.0);
 }

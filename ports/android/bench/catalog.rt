@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use ui::scene::{Element::Label, Style};
+use ui::controls::Button;
+
+unsafe extern "C" {
+    fn clock_gettime(clock: i32, time: *mut i64) -> i32;
+}
+
+fn now() -> i64 {
+    let mut ts = [0i64; 2];
+    // CLOCK_MONOTONIC, arm64 Bionic timespec.
+    if unsafe { clock_gettime(1, ts.as_mut_ptr()) } != 0 { return -1; }
+    ts[0] * 1000000000 + ts[1]
+}
+
+pub struct App {
+    labels: Vec<String>,
+    filtered: bool,
+}
+
+impl Application for App {
+    type Message = u8;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn init() -> Self {
+        let mut labels = Vec::with_capacity(50000);
+        for i in 1..=50000u32 { labels.push(format!("Parcel {i}")); }
+        Self { labels, filtered: false }
+    }
+    fn update(&mut self, event: Event<u8>) -> Reply {
+        if let Event::Press(1) = event {
+            self.filtered = !self.filtered;
+            Reply::RENDER
+        } else { Reply::QUIET }
+    }
+    fn view(&self, ui: &mut Screen<u8>) {
+        let start = now();
+        let mut rows = Vec::with_capacity(512);
+        let mut count = 0u32;
+        for (i, label) in self.labels.iter().enumerate() {
+            if self.filtered && !label.as_str().contains("42") { continue; }
+            if count < 512 { rows.push(i); }
+            count += 1;
+        }
+        let end = now();
+        let micros = if start < 0 || end < start { -1 } else { (end - start) / 1000 };
+        let theme = ui.theme();
+        ui.themed_page(1, theme);
+        let title = format!("{count} parcels");
+        let elapsed = format!("Scan: {micros} us");
+        ui.panel(1, ui.scaled(56), &Label(Style::Title, &title));
+        ui.panel(60000, ui.scaled(32), &Label(Style::Note, &elapsed));
+        ui.action_button(2, 1, theme, Button::Primary, if self.filtered { "Show all" } else { "Find 42" });
+        for &i in &rows {
+            ui.panel(i as u32 + 3, ui.scaled(56), &Label(Style::Body, &self.labels[i]));
+        }
+    }
+    fn save(&self, out: &mut Writer) { out.byte(self.filtered as u8); }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let filtered = input.byte()?;
+        if filtered > 1 { return None; }
+        let mut app = Self::init();
+        app.filtered = filtered == 1;
+        Some(app)
+    }
+}

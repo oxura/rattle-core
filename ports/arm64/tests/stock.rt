@@ -3,6 +3,21 @@
 use inventory::{Stock, try_post};
 
 fn main() -> u8 {
+    // A repeat can read the previous element in 16-byte chunks only
+    // when the initial element already contains that many bytes.
+    let pattern = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+    let narrow = [[1u8, 2, 3]; 23];
+    let exact = [[0x0123456789abcdefu64, 0xfedcba9876543210]; 17];
+    let odd = [pattern; 11];
+    for i in 0..23 {
+        if narrow[i][i % 3] != (i % 3) as u8 + 1 { return 4; }
+    }
+    for i in 0..17 {
+        if exact[i][0] != 0x0123456789abcdef || exact[i][1] != 0xfedcba9876543210 { return 5; }
+    }
+    for i in 0..11 {
+        for j in 0..17 { if odd[i][j] != j as u8 + 1 { return 6; } }
+    }
     let stock = Stock { free: 4, held: 8, sent: 10 };
     let after = try_post(stock, 3);
     if after.free != 4 || after.held != 5 || after.sent != 13 { return 1; }

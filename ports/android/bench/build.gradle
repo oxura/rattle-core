@@ -11,7 +11,9 @@ buildscript {
 subprojects {
     repositories { google(); mavenCentral() }
     apply plugin: 'com.android.application'
-    apply plugin: 'org.jetbrains.kotlin.android'
+    if (name == 'views' || name == 'compose' || name == 'catalogCompose') {
+        apply plugin: 'org.jetbrains.kotlin.android'
+    }
     android {
         namespace 'org.oxura.bench'
         compileSdk 35
@@ -24,11 +26,21 @@ subprojects {
             targetSdk 35
         }
         sourceSets.main.manifest.srcFile rootProject.file('AndroidManifest.xml')
+        defaultConfig.manifestPlaceholders = [title: project.name.startsWith('catalog') ? 'Parcels' : 'Level']
         buildTypes.release {
             signingConfig signingConfigs.debug
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
         }
+    }
+}
+
+configure([project(':compose'), project(':catalogCompose')]) {
+    apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+    android.buildFeatures.compose = true
+    dependencies {
+        implementation 'androidx.activity:activity-compose:1.9.3'
+        implementation 'androidx.compose.material:material:1.7.6'
     }
 }

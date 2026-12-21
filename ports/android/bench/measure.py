@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare the three Level apps on an unlocked disposable API 30 emulator."""
+"""Compare the Level apps and parcel catalogs on a disposable API 30 emulator."""
 import argparse
 import json
 import re
@@ -10,8 +10,16 @@ import xml.etree.ElementTree as ET
 
 APPS = (
     'org.oxura.rattle.level/org.oxura.rattle.RattleActivity',
+    'org.oxura.bench.javaviews/org.oxura.bench.Level',
     'org.oxura.bench.views/org.oxura.bench.Level',
     'org.oxura.bench.compose/org.oxura.bench.Level',
+)
+
+
+CATALOGS = (
+    'org.oxura.rattle.catalog/org.oxura.rattle.RattleActivity',
+    'org.oxura.bench.catalog/org.oxura.bench.Level',
+    'org.oxura.bench.catalogcompose/org.oxura.bench.Level',
 )
 
 
@@ -44,12 +52,31 @@ def measure(component):
         raise RuntimeError(out)
     start = float(out.split()[0])
     nodes = controls()
-    if '25%' not in nodes or 'Reset' not in nodes:
-        raise RuntimeError(nodes)
-    prefix = ('SurfaceView - ' if component == APPS[0] else '') + component + '#'
+    prefix = ('SurfaceView - ' if component.startswith('org.oxura.rattle.') else '') + component + '#'
     layer, = [s for s in shell('dumpsys SurfaceFlinger --list').splitlines() if s.startswith(prefix)]
     period, initial = timings(layer)
     pss = int(re.search(r'TOTAL PSS:\s+(\d+)', shell(f'dumpsys meminfo {pkg}'))[1])
+    if component in CATALOGS:
+        if '50000 parcels' not in nodes or 'Parcel 1' not in nodes:
+            raise RuntimeError(nodes)
+        left, top, right, bottom = nodes['Find 42']
+        shell(f'input tap {(left + right) // 2} {(top + bottom) // 2}')
+        result = controls()
+        if not {'2475 parcels', 'Show all', 'Parcel 42', 'Parcel 142'} <= result.keys():
+            raise RuntimeError(result)
+        micros, = [int(s.split()[1]) for s in result if re.fullmatch(r'Scan: \d+ us', s)]
+        swipe = (left + right) // 2
+        height = int(re.findall(r'\d+x(\d+)', shell('wm size'))[-1])
+        shell(f'dumpsys SurfaceFlinger --latency-clear; input swipe {swipe} {height * 4 // 5} '
+              f'{swipe} {height // 5} 900')
+        _, presented = timings(layer)
+        intervals = [(b - a) / 1e6 for a, b in zip(presented, presented[1:])]
+        if len(intervals) < 2 or 'Parcel 42' in controls():
+            raise RuntimeError(f'{pkg}: list did not scroll')
+        return dict(period_ns=period, pss_kib=pss, scan_us=micros, intervals=len(intervals),
+                    scroll_p95_ms=round(statistics.quantiles(intervals, n=20, method='inclusive')[18], 2))
+    if '25%' not in nodes or 'Reset' not in nodes:
+        raise RuntimeError(nodes)
     left, top, right, bottom = nodes['Level control']
     x = (right - left) * 27 // 100
     stamps = shell('CLASSPATH=/data/local/tmp/pulse.jar app_process /system/bin Pulse '
@@ -72,13 +99,15 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('serial')
     parser.add_argument('--runs', type=int, default=5)
+    parser.add_argument('--catalog', action='store_true', help='filter 50,000 labels and scroll the first 512 hits')
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('--runs must be positive')
-    samples = {app: [] for app in APPS}
+    apps = CATALOGS if args.catalog else APPS
+    samples = {app: [] for app in apps}
     for i in range(args.runs):
-        for j in range(len(APPS)):
-            app = APPS[(i + j) % len(APPS)]
+        for j in range(len(apps)):
+            app = apps[(i + j) % len(apps)]
             sample = measure(app)
             samples[app].append(sample)
             print(json.dumps({'run': i + 1, 'activity': app, **sample}), flush=True)

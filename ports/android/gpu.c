@@ -5,12 +5,12 @@
 extern uint64_t rattle_gpu(uint8_t *, uint64_t, uint32_t, uint32_t);
 
 JNIEXPORT void JNICALL Java_org_oxura_rattle_SceneGpu_submit(
-        JNIEnv *env, jclass owner, jobject data, jint bytes, jint vbo) {
+        JNIEnv *env, jclass owner, jobject data, jint op, jint object, jint bytes) {
     (void)owner;
     jlong capacity = (*env)->GetDirectBufferCapacity(env, data);
     uint8_t *buffer = (*env)->GetDirectBufferAddress(env, data);
-    if (!buffer || capacity < 0 || capacity > INT32_MAX || !rattle_gpu(buffer, bytes, vbo, capacity)) {
+    if (!buffer || bytes <= 0 || bytes > capacity || !rattle_gpu(buffer, op, object, bytes)) {
         jclass error = (*env)->FindClass(env, "java/lang/IllegalArgumentException");
-        if (error) (*env)->ThrowNew(env, error, "Invalid Rattle instance buffer");
+        if (error) (*env)->ThrowNew(env, error, "Invalid Rattle GPU command");
     }
 }
