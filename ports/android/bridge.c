@@ -12,6 +12,14 @@ void *rattle_alloc(size_t size, size_t align) {
 
 void rattle_free(void *block) { free(block); }
 
+#ifdef RATTLE_HOT
+extern uint64_t rattle_startup(uint8_t *, uint64_t, uint32_t, uint32_t);
+__attribute__((visibility("default")))
+uint64_t rattle_reload_v1(uint8_t *buffer, uint64_t op, uint32_t token, uint32_t value) {
+    return rattle_startup(buffer, op, token, value);
+}
+#endif
+
 #ifndef NATIVE_ACTIVITY
 extern uint64_t rattle_entry(uint8_t *buffer, uint64_t operation, uint32_t token, uint32_t value);
 

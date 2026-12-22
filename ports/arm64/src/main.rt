@@ -2,6 +2,8 @@
 // Unit conversion adapted from Anthropic PBC's compiler/cli/rattle/src/build/whole.rt (2026).
 #![dialect(Rust)]
 
+mod session;
+
 use arm64_macos::{Arm64Os, compile_program_for};
 use base::ItemId;
 use cli::{disk, header::Kind, steps};
@@ -51,13 +53,41 @@ fn optimized(crates: Vec<Bodies>, name: &str, limits: CompilationConfig) -> Resu
     apply::apply(&original, &[run], limits).map_err(|error| format!("incompatible MIR rewrite: {error:?}"))
 }
 
+// Use the regular object reader (including version, checksum and limit checks).
+// The two largest inputs, core and std, need not wait on each other.
+fn incremental(args: &[String], limits: CompilationConfig) -> Result<(), String> {
+    let mut versions = Vec::new();
+    let mut units = Vec::new();
+    let pool = Pool::new(3);
+    for result in pool.map(&args[4..], |path: &String| -> Result<(link_versions::Versions, Unit), String> {
+        let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
+        Ok((version, unit(bodies)?))
+    }) {
+        let (version, items) = result?;
+        versions.push(version);
+        units.push(items);
+    }
+    steps::check_versions(&versions)?;
+    steps::check_ids(&units, &args[2])?;
+    let previous = if std::fs::metadata("previous.codegen").is_ok_and(|m|
+        m.is_file() && m.len() <= arm64_macos::scalar::MAX_CACHE_BYTES as u64) {
+        disk::read("previous.codegen")?
+    } else { Vec::new() };
+    let (output, next, stats) = arm64_macos::scalar::incremental(&units, &args[2], limits, &previous)?;
+    disk::write(&args[3], output.as_bytes())?;
+    disk::write("next.codegen", &next)?;
+    disk::write("codegen.stats", stats.as_bytes())
+}
+
 fn link(args: &[String]) -> Result<(), String> {
+    if args.get(1).map(|s| s.as_str()) == Some("android-session") { return session::serve(&args[2..]); }
     if args.len() < 5 {
-        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar[-opt]|aarch64-llvm-imports CRATE OUTPUT BODIES...".to_string());
+        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar[-opt|-incremental]|aarch64-llvm-imports CRATE OUTPUT BODIES...".to_string());
     }
     let os = match args[1].as_str() {
         "aarch64-linux" => Some(Arm64Os::Linux),
         "arm64-macos" => Some(Arm64Os::Macos),
+        "aarch64-scalar-incremental" => return incremental(args, CompilationConfig::default()),
         "aarch64-scalar" | "aarch64-scalar-opt" | "aarch64-llvm-imports" => None,
         other => return Err(format!("unsupported target `{other}`")),
     };

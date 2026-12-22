@@ -167,6 +167,27 @@ impl Runtime {
         }
         Some(())
     }
+    // A replacement owns a fresh model buffer. Validate its first frame
+    // before touching the visible page or retained GPU instances.
+    #[inline(never)]
+    fn adopt(&mut self, h: &Host, length: u32) -> Option<u64> {
+        let mut next = Runtime::new();
+        next.apply(h, length as u64, true)?;
+        if self.page.id == next.page.id {
+            next.page.scroll = self.page.scroll.min(next.page.limit(h));
+        }
+        if let (Some(old), Some(new)) = (&self.modal, &mut next.modal) {
+            if old.id == new.id { new.scroll = old.scroll.min(new.limit(h)); }
+        }
+        next.page.populate(h)?;
+        self.cancel(h)?;
+        self.page = next.page;
+        self.modal = next.modal;
+        self.focused = 0;
+        self.display.invalidate();
+        Some(OK)
+    }
+
     fn window(&mut self, h: &Host) -> Option<()> {
         if h.width <= 0 || h.height <= 0 { return Some(()); }
         let dp = (((h.width - 2*h.gutter()) as u32 * 160 + h.dpi/2) / h.dpi).max(1);
@@ -463,6 +484,9 @@ impl Runtime {
             }
             5 => { self.active = false; self.cancel(h)?; }
             6 => return self.frame(h),
+            18 => return Some(if self.active && self.display.live() && self.pointer < 0
+                && self.capture.is_none() && self.editor.is_none() { self.viewport as u64 } else { 0 }),
+            19 => return self.adopt(h, a),
             7 if self.viewport != 0 => { h.save(false, self.page.scroll)?; }
             9 if self.active && self.display.live() => return self.key(h, a, b),
             10..=12 if self.active && self.display.live() => return self.touch(h, op, a as i32, b as i32),

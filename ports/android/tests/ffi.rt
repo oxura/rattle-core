@@ -92,6 +92,27 @@ fn postings() -> bool {
     rows.len() == 3 && rows.get(1) == Some("xxxx") && rows.get(2) == Some("xxxxx")
 }
 
+// A sparse pair posting can straddle the compact row-ID boundary. Exercise
+// direct reads, append while filtered, and refinement through both widths.
+fn wide_postings() -> bool {
+    let mut rows = TextList::with_capacity(65538, 320);
+    rows.push("aba zero");
+    // Four blocks of unrelated text keep refinement on the sparse index.
+    for _ in 1..=16 { rows.push("0123456789ABCDEF"); }
+    for _ in 17..65535 { rows.push(""); }
+    rows.push("abaaba last narrow");
+    rows.index_pairs();
+    rows.filter("ab");
+    rows.push("aba first wide");
+    rows.push("ab only");
+    if rows.len() != 4 || rows.get(1) != Some("abaaba last narrow")
+        || rows.get(2) != Some("aba first wide") || rows.get(3) != Some("ab only")
+        || rows.get(4).is_some() { return false; }
+    rows.filter("aba");
+    rows.len() == 3 && rows.get(0) == Some("aba zero")
+        && rows.get(1) == Some("abaaba last narrow") && rows.get(2) == Some("aba first wide")
+}
+
 // Keep the input external so the front end cannot evaluate these at build time.
 fn immediates(mark: u8) -> bool {
     let x = mark as u32;
@@ -185,7 +206,7 @@ impl Application for App {
         let signed = unsafe { narrow((byte as i16 - 128) as i8, byte + 170, -30000 - byte as i16, 60000 + byte as u16) };
         let pointer_ok = p == result && byte == 42 && spill == 0x10000002a && wide == 19.75 && small == -2.25
             && signed == -31111 && labels(byte as u32) && immediates(byte) && transfers(byte) && comparisons(byte)
-            && windows() && postings() && search(false) && search(true);
+            && windows() && postings() && wide_postings() && search(false) && search(true);
         let bits = unsafe { eight(1, 2, -3, 4, 5, 6, -0x100000002, 0x80000000000000a5) };
         // A live value with both the bottom and the top lane set.
         let mask = Mask::<i8, 64>::from_bitmask(bits);

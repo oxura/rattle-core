@@ -18,6 +18,7 @@ const DRAG: u64 = 20;
 const RELEASE: u64 = 21;
 const CANCEL: u64 = 22;
 const GLIDE: u64 = 23;
+const RESTORE: u64 = 24;
 const PAGE: u64 = 0xffff_ffff_0000_0000;
 const INERTIA: u32 = 1 << 30;
 const CANCELLED: u32 = 1 << 31;
@@ -46,9 +47,12 @@ fn load<A: Application>(bytes: &[u8]) -> Option<A> {
 
 // Keep the temporary 128-slot binding table off the stack while rendering or dispatching.
 #[inline(never)]
-unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapshot: &[u8]) -> u32 {
+unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapshot: &[u8], strict: bool) -> Option<u32> {
     let mut flags = 0;
-    let app = if snapshot.is_empty() {
+    let app = if strict {
+        // Never turn an incompatible live update into a fresh application.
+        load::<A>(snapshot)?
+    } else if snapshot.is_empty() {
         A::init()
     } else if let Some(saved) = load::<A>(snapshot) {
         saved
@@ -57,7 +61,7 @@ unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapsh
         A::init()
     };
     unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport, gesture: Touch::new(), capture: None }); }
-    flags
+    Some(flags)
 }
 
 /// The host owns a private zeroed 80 KiB buffer. Serialize calls, never touch the
@@ -65,6 +69,8 @@ unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapsh
 pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, value: u32) -> u64 {
     let attach = op & ATTACH_STORE != 0;
     let op = op & !ATTACH_STORE;
+    let strict = op == RESTORE;
+    let op = if strict { OPEN } else { op };
     if op == CONFIG {
         return A::persistent() as u64 | ((A::scene_only() as u64) << 1)
             | (((A::scene_only() && A::scene_worker()) as u64) << 2);
@@ -83,6 +89,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     let ptr = unsafe { buffer.add(SCRATCH) } as *mut Session<A>;
     if !ptr.is_aligned() { return 0; }
     let live = unsafe { &mut *buffer.add(SCRATCH + SESSION - 1) };
+    if strict && *live != 0 { return 0; }
     if op == CLOSE || op == OPEN {
         if *live != 0 {
             *live = 0;
@@ -95,7 +102,8 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     let mut flags = 0u32;
     if op == OPEN {
         if n > SCRATCH { return 0; }
-        flags = unsafe { initialize(ptr, token, &bytes[..n]) };
+        let Some(status) = (unsafe { initialize(ptr, token, &bytes[..n], strict) }) else { return 0; };
+        flags = status;
         *live = 1;
     }
     if *live == 0 { return 0; }

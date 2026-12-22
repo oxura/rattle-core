@@ -8,7 +8,7 @@
  use std::result::Result;
  use std::collections::{BTreeMap, HashMap, HashSet};
  use std::path::{Path, PathBuf};
-@@ -27,17 +28,20 @@
+@@ -27,18 +28,21 @@
  
  /// Translates the program whose `main` is in that crate. If `output` is a folder, it is split among files there.
  /// Gives what it couldn't translate, which aborts or fails if it runs, or doesn't link.
@@ -30,9 +30,11 @@
 -    let unit = emit::Unit::new(&program, is_split);
 +    let mut unit = emit::Unit::new(&program, is_split);
 +    unit.target = target;
-     let modules = unit.compile(main, if is_split { 8 << 20 } else { usize::MAX });
+-    let modules = unit.compile(main, if is_split { 8 << 20 } else { usize::MAX });
++    let modules = unit.compile(main, if !is_split { usize::MAX } else if target == Target::Darwin { 8 << 20 } else { 384 << 10 });
      for (index, text) in modules.iter().enumerate() {
          let path = if is_split { output.join(format!("{index:03}.ll")) } else { output.into() };
+         std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
 @@ -98,7 +102,7 @@
      let mut files: Vec<PathBuf> = LIBRARY.split(',').map(|c| lib.join(format!("{c}.bodies"))).collect();
      files.push(bodies);

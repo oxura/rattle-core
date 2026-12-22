@@ -4,6 +4,7 @@ import android.app.Instrumentation;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 
 public final class Pulse {
@@ -18,6 +19,21 @@ public final class Pulse {
 
     public static void main(String[] args) {
         Looper.prepare();
+        if (args[0].equals("back")) {
+            long stamp = System.nanoTime();
+            input.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+            System.out.println(stamp);
+            return;
+        }
+        if (args[0].equals("tap")) {
+            int x = Integer.parseInt(args[1]), y = Integer.parseInt(args[2]);
+            long down = SystemClock.uptimeMillis();
+            long stamp = System.nanoTime();
+            send(down, MotionEvent.ACTION_DOWN, x, y);
+            send(down, MotionEvent.ACTION_UP, x, y);
+            System.out.println(stamp);
+            return;
+        }
         int start = Integer.parseInt(args[0]), end = Integer.parseInt(args[1]);
         int y = Integer.parseInt(args[2]);
         long down = SystemClock.uptimeMillis();

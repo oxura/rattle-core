@@ -1,0 +1,137 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from compiler/cli/src/steps.rt and compiler/cli/rattle/src/bodies.rt.
+//! One sandbox per watch command. The SDK inputs are immutable for its lifetime;
+//! only the standalone source and the generated entry bodies can be replaced.
+use cli::arguments::Arguments;
+use cli::{disk, exports, header::Kind, messages, render, steps};
+use codegen::Unit;
+use driver::{Change, Loaded, Session};
+use engine::Mode;
+use files::Disk;
+use limits::CompilationConfig;
+use link_versions::Versions;
+use mir_library::{Bodies, Visible};
+use pool::Pool;
+use std::io::{self, Read, Write};
+
+fn open(args: &Arguments) -> Result<(Session, Versions), String> {
+    let mut used = Versions::none();
+    let mut interfaces = Vec::new();
+    let mut layouts = Vec::new();
+    for path in &args.interfaces {
+        let (version, types) = disk::read_interface(path)?;
+        used.add_dependency(&version);
+        interfaces.push(types);
+    }
+    for path in &args.codegen_interfaces {
+        let (version, layout) = disk::open_layouts(path)?;
+        used.add_dependency(&version);
+        layouts.push(layout);
+    }
+    let loaded = Loaded::new(&interfaces, &layouts);
+    let mut session = Session::with_tests(args.tests, Mode::Incremental, args.crate_name,
+        args.limits, args.effort(), interfaces, &[]);
+    session.set_layouts(&layouts);
+    if let Some(shared) = &loaded { session.start_from(shared); }
+    session.omit_library();
+    session.find_tests_below();
+    session.set_features(args.features_of(args.crate_name));
+    session.set_debug_assertions(args.has_debug_assertions(args.crate_name));
+    session.set_edition(args.edition_of(args.crate_name));
+    session.set_variables(args.variables_of(args.crate_name));
+    Ok((session, used))
+}
+
+fn compile(session: &mut Session, args: &Arguments, mut versions: Versions, pool: &Pool) -> Result<(), String> {
+    let root = "/standalone.rt";
+    if !session.has_every_file() || session.modules().len() != 1
+        || session.read_again(&Disk, root, 0) == Change::Structure {
+        session.load(&Disk, root, pool).and_then(|()| session.load_asked(&Disk, root, pool))
+            .map_err(|(path, error)| messages::load_error(&path, &error))?;
+    }
+    session.take_news();
+    let result = session.bodies_and_interfaces(pool);
+    steps::check_layouts(args, session)?;
+    let (bodies, items, layouts) = result.map_err(|errors| render::errors(session, &errors))?;
+    steps::add_own_versions(&mut versions, &items, &layouts);
+    let interface = session.interface(pool).map_err(|errors| render::errors(session, &errors))?;
+    let file = steps::file_of_interface(&interface)?;
+    let mut sums = Versions::none();
+    sums.add_codegen_interface(interface.krate(), &driver::without_signatures(&interface, &layouts));
+    sums.add_checksum(interface.krate(), encoding::stored_checksum(&file));
+    for (name, checksum) in session.library_checksums() { sums.add_checksum(name, checksum); }
+    disk::write_interface("app.rti", &interface, file)?;
+    disk::write_layouts("app.rtc", sums, steps::file_of_layouts(args, &layouts))?;
+    let parts = mir_library::to_parts(&bodies, false);
+    let exported = mir_library::to_parts(&bodies.export(Visible::Generic), false);
+    versions.add_encoded("all bodies", &parts.0);
+    versions.add_encoded("exported bodies", &exported.0);
+    exports::write("app.rtb", versions, args.limits, parts)?;
+    disk::write("front.stats", format!("queries {}\n", session.executed().len()).as_bytes())
+}
+
+struct Link {
+    units: Vec<Unit>, versions: Vec<Versions>, previous: Vec<u8>,
+}
+
+impl Link {
+    fn append(&mut self, name: &str, limits: CompilationConfig) -> Result<(), String> {
+        let (version, body) = disk::read_with_limits::<Bodies>(name, Kind::Bodies, limits)?;
+        self.units.push(super::unit(body)?);
+        self.versions.push(version);
+        Ok(())
+    }
+    fn build(&mut self, libraries: &[String], limits: CompilationConfig, llvm: bool) -> Result<(), String> {
+        for path in &libraries[self.units.len()..] { self.append(path, limits)?; }
+        let result = self.emit(limits, llvm);
+        self.units.truncate(libraries.len());
+        self.versions.truncate(libraries.len());
+        result
+    }
+    fn emit(&mut self, limits: CompilationConfig, llvm: bool) -> Result<(), String> {
+        self.append("app.rtb", limits)?;
+        self.append("android_entry.rtb", limits)?;
+        steps::check_versions(&self.versions)?;
+        steps::check_ids(&self.units, "android_entry")?;
+        if llvm {
+            let imports = arm64_macos::scalar::link(&self.units, "android_entry", limits, true)?;
+            return disk::write("program", imports.as_bytes());
+        }
+        let (program, cache, stats) = arm64_macos::scalar::incremental(&self.units, "android_entry", limits, &self.previous)?;
+        disk::write("program", program.as_bytes())?;
+        disk::write("codegen.stats", stats.as_bytes())?;
+        self.previous = cache;
+        Ok(())
+    }
+}
+
+pub fn serve(words: &[String]) -> Result<(), String> {
+    let at = words.iter().position(|s| s == "bodies").ok_or_else(|| String::from("missing frontend arguments"))?;
+    let args = Arguments::parse(&words[at..])?;
+    if args.crate_name != "app" || args.inputs.as_slice() != ["/standalone.rt"] {
+        return Err(String::from("expected a standalone Android application"));
+    }
+    let pool = Pool::new(args.threads.unwrap_or(1));
+    let (mut session, versions) = open(&args)?;
+    let mut linker = Link { units: Vec::new(), versions: Vec::new(), previous: Vec::new() };
+    let mut command = [0u8];
+    let mut checked = false;
+    while io::stdin().read(&mut command).map_err(|e| e.to_string())? != 0 {
+        let result = match command[0] {
+            b'F' => {
+                let result = compile(&mut session, &args, versions.copy(), &pool);
+                checked = result.is_ok();
+                result
+            }
+            b'L' | b'I' if checked => linker.build(&words[..at], args.limits, command[0] == b'I'),
+            _ => return Err(String::from("invalid compiler session request")),
+        };
+        let answer = match result {
+            Ok(()) => b"ok\n".as_slice(),
+            Err(error) => { eprintln!("{error}"); b"failed\n".as_slice() }
+        };
+        io::stdout().write_all(answer).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}

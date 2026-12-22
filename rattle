@@ -92,21 +92,36 @@ def signing_key(args):
     return args.keystore.resolve(), args.alias, passwords
 
 
-def android(args, signing, debug_signer=None):
+def android(args, signing, debug_signer=None, session=None, hot=None):
     name, package, version = project()
     if not args.release:
         package += '.debug'
-    if args.command == 'run':
+    if hot:
+        package += '.hot'
+    if hot and hot.device:
+        adb, installed, abi = hot.device
+        if package != installed:
+            raise ValueError('the application ID changed; restart --hot')
+    elif args.command == 'run':
         adb, abi = device(args.serial, args.native_text)
     else:
         abi = args.abi
     llvm = args.llvm.resolve() if args.llvm else None
     if abi == apk.X64 and not llvm:
         llvm = apk.arm64.OUT / 'llvm/rattle-arm64'
+    if session or hot:
+        import watch
+        # A resident host (including --hot --no-cache) can't switch SDK
+        # inputs or architectures under a running model.
+        owner = session or hot
+        target = (abi, watch.platform_key(llvm))
+        if owner.target and owner.target != target:
+            raise RuntimeError('device ABI or SDK changed; restart the watch session')
+        owner.target = target
     mode = 'debug' if not args.release else 'release' if signing else 'release-unsigned'
     dest = Path.cwd() / 'build'
     dest.mkdir(exist_ok=True)
-    output = dest / f'{name}-{abi}-{mode}.apk'
+    output = dest / f'{name}-{abi}-{"hot" if hot else mode}.apk'
     if signing and output.exists() and output.samefile(signing[0]):
         raise ValueError('the APK output path is the release keystore')
     # Keep a concurrent build from replacing our APK between signing and adb install.
@@ -116,7 +131,9 @@ def android(args, signing, debug_signer=None):
         apk.build(Path.cwd() / 'main.rt', name, package, activity=True, abi=abi, llvm=llvm, version=version,
                   native_text=args.native_text, vulkan=args.vulkan, images=args.images,
                   release=args.release, signing=signing, output=output, cache=not args.no_cache,
-                  debug_signer=debug_signer)
+                  debug_signer=debug_signer, session=session, hot=hot)
+        if hot and hot.device:
+            return
         if args.command == 'run':
             subprocess.run([*adb, 'install', '--no-incremental', '-r', output], check=True, timeout=120)
             result = subprocess.check_output([*adb, 'shell', 'am', 'start', '-W', '-S', '-n',
@@ -124,54 +141,12 @@ def android(args, signing, debug_signer=None):
             print(result, end='')
             if 'Status: ok' not in result.splitlines():
                 raise ValueError('Android did not confirm the activity launch')
+            if hot:
+                hot.device = (adb, package, abi)
         elif mode == 'release-unsigned':
             print('Unsigned APK. Sign it with your release key before installation.')
     finally:
         os.close(lock)
-
-
-def watch(args):
-    # Foreground only: no listening socket, background daemon or release key.
-    import ctypes
-    import struct
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    fd = libc.inotify_init1(os.O_CLOEXEC)
-    if fd < 0:
-        raise OSError(ctypes.get_errno(), 'cannot start inotify')
-    with os.fdopen(fd, 'rb', buffering=0) as events:
-        def subscribe(path):
-            # Close after write, atomic replacement, removal, watched directory moved/deleted.
-            wd = libc.inotify_add_watch(fd, os.fsencode(path), 0x8 | 0xc0 | 0x200 | 0xc00)
-            if wd < 0:
-                raise OSError(ctypes.get_errno(), 'cannot watch directory', path)
-            return wd
-
-        root = subscribe('.')
-        if args.images:
-            subscribe(args.images)
-        with apk.debug_session(not args.no_cache) as sign:
-            while True:
-                try:
-                    android(args, None, sign)
-                except BrokenPipeError:
-                    raise RuntimeError('Android debug signer stopped') from None
-                except (ValueError, OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                    print(f'rattle: {error}', file=sys.stderr)
-                print('Watching for changes', flush=True)
-                dirty = False
-                while not dirty:
-                    batch = events.read(65536)
-                    pos = 0
-                    while pos < len(batch):
-                        wd, mask, _, size = struct.unpack_from('iIII', batch, pos)
-                        pos += 16
-                        name = batch[pos:pos + size].rstrip(b'\0')
-                        pos += size
-                        if mask & (0xc00 | 0x8000):
-                            raise ValueError('watched directory was removed or moved')
-                        if wd != root or name in (b'main.rt', b'rattle.toml'):
-                            dirty = True
 
 
 def main():
@@ -188,6 +163,8 @@ def main():
     run = commands.add_parser('run', allow_abbrev=False, help='build, install and start on a connected device')
     run.add_argument('platform', choices=['android'])
     run.add_argument('--serial', help='adb serial if multiple devices are connected')
+    run.add_argument('--hot', action='store_true', help='watch and replace the debug model in place, keeping saved state')
+    build.set_defaults(hot=False)
     run.set_defaults(release=False, keystore=None, alias=None)
     for command in (run, build):
         command.add_argument('--watch', action='store_true', help='rebuild debug APK on source, manifest or image saves')
@@ -205,8 +182,9 @@ def main():
             if args.watch and args.release:
                 parser.error('--watch is only for debug builds')
             signing = signing_key(args)
-            if args.watch:
-                watch(args)
+            if args.watch or args.hot:
+                import watch
+                watch.run(args, android)
             elif args.release:
                 android(args, signing)
             else:

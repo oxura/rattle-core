@@ -44,6 +44,9 @@ def check_elf(binary):
     for _, flags, off, addr, _, n, mem, align in loads:
         assert flags & 3 != 3 and n <= mem and off + n <= binary.stat().st_size
         assert align == 65536 and off % align == addr % align
+    # The file is padded to 64 KiB boundaries; measure executable code,
+    # not the file size or the optional data and BSS segments.
+    return sum(p[5] for p in loads if p[1] & 1)
 
 
 def compare_llvm(tool, folder, bodies):
@@ -85,7 +88,7 @@ memcpy:
 def stock(folder, llvm):
     units = list(sources(ROOT, '//ports/arm64:stock', False))
     arm = build(ROOT, units, 'aarch64-linux', folder)
-    check_elf(arm)
+    text_bytes = check_elf(arm)
     run(arm, 13)
     bodies = [dev.SDK / 'lib/core.rtb', folder / 'inventory.rtb', folder / 'stock.rtb']
     native = folder / 'native'
@@ -101,7 +104,7 @@ def stock(folder, llvm):
     for bad in [bodies[::2], bodies + [bodies[-1]], [*bodies[:-1], folder / 'inventory.rti']]:
         fail = subprocess.run([*link, *bad], stderr=subprocess.PIPE)
         assert fail.returncode == 1 and fail.stderr and not (folder / 'again').exists(), fail
-    print('stock: x86-64 and ARM64, 327680 transitions, ELF, repeat link, invalid inputs')
+    print(f'stock: x86-64 and ARM64, 327680 transitions, ELF ({text_bytes} text bytes), repeat link, invalid inputs')
     for tool in ('rattle-front', 'arm64-link'):
         check_elf(OUT / 'host' / tool)
     hosted = folder / 'hosted'

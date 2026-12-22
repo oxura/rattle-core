@@ -3,6 +3,9 @@
 // No session, JNI reference or window is passed to the worker.
 #include "activity.h"
 #include "jobs.h"
+#ifdef RATTLE_HOT
+#include "reload.h"
+#endif
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -18,6 +21,10 @@ struct jobs {
     pthread_t thread;
     int ready;
     bool stop;
+#ifdef RATTLE_HOT
+    bool running;
+    model_fn entry;
+#endif
     uint64_t generation;
     uint32_t pending, size, completed, length;
     uint8_t input[CAP];
@@ -33,9 +40,18 @@ static void *worker(void *arg) {
         uint32_t id = q->pending, n = q->size;
         q->pending = 0;
         memcpy(q->scratch, q->input, n);
+#ifdef RATTLE_HOT
+        q->running = true;
+        model_fn entry = q->entry;
+#else
+        uint64_t (*entry)(uint8_t *, uint64_t, uint32_t, uint32_t) = rattle_entry;
+#endif
         pthread_mutex_unlock(&q->lock);
-        uint64_t result = rattle_entry(q->scratch, WORK, id, n);
+        uint64_t result = entry(q->scratch, WORK, id, n);
         pthread_mutex_lock(&q->lock);
+#ifdef RATTLE_HOT
+        q->running = false;
+#endif
         if (current != q->generation || q->stop) continue;
         q->completed = id;
         q->length = result && result <= CAP + 1 ? (uint32_t)result - 1 : UINT32_MAX;
@@ -97,12 +113,27 @@ uint32_t rattle_schedule(struct host *h, uint32_t id, uint32_t n) {
     q->pending = id;
     q->size = n;
     if (id) {
+#ifdef RATTLE_HOT
+        q->entry = reload_entry(h);
+#endif
         memcpy(q->input, h->model, n);
         pthread_cond_signal(&q->work);
     }
     pthread_mutex_unlock(&q->lock);
     return 1;
 }
+
+#ifdef RATTLE_HOT
+bool jobs_busy(struct host *h) {
+    struct jobs *q = h->jobs;
+    if (!q) return false;
+    pthread_mutex_lock(&q->lock);
+    bool busy = q->pending || q->running || q->completed;
+    if (!busy) q->entry = NULL;
+    pthread_mutex_unlock(&q->lock);
+    return busy;
+}
+#endif
 
 void jobs_close(struct host *h) {
     struct jobs *q = h->jobs;

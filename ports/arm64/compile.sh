@@ -44,7 +44,7 @@ for label in $(crates compiler/cli) $(crates /arm64:arm64_macos) \
     bodies+=("build/$c.rtb")
 done
 
-link_deps=(core std cli arm64_macos codegen limits mir_library object base pool mir_optimizer apply)
+link_deps=(core std cli arm64_macos codegen limits mir_library object base pool mir_optimizer apply encoding driver engine files link_versions)
 rattle build --unproved --threads 4 --library-crates "$libs" --crate-name arm64_link \
     --output build/arm64-link "${inputs[@]}" "arm64_link=/port/src/main.rt,$(IFS=,; echo "${link_deps[*]}")"
 

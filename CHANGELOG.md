@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- [Reload a running Android model](docs/installation.md#hot-reload-on-android) with `rattle run android --hot`. Compatible edits preserve serialized state without reinstalling the APK. Rebuild the cross tools with `./ports/arm64/setup.sh` before using the resident compiler.
+- Reuse ARM64 function code across edits, reduce array and record copy instructions, and reuse unchanged LLVM debug modules. Rebuild the [optional LLVM translator](docs/platforms.md#optional-android-llvm-experiment) for smaller compilation units.
+- Reduce memory use for large lists, reuse native scrolling batches and [compare a multi-screen catalog](docs/platforms.md#compare-android-runtimes) against Java Views, Kotlin Views and Compose.
+
 - Rebuild on save with [`rattle build apk --watch`](docs/installation.md#rebuilding-an-app) or install and restart with `rattle run android --watch`. Debug builds compile the model separately from the native renderer. [Compare signed APK rebuilds](docs/platforms.md#compare-android-build-times) against the Gradle examples.
 - Add [adaptive grids, measured panels, animated scenes and multitouch](docs/platforms.md#responsive-scenes-motion-and-touch) to NativeActivity apps. Try selecting a preset, reversing a boarding-pass animation and dragging or resizing the sun.
 - [Move the Android SDK](docs/installation.md#move-the-android-sdk-to-another-machine) between Linux x86-64 hosts, analyze `rattle new` projects with the bundled language server and reuse unchanged native objects across builds. `--no-cache` forces clean code generation.

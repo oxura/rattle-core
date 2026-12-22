@@ -36,7 +36,7 @@ def sources(workspace, target, server, *, scalar=False):
             yield label, f'/src/{crate.root}', crate.deps
 
 
-def prepare_link(workspace, units, platform, folder, *, hosted=False, source_file=None, sdk_cache=None):
+def prepare_link(workspace, units, platform, folder, *, hosted=False, source_file=None, sdk_cache=None, session=None):
     """Run the frontend and return the linker invocation and its ordered MIR inputs."""
     # The ARM64 host needs only the SDK libraries, not the x86-64 SDK tools.
     box = dev.SANDBOX + ['--ro-bind', workspace, '/src', '--ro-bind', dev.SDK / 'lib', '/sdk/lib',
@@ -69,6 +69,10 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
         for dep in deps:
             stem = dev.SDK_LIBS.get(dep, dep.name)
             flags.extend(['--interface', stem + '.rti', '--codegen-interface', stem + '.rtc'])
+        if session is not None and path == '/standalone.rt':
+            session.frontend(dev, workspace, OUT, source_file, folder, flags, bodies)
+            bodies.append(name + '.rtb')
+            continue
         bodies.append(name + '.rtb')
 
         def compile_crate():

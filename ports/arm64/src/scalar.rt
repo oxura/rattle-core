@@ -2,7 +2,10 @@
 //! A freestanding AAPCS64 entry point. Linked into the pinned emitter by setup.sh.
 //! Direct calls and static data. No process entry, TLS or OS.
 
-use crate::buf::{CodeBuf, FixupKind, KIND_FOREIGN_ADAPTER, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
+mod cache;
+
+pub use cache::MAX_CACHE_BYTES;
+use crate::buf::{CodeBuf, FixupKind, ItemKey, KIND_FOREIGN_ADAPTER, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
 use crate::data::{Interner, encode_static};
 use crate::emit;
 use base::ItemId;
@@ -40,15 +43,17 @@ rattle_entry:
 ";
 
 #[partial]
-fn append(out: &mut String, code: &CodeBuf) -> Result<(), String> {
+fn append(out: &mut String, code: &CodeBuf, mut slots: Option<&mut Vec<(usize, ItemKey)>>) -> Result<(), String> {
     let mut next = 0usize;
     let mut skip = false;
+    let mut run = 0u8;
     for (index, &word) in code.words.iter().enumerate() {
         if skip {
             skip = false;
             continue;
         }
         if let Some(fix) = code.fixups.get(next) && fix.word_idx == index {
+            if run != 0 { out.push('\n'); run = 0; }
             next = next.wrapping_add(1);
             let link = match fix.kind {
                 FixupKind::Branch { link } => link,
@@ -65,25 +70,36 @@ fn append(out: &mut String, code: &CodeBuf) -> Result<(), String> {
                 }
             };
             match fix.target.kind {
-                KIND_FUNCTION => {
-                    let op = if link { "bl" } else { "b" };
-                    write!(out, "    {op} .Lfn{}\n", fix.target.id)
-                }
-                KIND_FOREIGN_ADAPTER if link => write!(out, "    bl .Lc{}\n", fix.target.id),
-                KIND_SYSCALL if link => write!(out, "    bl .Lsys{}\n", fix.target.id),
+                KIND_FUNCTION => out.push_str(if link { "    bl .Lfn" } else { "    b .Lfn" }),
+                KIND_FOREIGN_ADAPTER if link => out.push_str("    bl .Lc"),
+                KIND_SYSCALL if link => out.push_str("    bl .Lsys"),
                 KIND_RUNTIME if !link && matches!(fix.target.id, RT_OVERFLOW | RT_PANIC) => {
-                    write!(out, "    b .Ltrap\n")
+                    out.push_str("    b .Ltrap\n");
+                    continue;
                 }
                 _ => return Err(String::from("scalar: runtime or system call is unsupported")),
-            }.map_err(|_| String::from("scalar: cannot write branch"))?;
+            }
+            if let Some(slots) = &mut slots {
+                // Compact numeric labels belong to this link, not to the function.
+                slots.push((out.len(), fix.target));
+            } else {
+                write!(out, "{}", fix.target.id).map_err(|_| String::from("scalar: cannot write branch"))?;
+            }
+            out.push('\n');
         } else {
             // Indirect calls have no symbolic fixup and would escape the closed call graph.
             if (word & 0xffff_fc1f) == 0xd63f_0000 {
                 return Err(String::from("scalar: indirect call is unsupported"));
             }
-            write!(out, "    .inst {word}\n").map_err(|_| String::from("scalar: cannot write code"))?;
+            // One assembler directive per straight-line run, bounded so
+            // diagnostics retain useful line numbers even on long copies.
+            out.push_str(if run == 0 { "    .inst " } else { "," });
+            write!(out, "{word}").map_err(|_| String::from("scalar: cannot write code"))?;
+            run += 1;
+            if run == 32 { out.push('\n'); run = 0; }
         }
     }
+    if run != 0 { out.push('\n'); }
     if skip || next != code.fixups.len() {
         return Err(String::from("scalar: unresolved branch"));
     }
@@ -175,6 +191,18 @@ fn import(out: &mut String, id: u64, crossing: &Crossing, llvm: bool) -> Result<
 
 #[partial]
 pub fn link(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool) -> Result<String, String> {
+    Ok(render(crates, name, limits, llvm, None)?.0)
+}
+
+#[partial]
+pub fn incremental(crates: &[Unit], name: &str, limits: CompilationConfig, previous: &[u8])
+    -> Result<(String, Vec<u8>, String), String> {
+    render(crates, name, limits, false, Some(previous))
+}
+
+#[partial]
+fn render(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool, previous: Option<&[u8]>)
+    -> Result<(String, Vec<u8>, String), String> {
     let mut items = ItemMap::new(limits);
     let mut functions: HashMap<u64, &PackedFunction> = HashMap::new();
     let mut statics = HashMap::new();
@@ -222,6 +250,7 @@ pub fn link(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool) 
             return Err(format!("scalar: conflicting import `{}`", crossing.name().as_str()));
         }
     }
+    let mut cache = previous.map(|bytes| cache::Cache::new(bytes, crates, name, limits, &foreign));
     let mut index = 0usize;
     while let Some(key) = interner.worklist.get(index).copied() {
         index = index.wrapping_add(1);
@@ -302,13 +331,21 @@ pub fn link(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool) 
         let Some(&packed) = functions.get(&callee.id.to_bits()) else {
             return Err(String::from("scalar: missing function body"));
         };
-        let code = emit::compile_function(&mut types, &packed.get(), &callee.args,
-                                          &mut interner, &foreign, true, true)?;
-        // Follow the same reachable call graph and enforce the same entry,
-        // import and mutable-static checks even when Clang emits the object.
-        if llvm { continue; }
-        write!(out, ".Lfn{}:\n", key.id).map_err(|_| String::from("scalar: cannot write label"))?;
-        append(&mut out, &code)?;
+        if !llvm {
+            write!(out, ".Lfn{}:\n", key.id).map_err(|_| String::from("scalar: cannot write label"))?;
+        }
+        if let Some(cache) = &mut cache {
+            cache.emit(&mut out, &mut types, &callee, packed, &mut interner, &foreign)?;
+        } else {
+            // LLVM still walks and checks the same reachable graph.
+            let code = emit::compile_function(&mut types, &packed.get(), &callee.args,
+                                              &mut interner, &foreign, true, true)?;
+            if !llvm { append(&mut out, &code, None)?; }
+        }
     }
-    Ok(out)
+    let (next, stats) = match cache {
+        Some(cache) => cache.finish(),
+        None => (Vec::new(), String::new()),
+    };
+    Ok((out, next, stats))
 }

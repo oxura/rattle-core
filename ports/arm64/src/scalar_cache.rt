@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One generation of unoptimized scalar functions. The driver binds this
+//! trusted sidecar to the linker binary. Never persist a process-local
+//! Concrete handle, interner index, or a final address in an instruction.
+
+use crate::buf::{KIND_FOREIGN_ADAPTER, KIND_FUNCTION, KIND_STATIC, KIND_SYSCALL};
+use crate::data::{CalleeKey, Interner};
+use crate::emit;
+use base::ItemId;
+use codegen::Unit;
+use encoding::{Decoder, Encode};
+use foreign::Crossing;
+use layout::{Concrete, Types, View};
+use limits::CompilationConfig;
+use mir::{Body, Declaration, Entry, Function, Generics, List, PackedFunction, Term, TermBuf, Ty};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_FUNCTIONS: usize = 32768;
+const MAGIC: &[u8] = b"RT-ARM64-SCALAR-1";
+
+fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+// The only non-local inputs to compile_function are the type/impl map
+// (including method and associated-constant resolution) and which IDs
+// denote imports. Static contents and import adapters are emitted afresh.
+fn context(crates: &[Unit], name: &str, limits: CompilationConfig, foreign: &HashMap<u64, Crossing>) -> Vec<u8> {
+    let mut out = MAGIC.to_vec();
+    put(&mut out, name.as_bytes());
+    out.extend_from_slice(&limits.max_type_depth().to_le_bytes());
+    let mut adapters = foreign.keys().copied().collect::<Vec<_>>();
+    adapters.sort_unstable();
+    out.extend_from_slice(&(adapters.len() as u64).to_le_bytes());
+    for id in adapters { out.extend_from_slice(&id.to_le_bytes()); }
+    for unit in crates {
+        for d in unit.declarations() {
+            if !matches!(d.item().get(), Declaration::Static(_)) {
+                out.extend_from_slice(&d.id().to_bits().to_le_bytes());
+                out.extend_from_slice(&encoding::to_payload(d.item()));
+                if out.len() >= MAX_CACHE_BYTES { return out; }
+            }
+        }
+    }
+    out
+}
+
+// Represent concrete arguments by a closed MIR term DAG. The same instantiation
+// can have different handle numbers even after a change in an unrelated caller.
+#[derive(Drop)]
+struct Terms {
+    terms: TermBuf,
+    indices: HashMap<Concrete, u32>,
+}
+
+impl Terms {
+    #[partial]
+    fn index(&mut self, types: &Types<'_>, ty: Concrete) -> u32 {
+        if let Some(&index) = self.indices.get(&ty) { return index; }
+        let index = match types.view(ty) {
+            View::Scalar(t) => self.terms.push(&Term::Type(t)),
+            View::Const(n) => self.terms.push(&Term::Const(n)),
+            View::Array(t, n) => {
+                let t = self.index(types, t);
+                self.terms.push(&Term::FixedArray(Ty::Term(t), n))
+            }
+            View::Simd(t, n) => {
+                let t = self.index(types, t);
+                let n = self.terms.push(&Term::Const(n));
+                self.terms.push(&Term::Simd(t, n))
+            }
+            View::MaybeUninit(t) => {
+                let t = self.index(types, t);
+                self.terms.push(&Term::MaybeUninit(Ty::Term(t)))
+            }
+            View::Instance(id) | View::Witness(id) => {
+                let mut args = Vec::new();
+                for arg in types.arguments_of(ty) { args.push(self.index(types, arg)); }
+                if matches!(types.view(ty), View::Instance(_)) {
+                    self.terms.push(&Term::Named(id, List::new(&args)))
+                } else {
+                    self.terms.push(&Term::Impl(id, List::new(&args)))
+                }
+            }
+        };
+        self.indices.insert(ty, index);
+        index
+    }
+}
+
+#[partial]
+fn arguments(types: &Types<'_>, args: &[Concrete]) -> Vec<u8> {
+    if args.is_empty() { return Vec::new(); }
+    let mut dag = Terms { terms: TermBuf::new(), indices: HashMap::new() };
+    let mut roots = Vec::with_capacity(args.len());
+    for &arg in args { roots.push(Ty::Term(dag.index(types, arg))); }
+    encoding::to_payload(&PackedFunction::new(&Function {
+        generics: Generics { parameter_count: 0, terms: dag.terms.as_list() },
+        parameters: List::new(&roots), result: Ty::Unit, variables: List::empty(),
+        entry: Entry::Start, body: Body::empty(),
+    }))
+}
+
+#[partial]
+fn instantiate(types: &mut Types<'_>, bytes: &[u8]) -> Option<Vec<Concrete>> {
+    if bytes.is_empty() { return Some(Vec::new()); }
+    let packed = encoding::from_payload::<PackedFunction>(bytes).ok()?;
+    let f = packed.get();
+    let env = types.instantiate(&f.generics, &[]).ok()?;
+    let mut args = Vec::with_capacity(f.parameters.len());
+    for ty in f.parameters { args.push(env.resolve(ty).ok()?); }
+    Some(args)
+}
+
+// A private interner captures *all* edges, even a repeated reference to
+// an already-queued item, or a static used by a zero-sized computation.
+// Store these in discovery order, then the literal spans between label slots.
+#[partial]
+fn compile(types: &mut Types<'_>, callee: &CalleeKey, body: &PackedFunction,
+           foreign: &HashMap<u64, Crossing>) -> Result<Vec<u8>, String> {
+    let mut local = Interner::new();
+    let code = emit::compile_function(types, &body.get(), &callee.args, &mut local, foreign, true, true)?;
+    let mut text = String::new();
+    let mut slots = Vec::new();
+    super::append(&mut text, &code, Some(&mut slots))?;
+    let mut record = Vec::with_capacity(text.len() + 32 * local.worklist.len() + 16 * slots.len() + 12);
+    record.extend_from_slice(&(local.worklist.len() as u32).to_le_bytes());
+    for item in local.worklist {
+        record.push(item.kind);
+        let i = item.id as usize;
+        match item.kind {
+            KIND_FUNCTION => {
+                let target = &local.callees[i];
+                record.extend_from_slice(&target.id.to_bits().to_le_bytes());
+                put(&mut record, &arguments(types, &target.args));
+            }
+            KIND_FOREIGN_ADAPTER => record.extend_from_slice(&local.foreign_adapters[i].to_bits().to_le_bytes()),
+            KIND_STATIC => record.extend_from_slice(&item.id.to_le_bytes()),
+            KIND_SYSCALL => put(&mut record, local.syscalls[i].as_bytes()),
+            _ => return Err(String::from("scalar: expected only functions in the call graph")),
+        }
+    }
+    record.extend_from_slice(&(slots.len() as u32).to_le_bytes());
+    let mut start = 0usize;
+    for (end, target) in slots {
+        put(&mut record, &text.as_bytes()[start..end]);
+        record.push(target.kind);
+        record.extend_from_slice(&(target.id as u32).to_le_bytes());
+        start = end;
+    }
+    put(&mut record, &text.as_bytes()[start..]);
+    Ok(record)
+}
+
+#[partial]
+fn replay(out: &mut String, types: &mut Types<'_>, global: &mut Interner, bytes: &[u8]) -> Option<()> {
+    let mut record = Decoder::new(bytes);
+    let mut functions = Vec::new();
+    let mut adapters = Vec::new();
+    let mut syscalls = Vec::new();
+    for _ in 0..u32::decode(&mut record).ok()? {
+        match u8::decode(&mut record).ok()? {
+            KIND_FUNCTION => {
+                let id = ItemId::decode(&mut record).ok()?;
+                let args = instantiate(types, record.read_bytes().ok()?)?;
+                functions.push(global.intern_callee(id, args));
+            }
+            KIND_FOREIGN_ADAPTER => adapters.push(global.intern_foreign(ItemId::decode(&mut record).ok()?)),
+            KIND_STATIC => { global.note_static(ItemId::decode(&mut record).ok()?); }
+            KIND_SYSCALL => syscalls.push(global.intern_syscall(std::str::from_utf8(record.read_bytes().ok()?).ok()?)),
+            _ => return None,
+        }
+    }
+    for _ in 0..u32::decode(&mut record).ok()? {
+        out.push_str(std::str::from_utf8(record.read_bytes().ok()?).ok()?);
+        let table = match u8::decode(&mut record).ok()? {
+            KIND_FUNCTION => &functions,
+            KIND_FOREIGN_ADAPTER => &adapters,
+            KIND_SYSCALL => &syscalls,
+            _ => return None,
+        };
+        let id = *table.get(u32::decode(&mut record).ok()? as usize)?;
+        write!(out, "{id}").ok()?;
+    }
+    out.push_str(std::str::from_utf8(record.read_bytes().ok()?).ok()?);
+    (record.len() == 0).then_some(())
+}
+
+type Index<'a> = HashMap<(u64, Vec<u8>), (&'a [u8], &'a [u8])>;
+
+#[partial]
+fn index<'a>(bytes: &'a [u8], expected: &[u8]) -> Option<Index<'a>> {
+    if bytes.len() > MAX_CACHE_BYTES { return None; }
+    let mut input = Decoder::new(encoding::strip_checksum(bytes).ok()?);
+    if input.read_bytes().ok()? != expected { return None; }
+    let mut found = HashMap::new();
+    while input.len() > 0 {
+        if found.len() >= MAX_FUNCTIONS { return None; }
+        let id = u64::decode(&mut input).ok()?;
+        let args = input.read_bytes().ok()?.to_vec();
+        let body = input.read_bytes().ok()?;
+        let code = input.read_bytes().ok()?;
+        found.insert((id, args), (body, code));
+    }
+    Some(found)
+}
+
+#[derive(Drop)]
+pub(super) struct Cache<'a> {
+    previous: Index<'a>,
+    next: Vec<u8>,
+    saved: usize,
+    reused: usize,
+    emitted: usize,
+}
+
+impl<'a> Cache<'a> {
+    #[partial]
+    pub(super) fn new(bytes: &'a [u8], crates: &[Unit], name: &str, limits: CompilationConfig,
+                      foreign: &HashMap<u64, Crossing>) -> Self {
+        let scope = context(crates, name, limits, foreign);
+        let previous = index(bytes, &scope).unwrap_or_else(HashMap::new);
+        let mut next = Vec::with_capacity(bytes.len().min(MAX_CACHE_BYTES));
+        if scope.len() + 12 <= MAX_CACHE_BYTES { put(&mut next, &scope); }
+        Cache { previous, next, saved: 0, reused: 0, emitted: 0 }
+    }
+
+    #[partial]
+    pub(super) fn emit(&mut self, out: &mut String, types: &mut Types<'_>, callee: &CalleeKey,
+                       packed: &PackedFunction, global: &mut Interner,
+                       foreign: &HashMap<u64, Crossing>) -> Result<(), String> {
+        let key = (callee.id.to_bits(), arguments(types, &callee.args));
+        let body = encoding::to_payload(packed);
+        let fresh;
+        let code = if let Some(&(old, code)) = self.previous.get(&key) && old == body.as_slice() {
+            self.reused += 1;
+            code
+        } else {
+            self.emitted += 1;
+            fresh = compile(types, callee, packed, foreign)?;
+            fresh.as_slice()
+        };
+        replay(out, types, global, code).ok_or_else(|| String::from("scalar: invalid codegen record"))?;
+        // Retain only reachable records; a large program still links normally.
+        if !self.next.is_empty() && self.saved < MAX_FUNCTIONS
+            && self.next.len() + 28 + key.1.len() + body.len() + code.len() <= MAX_CACHE_BYTES {
+            self.next.extend_from_slice(&key.0.to_le_bytes());
+            put(&mut self.next, &key.1);
+            put(&mut self.next, &body);
+            put(&mut self.next, code);
+            self.saved += 1;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> (Vec<u8>, String) {
+        let stats = format!("reused {}\nemitted {}\n", self.reused, self.emitted);
+        (encoding::with_checksum(self.next), stats)
+    }
+}

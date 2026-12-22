@@ -10,12 +10,14 @@ struct Posting {
     start: u32,
     end: u32,
     last: u32,
-    tail: Vec<u32>,
+    // Sorted IDs make the width change a single split, never a conversion.
+    tail: Vec<u16>,
+    wide: Vec<u32>,
 }
 
 impl Posting {
     fn new(row: u32) -> Self {
-        Self { start: row, end: row + 1, last: row, tail: Vec::new() }
+        Self { start: row, end: row + 1, last: row, tail: Vec::new(), wide: Vec::new() }
     }
 
     // Rows arrive in order. Keep the last ID beside the range so a
@@ -23,21 +25,26 @@ impl Posting {
     fn append(&mut self, row: u32) {
         if row == self.last { return; }
         if row == self.end { self.end = row + 1; }
-        else { self.tail.push(row); }
+        else if row <= u16::MAX as u32 { self.tail.push(row as u16); }
+        else { self.wide.push(row); }
         self.last = row;
     }
 
-    fn len(&self) -> usize { (self.end - self.start) as usize + self.tail.len() }
+    fn len(&self) -> usize { (self.end - self.start) as usize + self.tail.len() + self.wide.len() }
 
     fn get(&self, i: usize) -> Option<u32> {
         let run = (self.end - self.start) as usize;
-        if i < run { Some(self.start + i as u32) } else { self.tail.get(i - run).copied() }
+        if i < run { return Some(self.start + i as u32); }
+        let j = i - run;
+        if j < self.tail.len() { Some(self.tail[j] as u32) }
+        else { self.wide.get(j - self.tail.len()).copied() }
     }
 }
 
-// One slot per possible byte pair. Slot zero is the shared empty posting.
+// Slot zero is the shared empty posting. Valid UTF-8 never contains 0xff,
+// so even with this sentinel all distinct pair IDs fit in a u16.
 struct Pairs {
-    slots: Vec<u32>,
+    slots: Vec<u16>,
     lists: Vec<Posting>,
 }
 
@@ -47,11 +54,9 @@ fn pair(bytes: &[u8], i: usize) -> usize {
 
 impl Pairs {
     fn new() -> Self {
-        let mut slots = Vec::with_capacity(65536);
-        for _ in 0..65536 { slots.push(0); }
         let mut lists = Vec::new();
-        lists.push(Posting { start: 0, end: 0, last: 0, tail: Vec::new() });
-        Self { slots, lists }
+        lists.push(Posting { start: 0, end: 0, last: 0, tail: Vec::new(), wide: Vec::new() });
+        Self { slots: Vec::zeroed(65536), lists }
     }
 
     fn append(&mut self, row: u32, bytes: &[u8]) {
@@ -61,7 +66,7 @@ impl Pairs {
             key = (key << 8) | byte as u16;
             let slot = &mut self.slots[key as usize];
             if *slot == 0 {
-                *slot = self.lists.len() as u32;
+                *slot = self.lists.len() as u16;
                 self.lists.push(Posting::new(row));
             } else {
                 self.lists[*slot as usize].append(row);
@@ -81,7 +86,10 @@ impl Pairs {
 
 pub struct TextList {
     text: String,
-    ends: Vec<usize>,
+    // Ends are monotonic. Only a corpus exceeding 4 GiB needs wide offsets;
+    // crossing that boundary never widens or copies the existing rows.
+    ends: Vec<u32>,
+    wide: Vec<usize>,
     query: String,
     hits: Vec<u32>,
     pairs: Option<Pairs>,
@@ -89,8 +97,15 @@ pub struct TextList {
 
 impl TextList {
     pub fn with_capacity(rows: usize, bytes: usize) -> Self {
-        Self { text: String::with_capacity(bytes), ends: Vec::with_capacity(rows),
+        Self { text: String::with_capacity(bytes), ends: Vec::with_capacity(rows), wide: Vec::new(),
                query: String::new(), hits: Vec::new(), pairs: None }
+    }
+
+    fn rows(&self) -> usize { self.ends.len() + self.wide.len() }
+
+    fn end(&self, i: usize) -> usize {
+        if i < self.ends.len() { self.ends[i] as usize }
+        else { self.wide[i - self.ends.len()] }
     }
 
     /// Trade additional storage and one pass over the labels for faster
@@ -100,7 +115,8 @@ impl TextList {
         let mut index = Pairs::new();
         let mut start = 0;
         let bytes = self.text.as_bytes();
-        for (row, &end) in self.ends.iter().enumerate() {
+        for row in 0..self.rows() {
+            let end = self.end(row);
             index.append(row as u32, &bytes[start..end]);
             start = end;
         }
@@ -108,14 +124,16 @@ impl TextList {
     }
 
     pub fn push(&mut self, value: &str) {
-        core::assert!(self.ends.len() < u32::MAX as usize);
-        let row = self.ends.len() as u32;
+        core::assert!(self.rows() < u32::MAX as usize);
+        let row = self.rows() as u32;
         if let Some(index) = &mut self.pairs { index.append(row, value.as_bytes()); }
         if !self.query.is_empty() && self.direct().is_none() && value.contains(self.query.as_str()) {
             self.hits.push(row);
         }
         self.text.push_str(value);
-        self.ends.push(self.text.len());
+        let end = self.text.len();
+        if end <= u32::MAX as usize { self.ends.push(end as u32); }
+        else { self.wide.push(end); }
     }
 
     // A two-byte query is the posting list itself: don't allocate, copy
@@ -126,26 +144,26 @@ impl TextList {
     }
 
     pub fn len(&self) -> usize {
-        if self.query.is_empty() { self.ends.len() }
+        if self.query.is_empty() { self.rows() }
         else if let Some(ids) = self.direct() { ids.len() }
         else { self.hits.len() }
     }
 
     fn row(&self, i: usize) -> &str {
-        let start = if i == 0 { 0 } else { self.ends[i - 1] };
-        &self.text.as_str()[start..self.ends[i]]
+        let start = if i == 0 { 0 } else { self.end(i - 1) };
+        &self.text.as_str()[start..self.end(i)]
     }
 
     pub fn get(&self, i: usize) -> Option<&str> {
         if self.query.is_empty() {
-            if i >= self.ends.len() { return None; }
+            if i >= self.rows() { return None; }
             Some(self.row(i))
         } else if let Some(ids) = self.direct() { Some(self.row(ids.get(i)? as usize)) }
         else { Some(self.row(*self.hits.get(i)? as usize)) }
     }
 
-    // Screen by both endpoints. A bit marks the LAST byte of a candidate;
-    // carry holds the starts whose endpoints fall in the next block.
+    // Compare two overlapping windows at the same lane offsets. One mask
+    // extraction yields candidate starts, even across a 64-byte boundary.
     // Bound the interior comparison; leave long needles to str::find.
     #[inline(never)]
     fn scan_short(&mut self, needle: &[u8]) {
@@ -153,48 +171,43 @@ impl TextList {
         let last = needle.len() - 1;
         let first_byte = u8x64::splat(needle[0]);
         let last_byte = u8x64::splat(needle[last]);
-        let mut rest = bytes;
         let mut i = 0;
         let mut skip = 0;
-        let mut carry = 0;
-        while let Some((chunk, tail)) = rest.split_first_chunk::<64>() {
-            let at = bytes.len() - rest.len();
-            let block = u8x64::from_array(*chunk);
-            let first = block.simd_eq(first_byte).to_bitmask();
-            let mut candidates = first;
-            if last != 0 {
-                candidates = (first << last) | carry;
-                carry = first >> (64 - last);
-                if candidates != 0 { candidates &= block.simd_eq(last_byte).to_bitmask(); }
-            }
+        let mut at = 0;
+        while at + 64 + last <= bytes.len() {
+            let first = u8x64::from_slice(&bytes[at..]).simd_eq(first_byte);
+            let mut candidates = if last == 0 { first.to_bitmask() } else {
+                let end = u8x64::from_slice(&bytes[at+last..]).simd_eq(last_byte);
+                (first & end).to_bitmask()
+            };
             while candidates != 0 {
-                let pos = at + candidates.trailing_zeros() as usize - last;
+                let pos = at + candidates.trailing_zeros() as usize;
                 candidates &= candidates - 1;
                 if pos < skip { continue; }
                 if last > 1 && bytes[pos+1..pos+last] != needle[1..last] { continue; }
+                let offset = pos as u32;
                 // Dense matches usually fall in the very next row. Across
                 // gaps one ordered end offset rules out eight rows at once.
-                if self.ends[i] <= pos {
+                if self.ends[i] <= offset {
                     i += 1;
-                    while i + 8 <= self.ends.len() && self.ends[i+7] <= pos { i += 8; }
-                    while self.ends[i] <= pos { i += 1; }
+                    while i + 8 <= self.ends.len() && self.ends[i+7] <= offset { i += 8; }
+                    while self.ends[i] <= offset { i += 1; }
                 }
                 // A repeated occurrence can be skipped, and a match
                 // crossing this boundary cannot be followed by a valid
                 // occurrence starting earlier than the next row.
-                skip = self.ends[i];
+                skip = self.ends[i] as usize;
                 if pos + last < skip { self.hits.push(i as u32); }
                 i += 1;
             }
-            rest = tail;
+            at += 64;
         }
-        // Include starts from the preceding block, not just the tail.
-        let mut at = (bytes.len() - rest.len()).saturating_sub(last).max(skip);
+        at = at.max(skip);
         while at + last < bytes.len() {
             if bytes[at] == needle[0] && bytes[at..=at+last] == *needle {
-                while self.ends[i] <= at { i += 1; }
-                if at + last < self.ends[i] { self.hits.push(i as u32); }
-                at = self.ends[i];
+                while self.ends[i] <= at as u32 { i += 1; }
+                if at + last < self.ends[i] as usize { self.hits.push(i as u32); }
+                at = self.ends[i] as usize;
                 i += 1;
             } else { at += 1; }
         }
@@ -214,13 +227,14 @@ impl TextList {
         let blocks = self.text.len() / 64;
         if query.len() == 2 && self.pairs.is_some() {
             self.hits.clear();
-        } else if matches!(query.len(), 1..=16) && (!narrow || self.hits.len() > blocks)
+        } else if self.wide.is_empty() && matches!(query.len(), 1..=16) && (!narrow || self.hits.len() > blocks)
             && candidates.is_none_or(|ids| ids.len() > blocks) {
             self.hits.clear();
             self.scan_short(query.as_bytes());
         } else if let Some(ids) = candidates && (!narrow || ids.len() < self.hits.len()) {
             self.hits.clear();
-            for id in (ids.start..ids.end).chain(ids.tail.iter().copied()) {
+            let tail = ids.tail.iter().map(|&id| id as u32);
+            for id in (ids.start..ids.end).chain(tail).chain(ids.wide.iter().copied()) {
                 if self.row(id as usize).contains(query) { self.hits.push(id); }
             }
         } else if narrow {
@@ -242,8 +256,8 @@ impl TextList {
                 let mut i = 0;
                 while let Some(offset) = self.text.as_str()[start..].find(query) {
                     let found = start + offset;
-                    while self.ends[i] <= found { i += 1; }
-                    start = self.ends[i];
+                    while self.end(i) <= found { i += 1; }
+                    start = self.end(i);
                     if query.len() <= start - found { self.hits.push(i as u32); }
                     i += 1;
                 }

@@ -20,12 +20,13 @@ pub struct App {
     query: u8,
     indexed: bool,
     count: usize,
+    detail: usize, // One-based position in the current results, or zero for the list.
     nanos: i64,
 }
 
 impl Application for App {
     type Message = u8;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
     fn scene_only() -> bool { true }
     fn scene_worker() -> bool { true }
     fn init() -> Self {
@@ -34,7 +35,7 @@ impl Application for App {
             let label = Text::<12>::number("Parcel ", i, "").unwrap();
             labels.push(label.as_str());
         }
-        Self { count: labels.len(), labels, query: 0, indexed: false, nanos: -1 }
+        Self { count: labels.len(), labels, query: 0, indexed: false, detail: 0, nanos: -1 }
     }
 
     fn update(&mut self, event: Event<u8>) -> Reply {
@@ -53,6 +54,9 @@ impl Application for App {
                 self.labels.filter("420");
                 self.query = 2;
             }
+            Event::Press(4) => { self.detail += 1; return Reply::RENDER; }
+            Event::Press(5) => { self.detail = 0; return Reply::RENDER; }
+            Event::Press(6) => { self.detail -= 1; return Reply::RENDER; }
             _ => return Reply::QUIET,
         }
         // Resolve the result, including the posting-list lookup, before
@@ -66,6 +70,24 @@ impl Application for App {
     fn view(&self, ui: &mut Screen<u8>) {
         let count = self.count;
         let theme = ui.theme();
+        if self.detail != 0 {
+            ui.themed_page(2, theme);
+            let position = self.detail;
+            let parcel = self.labels.get(position - 1).unwrap();
+            let mut number = 0u32;
+            for &digit in &parcel.as_bytes()[7..] { number = 10 * number + (digit - b'0') as u32; }
+            ui.panel(6, ui.scaled(56), &Label(Style::Title, parcel));
+            ui.panel(7, ui.scaled(32), &Label(Style::Note, &format!("{position} of {count}")));
+            ui.panel(8, ui.scaled(56), &Label(Style::Body, &format!("Sorting lane {}", number % 97 + 1)));
+            if position < count {
+                ui.action_button(9, 4, theme, Button::Primary, "Next parcel");
+            }
+            if position > 1 {
+                ui.action_button(10, 6, theme, Button::Secondary, "Previous parcel");
+            }
+            ui.action_button(11, 5, theme, Button::Cancel, "Back");
+            return;
+        }
         ui.themed_page(1, theme);
         let title = format!("{count} parcels");
         let name = match self.query {
@@ -87,18 +109,25 @@ impl Application for App {
         } else if self.query == 1 {
             ui.action_button(4, 3, theme, Button::Secondary, "Refine to 420");
         }
+        if self.query != 0 {
+            let first = self.labels.get(0).unwrap();
+            ui.action_button(5, 4, theme, Button::Secondary, &format!("Open {first}"));
+        }
         ui.text_list(count, ui.scaled(56));
     }
     fn list_row(&self, index: usize) -> Option<&str> { self.labels.get(index) }
-    // Persist only the query. The optional index is a disposable acceleration structure.
-    fn save(&self, out: &mut Writer) { out.byte(self.query); }
+    // Persist the query and screen, not the disposable search index.
+    fn save(&self, out: &mut Writer) { out.byte(self.query); out.word(self.detail as u32); }
     fn restore(input: &mut Reader) -> Option<Self> {
         let query = input.byte()?;
-        if query > 2 { return None; }
+        let detail = input.word()? as usize;
+        if query > 2 || query == 0 && detail != 0 { return None; }
         let mut app = Self::init();
         app.query = query;
         if query != 0 { app.labels.filter(if query == 1 { "42" } else { "420" }); }
         app.count = app.labels.len();
+        if detail > app.count { return None; }
+        app.detail = detail;
         Some(app)
     }
 }

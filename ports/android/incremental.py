@@ -14,9 +14,10 @@ def digest(path):
 
 
 def identity(path):
-    path = path.resolve(strict=True)
+    # stat follows symlinks in one syscall. Also key the invocation path:
+    # some compiler drivers select their mode from argv[0].
     info = path.stat()
-    return str(path), info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
+    return os.path.abspath(path), info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns
 
 
 class Objects:
@@ -30,7 +31,7 @@ class Objects:
             self.seed.update(os.fsencode(os.getenv('CCC_OVERRIDE_OPTIONS', '')))
 
     @contextmanager
-    def compiling(self, output, *, tools, flags, inputs, companions=()):
+    def compiling(self, output, *, tools, flags, inputs, companions=(), fingerprint=digest):
         """Restore all outputs together; a missing interface or layout invalidates the unit."""
         if self.directory is None:
             yield True
@@ -42,7 +43,7 @@ class Objects:
         stamp.update(os.fsencode(repr((identities, list(map(str, flags))))))
         for path in inputs:
             stamp.update(os.fsencode(path.name) + b'\0')
-            stamp.update(digest(path))
+            stamp.update(fingerprint(path))
         key = stamp.digest()
         outputs = (output, *companions)
         hit = all(self.restore(path, key) for path in outputs)

@@ -36,11 +36,12 @@ def cli(*args, reject=None, password=None):
 def check(mode, package, signer):
     path = folder / 'build' / f'my-app-arm64-v8a-{mode}.apk'
     with ZipFile(path) as archive:
-        archive.getinfo('lib/arm64-v8a/librattle.so')
+        if b'rattle_reload_v1' in archive.read('lib/arm64-v8a/librattle.so'):
+            raise AssertionError('reload code exported by a regular build')
         if any(name.endswith(('.dex', '.p12', '.jks')) for name in archive.namelist()):
             raise AssertionError('unexpected application DEX or keystore')
     manifest = subprocess.check_output([apk.TOOLS / 'aapt2', 'dump', 'badging', path], text=True)
-    if f"name='{package}' versionCode='42' versionName='2.1-beta'" not in manifest:
+    if 'application-debuggable' in manifest or f"name='{package}' versionCode='42' versionName='2.1-beta'" not in manifest:
         raise AssertionError(manifest)
     apk.run(apk.TOOLS / 'zipalign', '-c', '-P', '16', '4', path)
     verify = subprocess.run([apk.TOOLS / 'apksigner', 'verify', '--print-certs', path], text=True,
@@ -96,7 +97,7 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
     cli(*release, '--no-cache')
     if hashlib.sha256(unsigned.read_bytes()).digest() != edited:
         raise AssertionError('incremental and clean APKs differ after a screen edit')
-    source.write_bytes(before + b'\\npub fn broken() -> bool { 7u32 }\\n')
+    source.write_bytes(before + b'\npub fn broken() -> bool { 7u32 }\n')
     cli(*release, reject='bool')
     if hashlib.sha256(unsigned.read_bytes()).digest() != edited:
         raise AssertionError('invalid Rattle input replaced a working APK')
@@ -130,6 +131,11 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
             if initial == debug.read_bytes():
                 raise AssertionError('atomic save was ignored after a frontend failure')
             check('debug', 'dev.example.reader.debug', 'Rattle local debug')
+            label_edit = debug.read_bytes()
+            source.write_bytes(source.read_bytes().replace(b'GOAL: u32 = 30', b'GOAL: u32 = 45'))
+            rebuilt()
+            if label_edit == debug.read_bytes():
+                raise AssertionError('the resident compiler missed a changed constant')
         finally:
             watcher.send_signal(signal.SIGINT)
     incremental_debug = debug.read_bytes()

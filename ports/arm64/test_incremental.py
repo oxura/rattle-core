@@ -1,0 +1,83 @@
+#!/usr/bin/env -S python3 -E -s -S -B
+# SPDX-License-Identifier: Apache-2.0
+"""Compare edited scalar links byte-for-byte with fresh, uncached assembly."""
+
+import argparse
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from build import ROOT, dev, prepare_link
+
+
+SOURCE = '''#![dialect(Rust)]
+#[repr(C)]
+struct Pair { small: u8, wide: u64 }
+static OFFSET: u64 = 11;
+const STEP: u64 = 3;
+unsafe extern "C" { fn first(v: u64) -> u64; fn second(v: u64) -> u64; }
+
+fn same<T>(x: T) -> T { x }
+fn leaf(x: u64) -> u64 { x.wrapping_add(STEP) }
+fn other(x: u64) -> u64 { unsafe { first(same(x as u16) as u64) } }
+fn stable(x: u64) -> u64 {
+    let pair = same(Pair { small: same(x as u8), wide: leaf(x) });
+    let sum = pair.wide.wrapping_add(pair.small as u64).wrapping_add(OFFSET);
+    unsafe { second(sum) }
+}
+pub fn rattle_entry(_p: *mut u8, n: u64, a: u32, _b: u32) -> u64 {
+    stable(n).wrapping_add(same(a) as u64)
+}
+'''
+
+
+def exercise(work, linker):
+    source = work / 'edit.rt'
+    graph = [(dev.Target('', 'edit'), '/standalone.rt', [dev.CORE])]
+    previous = work / 'previous.codegen'
+
+    def link(text):
+        source.write_text(text)
+        command, bodies = prepare_link(ROOT, graph, 'aarch64-scalar', work, source_file=source)
+        if linker:
+            command[command.index('/link') - 1] = linker
+        subprocess.run(command + bodies, check=True)
+        program = work / 'program'
+        clean = program.read_bytes()
+        program.unlink()
+        command[command.index('aarch64-scalar')] = 'aarch64-scalar-incremental'
+        subprocess.run(command + bodies, check=True)
+        assert clean == program.read_bytes(), 'cached assembly diverged from a clean link'
+        (work / 'next.codegen').replace(previous)
+        counts = dict(line.split() for line in (work / 'codegen.stats').read_text().splitlines())
+        return clean, int(counts['reused']), int(counts['emitted'])
+
+    original, hits, total = link(SOURCE)
+    assert hits == 0 and total > 0
+    assert link(SOURCE) == (original, total, 0)
+    # Reorder both function and import discovery; the old stable() still calls
+    # leaf(), same::<Pair>(), same::<u8>() and second() under different labels.
+    edit = SOURCE.replace('stable(n)', 'other(n).wrapping_add(stable(n))')
+    changed, hits, emitted = link(edit)
+    assert changed != original and hits and emitted
+    constant = edit.replace('STEP: u64 = 3', 'STEP: u64 = 5')
+    updated, hits, emitted = link(constant)
+    assert updated != changed and hits and emitted
+    data = constant.replace('OFFSET: u64 = 11', 'OFFSET: u64 = 13')
+    refreshed, hits, _ = link(data)
+    assert refreshed != updated and hits
+    layout = data.replace('small: u8, wide: u64', 'wide: u64, small: u8')
+    reordered, hits, emitted = link(layout)
+    assert reordered != refreshed and hits == 0 and emitted
+    # An interrupted record is a cold start, not a source of partial code.
+    previous.write_bytes(previous.read_bytes()[:-1])
+    assert link(layout) == (reordered, 0, emitted)
+    print('ARM64 scalar: edited functions, generic calls, imports, constants, statics and layout match clean links')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--linker', type=Path, help='private test build of arm64-link')
+    args = parser.parse_args()
+    with TemporaryDirectory() as folder:
+        exercise(Path(folder), args.linker)

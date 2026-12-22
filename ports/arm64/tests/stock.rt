@@ -25,6 +25,42 @@ fn replace(mut record: [u8; 48], value: u8) -> [u8; 48] {
     record
 }
 
+// Read and write records at odd offsets. The final D/Q must stay
+// inside the record and preserve the neighboring canaries.
+#[inline(never)]
+fn edges<const N: usize>(seed: u8) -> bool {
+    let mut bytes = [seed; N];
+    bytes[0] = 1;
+    bytes[31] = 31;
+    bytes[N - 1] = 99;
+    let mut packed = [[0xa5u8; N]; 3];
+    packed[1] = bytes;
+    bytes[31] = 2;
+    let saved = packed[1];
+    packed[1][0] = 3;
+    if packed[0][N - 1] != 0xa5 || packed[2][0] != 0xa5 || bytes[31] != 2 { return false; }
+    for i in 0..N {
+        let expected = if i == 0 { 1 } else if i == 31 { 31 } else if i == N - 1 { 99 } else { seed };
+        if saved[i] != expected { return false; }
+    }
+    true
+}
+
+// Include a partial last vector, an exact vector, and a counted loop.
+// Multi-byte elements must repeat as words, not as their low byte.
+#[inline(never)]
+fn repeated(half: u16, word: u32, full: u64) -> bool {
+    let short = [half; 7];
+    let halves = [half; 9];
+    let words = [word; 4];
+    let long = [full; 21];
+    for i in 0..7 { if short[i] != half { return false; } }
+    for i in 0..9 { if halves[i] != half { return false; } }
+    for i in 0..4 { if words[i] != word { return false; } }
+    for i in 0..21 { if long[i] != full { return false; } }
+    true
+}
+
 #[inline(never)]
 fn update(mut rows: [[u8; 17]; 65], i: usize) -> [[u8; 17]; 65] {
     rows[i][0] = rows[64][16];
@@ -46,10 +82,16 @@ fn byte_lanes(bytes: [u8; 64]) -> bool {
     let difference = (input - u8x64::splat(1)).to_array();
     let clipped = input.saturating_sub(pivot).to_array();
     let unequal = input.simd_ne(pivot).to_simd().to_array();
+    // The immediate consumer can reuse a broadcast register; later
+    // operations still need all four chunks from the original home.
+    let mark = u8x64::splat(bytes[31]);
+    let marked = input.simd_eq(mark).to_bitmask();
+    let keep = mark.to_array();
     let high = input.simd_ge(pivot).to_bitmask();
     let low = input.simd_lt(pivot).to_bitmask();
     for i in 0..64 {
         let x = bytes[i];
+        if keep[i] != bytes[31] || (marked >> i) & 1 != (x == bytes[31]) as u64 { return false; }
         if sum[i] != x.wrapping_add(128) || difference[i] != x.wrapping_sub(1)
             || clipped[i] != x.saturating_sub(128) || unequal[i] != if x == 128 { 0 } else { -1 }
             || (high >> i) & 1 != (x >= 128) as u64 || (low >> i) & 1 != (x < 128) as u64 {
@@ -68,7 +110,22 @@ fn arithmetic(n: u32, wide: u64) -> bool {
         && wide / 64 == 0x03ff_ffff_ffff_ffc0 && wide % 64 == 1
 }
 
+#[inline(never)]
+fn word_ops(a: u32, b: u32) -> bool {
+    let x = a as i32;
+    let y = b as i32;
+    let sum = a.wrapping_add(b);
+    if sum != 0 || a.wrapping_sub(b) != 0xffff_fffe || a.wrapping_mul(b) != u32::MAX { return false; }
+    if x.min(y) != -1 || x.max(y) != 1 || a.min(b) != 1 || a.max(b) != u32::MAX { return false; }
+    (a ^ b) as u64 == 0xffff_fffe && (a & b) as u64 == 1 && (a | b) as u64 == 0xffff_ffff
+        && a.saturating_add(b) == u32::MAX && b.saturating_sub(a) == 0
+}
+
 fn main() -> u8 {
+    if !edges::<33>(4) || !edges::<40>(5) || !edges::<47>(6) || !edges::<49>(7)
+        || !edges::<56>(8) || !edges::<63>(9) { return 18; }
+    if !repeated(0x1234, 0x89ab_cdef, 0x7654_3210_fedc_ba98) { return 19; }
+    if !word_ops(u32::MAX, 1) { return 20; }
     // A repeat can read the previous element in 16-byte chunks only
     // when the initial element already contains that many bytes.
     let pattern = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
@@ -81,22 +138,23 @@ fn main() -> u8 {
     if batch[64][16] != 17 || first[64][16] != 20 || first[21][0] != 1
         || next[21][0] != 20 || next[25][0] != 24 || next[64][16] != 25 { return 15; }
     let narrow = [[1u8, 2, 3]; 23];
-    let exact = [[0x0123456789abcdefu64, 0xfedcba9876543210]; 17];
+    let exact = [[0x0123456789abcdefu64, 0xfedcba9876543210]; 18];
     let odd = [pattern; 11];
     // Exactly 32 bytes can use paired loads. The second load must see
-    // the first store, and a 33-byte stride leaves an exact scalar tail.
+    // the first store. The 33-byte stride leaves both an odd chunk
+    // after a two-chunk loop and a final single byte after the vector.
     let mut pair = [9u8; 32];
     pair[0] = 10;
     pair[31] = 11;
     let twice = [pair; 3];
     let mut unaligned = [5u8; 33];
     unaligned[32] = 6;
-    let wide = [unaligned; 8];
-    if twice[2][0] != 10 || twice[2][31] != 11 || wide[7][0] != 5 || wide[7][32] != 6 { return 17; }
+    let wide = [unaligned; 18];
+    if twice[2][0] != 10 || twice[2][31] != 11 || wide[17][0] != 5 || wide[17][32] != 6 { return 17; }
     for i in 0..23 {
         if narrow[i][i % 3] != (i % 3) as u8 + 1 { return 4; }
     }
-    for i in 0..17 {
+    for i in 0..18 {
         if exact[i][0] != 0x0123456789abcdef || exact[i][1] != 0xfedcba9876543210 { return 5; }
     }
     for i in 0..11 {

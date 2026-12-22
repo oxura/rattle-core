@@ -53,17 +53,23 @@ impl Display {
             self.close();
         }
     }
+    // A replacement model can reuse page revisions. Drop even an unsubmitted
+    // transition capture, but keep the renderer header and immutable masks.
+    pub fn invalidate(&mut self) {
+        self.pending = false;
+        self.retained = [None; 9];
+        self.transition = None;
+        self.start = 0;
+        self.need_basis = true;
+        self.commands.truncate(HEADER);
+    }
     pub fn close(&mut self) {
         if !self.images.is_null() {
             unsafe { rattle_images_close(self.images); }
             self.images = core::ptr::null_mut();
         }
-        self.pending = false;
-        self.retained = [None; 9];
+        self.invalidate();
         self.renderer.close();
-        self.transition = None;
-        self.start = 0;
-        self.need_basis = true;
         self.commands.clear();
         self.masks = Vec::new();
         self.keys = Vec::new();
@@ -439,7 +445,9 @@ impl Display {
         let cache = p.layer == 35 && p.bar == 0 && selected == 0 && p.images == 0 && p.groups.is_empty();
         if cache && self.reuse(h, 0, p.revision, p.scroll) { return Some(()); }
         let base = self.commands.len();
-        let slack = if cache && p.step == 0 { view / 3 } else { 0 };
+        // Populate changes the revision before a row outside the prefetched
+        // window can enter the viewport. Reuse that window for sub-row moves.
+        let slack = if cache { view / 3 } else { 0 };
         if p.layer != 35 {
             let inset = if p.layer == 46 { 0.0 } else { h.gutter() as f32 / 2.0 };
             let round = 24.0 * h.dp();
@@ -471,7 +479,7 @@ impl Display {
             let text = &p.text[start+4..end];
             start = end;
             let y = p.list_top + (p.first as i32 + i as i32)*p.step - p.scroll;
-            if y >= view || y + p.step <= 0 || text.is_empty() { continue; }
+            if y >= view + slack || y + p.step <= -slack || text.is_empty() { continue; }
             let scale = self.row(h, y, 0, 1, 1, 1);
             self.label(h, text, 1, 0, h.ink(), [0.0, 0.0, 1.0, p.step as f32/h.dp()], scale)?;
         }

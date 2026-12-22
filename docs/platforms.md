@@ -221,8 +221,8 @@ git -C "$work/upstream" fetch --no-tags --depth=1 --filter=blob:none origin 5a4e
 git -C "$work/upstream" checkout FETCH_HEAD -- port-macos/rattle-arm64 LICENSE NOTICE
 port="$work/upstream/port-macos/rattle-arm64"
 patch --fuzz=0 -d "$port" -p1 < ports/android/llvm.patch
-cargo build --frozen --manifest-path "$port/Cargo.toml"
-translator="$port/target/debug/rattle-arm64"
+cargo build --release --frozen --manifest-path "$port/Cargo.toml"
+translator="$port/target/release/rattle-arm64"
 ./ports/android/apk.py --llvm "$translator" ports/android/bench/catalog.rt --probe ports/android/tests/catalog.c
 ./ports/android/apk.py --native --llvm "$translator" examples/pocket.rt --probe ports/android/tests/pocket.c
 adb install -r build/android/pocket-native-llvm.apk
@@ -287,7 +287,7 @@ For a large read-only list, end a full page with `ui.text_list(count, height_dp)
 
 [TextList](../sdk/ui/src/search.rt) stores UTF-8 labels contiguously. Literal, case-sensitive searches preserve row order and duplicates. Extending a query can reuse previous hits. A fresh scan of a short query screens up to 64 positions at once, verifies the interior bytes and rejects matches across rows.
 
-Call `index_pairs()` to trade memory (256 KiB plus posting lists) and a pass over the data for faster repeated searches. Each byte pair stores its first run of consecutive row IDs as a range and any remaining IDs individually. This saves space for shared fragments but offers little benefit on scattered matches. A two-byte query reads the posting directly. Longer queries verify the full match using the shortest posting or the previous result. When both are dense, short queries can use a contiguous vector scan instead. Appending a label updates both the index and the current result.
+Call `index_pairs()` to trade memory (128 KiB plus posting lists) and a pass over the data for faster repeated searches. Each byte pair stores its first run of consecutive row IDs as a range and any remaining IDs individually. Sparse IDs through 65,535 use 16 bits; larger IDs use 32. A two-byte query reads the posting directly. Longer queries verify the full match using the shortest posting or the previous result. When both are dense, short queries can use a contiguous vector scan instead. Appending a label updates both the index and the current result.
 
 In a `scene_only` app, opt into `scene_worker()` for background cold initialization and press events. Input is suspended during a transaction. Save and close wait for it to finish. Model restoration from an Android instance-state bundle and visible row lookup are synchronous: keep them cheap.
 
@@ -345,6 +345,7 @@ The optional [benchmarks](../ports/android/bench) use Java Views, Kotlin Views a
 
 - **Level** compares four implementations of a 0–100 slider, percentage and Reset action. Start at 25%, move into the 70s and reset. To add NativeActivity as a fifth case, install [Level without DEX](#nativeactivity-without-application-dex) and pass `--native` to `measure.py`. This mode locates the thumb, track and Reset button in RGBA8888 screenshots. Use portrait, light mode, default font scale and no overlays.
 - **Parcels** compares Rattle, Java Views and Compose. Each process builds 50,000 labels (`Parcel 1` through `Parcel 50000`). **Find 42** performs a fresh substring scan. All three implementations retain all 2,475 matches in order for scrolling. Java and Kotlin keep references to strings; Rattle keeps row IDs. `scan_us` measures selection, not construction, dispatch, layout or presentation. `scroll_p95_ms` is the 95th percentile of observed presentation intervals during a swipe. Rebuild the reference APKs before comparing: earlier versions retained only 512 matches.
+- **Parcel journey** adds Kotlin Views. [The runner](../ports/android/bench/journey.py) verifies a cold launch, the filtered result count, opening Parcel 42, advancing to Parcel 142 and returning with system Back. It checks the resulting screen after each step, outside the timing interval. `*_present_ms` measures input injection to the next app buffer, which can be press feedback. Rebuild `pulse.jar` and all four catalogs together. This uses the standard Rattle activity, not the DEX-free host.
 - Run `python3 ports/android/bench/measure.py emulator-5554 --index` separately to measure the Rattle catalog's **Build index**, **Find 42** and **Refine to 420** actions, including PSS before and after construction. The index is optional, discarded on recreation and never built by `--catalog`. Rebuild the catalog before measuring: it now displays indexed lookups in nanoseconds. The runner converts them to fractional microseconds in `lookup_us`. Clock overhead matters for such short operations. Do not compare `lookup_us` with another app's full scan as a language speedup.
 
 ```sh
@@ -354,7 +355,7 @@ bench=ports/android/bench
 gradle -p "$bench" assembleRelease
 adb install -r build/android/level.apk
 adb install -r build/android/catalog.apk
-for app in javaViews views compose catalog catalogCompose; do
+for app in javaViews views compose catalog catalogViews catalogCompose; do
   adb install -r "$bench/$app/build/outputs/apk/release/$app-release.apk"
 done
 platform="$ANDROID_HOME/platforms/android-35/android.jar"
@@ -363,6 +364,7 @@ javac --release 11 -cp "$platform" -d build/android "$bench/Pulse.java"
 adb push build/android/pulse.jar /data/local/tmp/pulse.jar
 python3 "$bench/measure.py" "$ANDROID_SERIAL" --runs 5
 python3 "$bench/measure.py" "$ANDROID_SERIAL" --catalog --runs 3
+python3 "$bench/journey.py" "$ANDROID_SERIAL" --runs 3
 ```
 
 The runner rotates launch order, force-stops only these apps, checks slider and Reset results, and prints JSON samples and medians. `activity_ms` is `am start -W` TotalTime. `first_surface_ms` estimates time from a shell uptime sample to the first presented app buffer (10 ms clock granularity, includes launch overhead). PSS is a point-in-time sample after UI discovery. `move_present_ms` measures from a synthetic MOVE to the next SurfaceFlinger presentation of the app layer, not the first changed pixel or physical touch-to-photon latency.

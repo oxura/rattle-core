@@ -3,6 +3,9 @@
 // live in native.rt; this adapter owns only OS handles and callback plumbing.
 #include "activity.h"
 #include "jobs.h"
+#ifdef RATTLE_HOT
+#include "reload.h"
+#endif
 #include <arpa/inet.h>
 #include <android/api-level.h>
 #ifndef RATTLE_VULKAN
@@ -288,12 +291,19 @@ void android_main(struct android_app *app) {
 #endif
     JavaVM *vm = app->activity->vm;
     bool attached = (*vm)->AttachCurrentThread(vm, &h.env, NULL) == JNI_OK;
+#ifdef RATTLE_HOT
+    int reload = reload_start(&h);
+#else
     h.model = calloc(1, 81920);
+#endif
     h.engine = calloc(1, rattle_entry(NULL, SIZE, 0, 0));
     pthread_mutex_lock(&app->mutex);
     app->userData = &h;
     pthread_mutex_unlock(&app->mutex);
     bool initialized = attached && h.clock && h.engine && h.model && init_masks(&h);
+#ifdef RATTLE_HOT
+    initialized = initialized && reload >= 0;
+#endif
     if (initialized) {
         app->onAppCmd = command;
         app->onInputEvent = input;
@@ -311,6 +321,10 @@ void android_main(struct android_app *app) {
         // A wake can coincide with another source, including a save request.
         if (h.editor.submitted && !h.failed)
             complete(&h, EDIT, editor_deliver(&h), false);
+#ifdef RATTLE_HOT
+        if (id == LOOPER_ID_USER && initialized && reload_receive(&h, reload))
+            complete(&h, FRAME, OK | REDRAW, false);
+#endif
         if (id >= 0 && source) source->process(app, source);
     }
 #ifndef RATTLE_VULKAN
@@ -324,6 +338,10 @@ void android_main(struct android_app *app) {
     release_text(&h);
 #endif
     free(h.engine);
+#ifdef RATTLE_HOT
+    reload_stop(&h, reload);
+#else
     free(h.model);
+#endif
     if (attached) (*vm)->DetachCurrentThread(vm);
 }

@@ -67,7 +67,7 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
-def llvm_object(tool, abi, graph, folder, imports, obj, optimize):
+def llvm_object(tool, abi, graph, folder, imports, obj, optimize, session):
     dev = arm64.dev
     bodies = [stem + '.rtb' for stem in dev.SDK_LIBS.values()]
     bodies.extend(label.name + '.rtb' for label, _, _ in graph)
@@ -77,12 +77,32 @@ def llvm_object(tool, abi, graph, folder, imports, obj, optimize):
                          '--chdir', '/work']
     # The translator can report unsupported MIR on stderr even on exit 0.
     mode = 'android-ir' if abi == ARM else 'android-x86_64-ir'
-    result = subprocess.run(box + ['/translate', mode, graph[-1][0].name, 'app.ll', *bodies],
+    dest = folder / ('app.ll' if optimize else 'ir')
+    if not optimize:
+        dest.mkdir()
+    result = subprocess.run(box + ['/translate', mode, graph[-1][0].name, dest.name, *bodies],
                             stderr=subprocess.PIPE, text=True, timeout=60)
     if result.returncode or result.stderr:
         hint = ' Rebuild the translator with the current llvm.patch for x86_64.' if abi == X64 else ''
         raise ValueError(f'LLVM translation failed for {abi}.{hint}\n{result.stderr.strip()}')
-    run(clang(abi), '-O2' if optimize else '-O0', '-fPIC', '-Werror', '-c', folder / 'app.ll', '-o', obj)
+    if optimize:
+        run(clang(abi), '-O2', '-fPIC', '-Werror', '-c', dest, '-o', obj)
+    else:
+        # The translator emits the data and declarations separately. Keep an
+        # object only if Clang's complete input is identical, not just its name.
+        parts = incremental.Objects(session.platform / 'ir' if session else None, [Path(__file__)])
+        flags = [f'--target={TRIPLES[abi]}-linux-android26', '-O0', '-fPIC', '-Werror']
+
+        def emit(source):
+            part = source.with_suffix('.o')
+            with parts.compiling(part, tools=[NDK / 'clang'], flags=flags, inputs=[source]) as needed:
+                if needed:
+                    run(NDK / 'clang', *flags, '-c', source, '-o', part)
+            return part
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            objects = list(workers.map(emit, sorted(dest.glob('*.ll'))))
+        run(NDK / 'ld.lld', '-r', *objects, '-o', obj)
     # Do not let an unmapped translator shim silently bind to a symbol in
     # an extension library. Optimization can legitimately remove imports.
     mapping = dict(line.split() for line in imports.read_text().splitlines())
@@ -95,11 +115,13 @@ def llvm_object(tool, abi, graph, folder, imports, obj, optimize):
 
 
 def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None, native_text=False, abi=ARM,
-           vulkan=False, cache=False, split=False):
+           vulkan=False, cache=False, split=False, session=None, hot=None):
     dev = arm64.dev
     # A low-level probe must always exercise both emitters, never a saved object.
     cached = cache and activity and not probe and not c_sources and project.is_file()
     variant = abi + apk_suffix(ARM, activity, llvm, native_text, vulkan)
+    if hot:
+        variant += '-hot'
     objects_dir = OUT / 'objects' / variant if cached else None
     scripts = (Path(__file__), Path(incremental.__file__), Path(arm64.__file__))
     cache_files = incremental.Objects(objects_dir, scripts)
@@ -131,33 +153,49 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         sdk_cache = None
         if cached:
             sdk_cache = incremental.Objects(objects_dir / graph[-1][0].name, scripts)
-        command, bodies = arm64.prepare_link(ROOT, graph, mode, folder, source_file=source, sdk_cache=sdk_cache)
+        compiler = session if model_only else None
+        command, bodies = arm64.prepare_link(ROOT, graph, mode, folder, source_file=source,
+                                             sdk_cache=sdk_cache, session=compiler)
         paths = [dev.SDK / path.removeprefix('/sdk/') if path.startswith('/sdk/') else folder / path
                  for path in bodies]
         tools = [arm64.OUT / 'arm64-link', cc, NDK / 'clang']
         if backend:
             tools.extend([backend, NDK / 'llvm-nm', NDK / 'llvm-objcopy'])
+            if model_only:
+                tools.append(NDK / 'ld.lld')
         elif model_only:
             tools.append(NDK / 'llvm-objcopy')
         obj = folder / ('model.o' if model_only else 'renderer.o' if split else 'app.o')
         flags = [abi, mode, graph[-1][0].name, obj.name, *bodies]
-        with cache_files.compiling(obj, tools=tools, flags=flags, inputs=paths) as needed:
+
+        def fingerprint(path):
+            if compiler and path.parent == dev.SDK / 'lib':
+                return compiler.sdk_digest(path)
+            return incremental.digest(path)
+
+        with cache_files.compiling(obj, tools=tools, flags=flags, inputs=paths, fingerprint=fingerprint) as needed:
             if needed:
-                run(*command, *bodies)
+                if compiler:
+                    compiler.link(folder, bool(backend))
+                else:
+                    run(*command, *bodies)
                 program = folder / 'program'
                 if backend:
-                    llvm_object(backend, abi, graph, folder, program, obj, not model_only)
+                    llvm_object(backend, abi, graph, folder, program, obj, not model_only, compiler)
                 else:
-                    run(clang(ARM), '-c', program.rename(folder / 'app.s'), '-o', obj)
+                    run(NDK / 'clang', '--target=aarch64-linux-android26', '-c',
+                        program.rename(folder / 'app.s'), '-o', obj)
                 if model_only:
-                    run(NDK / 'llvm-objcopy', '--redefine-sym', 'rattle_entry=rattle_model', obj)
+                    entry_name = 'rattle_startup' if hot else 'rattle_model'
+                    run(NDK / 'llvm-objcopy', '--redefine-sym', f'rattle_entry={entry_name}', obj)
         return obj
 
     def shared(name, *inputs):
         lib = work / name
         linker = clang(abi, 29) if native_text else cc
         graphics = ['-lvulkan'] if vulkan else ['-lGLESv3', '-lEGL']
-        run(linker, '-shared', f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
+        run(NDK / 'clang', '--target=' + linker.name.removesuffix('-clang'), '-shared',
+            f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
             '-Wl,--build-id=sha1,--icf=safe,--pack-dyn-relocs=android', '-s', *flags, *inputs, '-Wl,--as-needed',
             *graphics, '-landroid', '-llog', '-o', lib)
         return lib
@@ -218,8 +256,9 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
             exercise(abi, model, objects)
             print(f'Passed: {probe} with the application model')
 
-    draw = work / 'draw'
-    draw.mkdir()
+    platform_dir = session.platform if session else work
+    draw = platform_dir / 'draw'
+    draw.mkdir(exist_ok=True)
     if activity:
         if split:
             # The debug host crosses the same four-word boundary as a model
@@ -236,6 +275,9 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
             sources.append(PORT / 'bridge.c')
             if llvm:
                 sources.append(PORT / 'llvm.c')
+        if hot:
+            defines.append('-DRATTLE_HOT')
+            sources.append(PORT / 'reload.c')
         if vulkan:
             defines.append('-DRATTLE_VULKAN')
             sources.append(PORT / 'vulkan.c')
@@ -256,7 +298,11 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                 if path.name in ('bridge.c', 'llvm.c'):
                     compiler = cc
                     headers = ['-DNATIVE_ACTIVITY'] if path.name == 'bridge.c' else []
-            obj = work / (path.stem + '.o')
+                    if hot and path.name == 'bridge.c':
+                        headers.append('-DRATTLE_HOT')
+                elif path.name == 'reload.c':
+                    headers = [*defines, f'-DRATTLE_CHANNEL="{hot.channel}"']
+            obj = platform_dir / (path.stem + '.o')
             if not cached:
                 run(compiler, *options, *headers, '-c', path, '-o', obj)
                 return obj
@@ -270,16 +316,34 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                     run(compiler, *options, '-x', 'cpp-output', '-c', source, '-o', obj)
             return obj
 
-        with ThreadPoolExecutor(max_workers=4) as workers:
-            if split:
-                fixed = workers.submit(compile_units, units, draw)
-            host = workers.map(host_object, sources)
-            if split:
-                support = [compile_units(model_graph, work, standalone, model_only=True)]
-                code = fixed.result()
+        if hot and hot.device:
+            # No renderer, packaging or signing on this path.
+            if session:
+                adapters = [obj for obj in session.host[1] if obj.name in ('bridge.o', 'llvm.o')]
             else:
-                code = compile_units(units, draw, standalone)
-            glue_obj, *platform = host
+                adapters = [host_object(PORT / 'bridge.c')]
+                if llvm:
+                    adapters.append(host_object(PORT / 'llvm.c'))
+            obj = compile_units(model_graph, work, standalone, model_only=True)
+            return [shared('librattle-update.so', obj, *adapters, '-Wl,-Bsymbolic')]
+
+        if session and session.host:
+            code, objects = session.host
+            glue_obj, *platform = objects
+            support = [compile_units(model_graph, work, standalone, model_only=True)]
+        else:
+            with ThreadPoolExecutor(max_workers=4) as workers:
+                if split:
+                    fixed = workers.submit(compile_units, units, draw)
+                host = workers.map(host_object, sources)
+                if split:
+                    support = [compile_units(model_graph, work, standalone, model_only=True)]
+                    code = fixed.result()
+                else:
+                    code = compile_units(units, draw, standalone)
+                glue_obj, *platform = host
+            if session:
+                session.host = code, [glue_obj, *platform]
         return [shared('librattle.so', code, *support, glue_obj, *platform, *text, '-ljnigraphics', '-lz')]
 
     # Keep EGL out of the startup path of ordinary widget applications.
@@ -358,27 +422,29 @@ def image_assets(folder):
     return files
 
 
-def resources_apk(work, name, package_id, activity, native_text, vulkan, version, cache):
+def resources_apk(work, name, package_id, activity, native_text, vulkan, version, cache, hot=False):
     unsigned = work / 'unsigned.apk'
     if cache and not vulkan:
         files = sorted(p for p in (PORT / 'res').rglob('*') if p.is_file())
-        flags = [name, package_id, str(native_text), repr(version), *(p.relative_to(PORT) for p in files)]
+        flags = [name, package_id, str(native_text), repr(version), str(hot), *(p.relative_to(PORT) for p in files)]
         resources = incremental.Objects(OUT / 'objects', [Path(__file__), Path(incremental.__file__)])
         with resources.compiling(unsigned, tools=[TOOLS / 'aapt2', ANDROID], flags=flags,
                                  inputs=[PORT / 'NativeManifest.xml', *files]) as needed:
             if needed:
-                link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version)
+                link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version, hot)
     else:
-        link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version)
+        link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version, hot)
     return unsigned
 
 
-def link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version):
+def link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version, hot):
     res, gen = work / 'resources.zip', work / 'gen'
     gen.mkdir()
     manifest = work / 'AndroidManifest.xml'
     template = PORT / ('NativeManifest.xml' if activity else manifest.name)
     xml = template.read_text().replace('@string/app_name', name.replace('-', ' ').title())
+    if hot:
+        xml = xml.replace('<application ', '<application android:debuggable="true" ', 1)
     if native_text:
         xml = xml.replace('android:minSdkVersion="26"', 'android:minSdkVersion="29"')
     if vulkan:
@@ -402,7 +468,7 @@ def link_resources(work, unsigned, name, package_id, activity, native_text, vulk
 
 
 @contextmanager
-def debug_session(cache):
+def debug_session(cache, *, watch=False):
     """Overlap keystore loading with compilation. Only local debug builds use this JVM."""
     javac = shutil.which('javac')
     if not javac:
@@ -418,7 +484,10 @@ def debug_session(cache):
                 if needed:
                     run(javac, '-J-XX:TieredStopAtLevel=1', '-proc:none', '--release', '17',
                         '-cp', jar, '-d', folder, source)
-            command = ['java', '-XX:TieredStopAtLevel=1', '-cp', os.pathsep.join((folder, str(jar))),
+            # C1 shortens a single invocation, but leaves signature checks
+            # several times slower when the same process signs many APKs.
+            vm = [] if watch else ['-XX:TieredStopAtLevel=1']
+            command = ['java', *vm, '-cp', os.pathsep.join((folder, str(jar))),
                        'DebugSigner', OUT / 'debug.p12']
             return session.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
 
@@ -493,7 +562,10 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
 
 def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, native_text=False, vulkan=False,
           images=None, probe=None, optimize=True, c_sources=(), version=None, release=False, signing=None,
-          output=None, cache=False, debug_signer=None):
+          output=None, cache=False, debug_signer=None, session=None, hot=None):
+    split = activity and not release and output is not None and not probe and not c_sources
+    if hot and not split:
+        raise ValueError('hot reload needs a standalone debug build')
     for path in (ANDROID, TOOLS / 'aapt2', clang(abi), NDK / 'llvm-objcopy'):
         if not path.is_file():
             raise ValueError(f'missing {path}; check ANDROID_HOME and the Android SDK packages')
@@ -503,7 +575,8 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
         raise ValueError(f'expected an executable translator with the Android IR patch: {llvm}')
     if native_text and not (text_dir(abi) / 'NOTICE.text').is_file():
         raise ValueError(f'run ./ports/android/setup-text.sh {abi} first')
-    assets = image_assets(images) if images else ()
+    updating = hot and hot.device
+    assets = image_assets(images) if images and not updating else ()
     OUT.mkdir(parents=True, exist_ok=True)
     # Stage beside the destination: publish by rename even for projects on another filesystem.
     dest = output.parent if output else OUT
@@ -516,11 +589,16 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
             project = Path(shutil.copyfile(project, stage / 'input.rt'))
         # aapt2 and shader compilation have no dependency on the model.
         with ThreadPoolExecutor(max_workers=1) as worker:
-            resources = worker.submit(resources_apk, stage, name, package_id, activity, native_text, vulkan,
-                                      version, cache and activity)
+            if not updating:
+                resources = worker.submit(resources_apk, stage, name, package_id, activity, native_text, vulkan,
+                                          version, cache and activity, bool(hot))
             libs = native(stage, project, probe, optimize, c_sources, activity=activity, llvm=llvm,
-                          native_text=native_text, abi=abi, vulkan=vulkan, cache=cache,
-                          split=activity and not release and output is not None and not probe and not c_sources)
+                          native_text=native_text, abi=abi, vulkan=vulkan, cache=cache, split=split,
+                          session=session, hot=hot)
+        if updating:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            hot.send(libs[0])
+            return
         package(stage, libs, name, package_id, activity=activity, llvm=bool(llvm), native_text=native_text,
                 abi=abi, vulkan=vulkan, images=assets, release=release, signing=signing, output=output,
                 unsigned=resources.result(), debug_signer=debug_signer)

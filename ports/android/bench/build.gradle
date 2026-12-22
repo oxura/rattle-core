@@ -11,7 +11,7 @@ buildscript {
 subprojects {
     repositories { google(); mavenCentral() }
     apply plugin: 'com.android.application'
-    if (name == 'views' || name == 'compose' || name == 'catalogCompose') {
+    if (name in ['views', 'compose', 'catalogCompose', 'catalogViews']) {
         apply plugin: 'org.jetbrains.kotlin.android'
     }
     android {
