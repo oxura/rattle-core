@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Offline trip planner. Run with --images ../fieldbook-images.
+#![dialect(Rust)]
+mod journal;
+mod views;
+
+use journal::{Journal, PLACES, Trip};
+use ui::{Application, Event, Reader, Reply, Screen, Text, Writer};
+
+const PAGE: usize = 8;
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    Browse, Trips, Open(usize), Back, Search, Clear, Previous, Next,
+    Add, Edit(u32), Title, Note, Days, Visited, Save, Remove, Confirm,
+}
+
+use Action::*;
+
+pub struct App {
+    journal: Journal,
+    place: Option<usize>,
+    trips: bool,
+    page: usize,
+    search: Text<64>,
+    draft: Option<Trip>,
+    missing_title: bool,
+    removing: bool,
+}
+
+impl App {
+    fn count(&self) -> usize {
+        if let Some(i) = self.place { self.journal.ids(i).len() } else { self.journal.rows().len() }
+    }
+    fn write(&self, out: &mut Writer, transient: bool) {
+        self.journal.write(out);
+        if !transient { out.byte(0); return; }
+        out.byte(1);
+        out.byte(if let Some(i) = self.place { i as u8 + 2 } else { self.trips as u8 });
+        out.word(self.page as u32);
+        out.text(self.search.as_str());
+        if let Some(draft) = &self.draft {
+            out.byte(if self.removing { 2 } else { 1 });
+            draft.write(out);
+        } else { out.byte(0); }
+    }
+    fn back(&mut self) {
+        if self.removing { self.removing = false; }
+        else if self.draft.is_some() { self.draft = None; self.missing_title = false; }
+        else { self.place = None; self.page = 0; self.trips = false; }
+    }
+}
+
+impl Application for App {
+    type Message = Action;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn persistent() -> bool { true }
+    fn init() -> Self {
+        Self { journal: Journal::new(), place: None, trips: false, page: 0, search: Text::empty(),
+            draft: None, missing_title: false, removing: false }
+    }
+    fn view(&self, ui: &mut Screen<Action>) { self.render(ui); }
+    fn redraw(&self, _changed: Action, ui: &mut Screen<Action>) { self.duration(ui); }
+    fn update(&mut self, event: Event<Action>) -> Reply {
+        match event {
+            Event::Press(Browse) => { self.trips = false; self.page = 0; }
+            Event::Press(Trips) => { self.trips = true; self.page = 0; }
+            Event::Press(Open(i)) => { self.place = Some(i); self.page = 0; }
+            Event::Press(Back) => self.back(),
+            Event::Submit(Search, text) => self.search = Text::new(text.trim()).unwrap(),
+            Event::Press(Clear) => self.search = Text::empty(),
+            Event::Press(Previous) => self.page -= 1,
+            Event::Press(Next) => self.page += 1,
+            Event::Press(Add) => self.draft = Some(Trip::draft(self.place.unwrap())),
+            Event::Press(Edit(id)) => self.draft = Some(*self.journal.get(id).unwrap()),
+            Event::Submit(Title, text) => {
+                let title = text.trim();
+                self.missing_title = title.is_empty();
+                self.draft.as_mut().unwrap().title = Text::new(title).unwrap();
+            }
+            Event::Submit(Note, text) => self.draft.as_mut().unwrap().note = Text::new(text.trim()).unwrap(),
+            Event::Toggle(Visited, on) => self.draft.as_mut().unwrap().visited = on,
+            Event::Slide(Days, value) => {
+                self.draft.as_mut().unwrap().days = value + 1;
+                return Reply::PATCH;
+            }
+            Event::Press(Save) => {
+                let trip = self.draft.unwrap();
+                if trip.title.as_str().is_empty() { self.missing_title = true; return Reply::RENDER; }
+                self.journal.commit(trip);
+                if trip.id == 0 { self.page = 0; }
+                self.back();
+                return Reply::RENDER.save();
+            }
+            Event::Press(Remove) => self.removing = true,
+            Event::Press(Confirm) => {
+                self.journal.delete(self.draft.unwrap().id);
+                self.removing = false;
+                self.back();
+                if self.page != 0 && self.count() <= self.page * PAGE { self.page -= 1; }
+                return Reply::RENDER.save();
+            }
+            _ => return Reply::QUIET,
+        }
+        Reply::RENDER
+    }
+    fn save(&self, out: &mut Writer) { self.write(out, true); }
+    fn store(&self, out: &mut Writer) { self.write(out, false); }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let mut app = Self::init();
+        app.journal = Journal::read(input)?;
+        match input.byte()? { 0 => return Some(app), 1 => (), _ => return None }
+        let route = input.byte()? as usize;
+        if route >= PLACES.len() + 2 { return None; }
+        app.trips = route == 1;
+        if route >= 2 { app.place = Some(route - 2); }
+        app.page = input.word()? as usize;
+        if app.page > app.count().saturating_sub(1) / PAGE || route == 0 && app.page != 0 { return None; }
+        app.search = Text::new(input.text()?)?;
+        let form = input.byte()?;
+        if form > 0 {
+            let row = Trip::read(input)?;
+            if form > 2 || route == 0 || !app.trips && app.place != Some(row.place) { return None; }
+            if row.id == 0 {
+                if app.trips || app.journal.full() || form == 2 { return None; }
+            } else if app.journal.get(row.id)?.place != row.place { return None; }
+            app.draft = Some(row);
+            app.removing = form == 2;
+        }
+        Some(app)
+    }
+}

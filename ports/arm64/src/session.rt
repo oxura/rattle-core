@@ -43,7 +43,7 @@ fn open(args: &Arguments) -> Result<(Session, Versions), String> {
     Ok((session, used))
 }
 
-fn compile(session: &mut Session, args: &Arguments, mut versions: Versions, pool: &Pool) -> Result<(), String> {
+fn compile(session: &mut Session, args: &Arguments, versions: Versions, pool: &Pool) -> Result<(), String> {
     let root = "/app/main.rt";
     // A new sibling can change resolution even if the module itself did
     // not change. Ask the driver's resolver before reusing the old graph.
@@ -58,6 +58,20 @@ fn compile(session: &mut Session, args: &Arguments, mut versions: Versions, pool
     }
     session.load_asked(&Disk, root, pool).map_err(|(path, error)| messages::load_error(&path, &error))?;
     session.take_news();
+    emit(session, args, versions, pool)?;
+    disk::write("front.stats", format!("queries {}\n", session.executed().len()).as_bytes())
+}
+
+// A cold Android dependency needs all three artifacts. Use the same checked
+// session instead of loading its source and transitive interfaces twice.
+pub fn dependency(words: &[String]) -> Result<(), String> {
+    let args = Arguments::parse(words)?;
+    let pool = Pool::new(args.threads.unwrap_or(1));
+    let (mut session, versions) = steps::open_for_linking(&args, &pool)?;
+    emit(&mut session, &args, versions, &pool)
+}
+
+fn emit(session: &mut Session, args: &Arguments, mut versions: Versions, pool: &Pool) -> Result<(), String> {
     let result = session.bodies_and_interfaces(pool);
     steps::check_layouts(args, session)?;
     let (bodies, items, layouts) = result.map_err(|errors| render::errors(session, &errors))?;
@@ -68,14 +82,13 @@ fn compile(session: &mut Session, args: &Arguments, mut versions: Versions, pool
     sums.add_codegen_interface(interface.krate(), &driver::without_signatures(&interface, &layouts));
     sums.add_checksum(interface.krate(), encoding::stored_checksum(&file));
     for (name, checksum) in session.library_checksums() { sums.add_checksum(name, checksum); }
-    disk::write_interface("app.rti", &interface, file)?;
-    disk::write_layouts("app.rtc", sums, steps::file_of_layouts(args, &layouts))?;
+    disk::write_interface(&format!("{}.rti", args.crate_name), &interface, file)?;
+    disk::write_layouts(&format!("{}.rtc", args.crate_name), sums, steps::file_of_layouts(args, &layouts))?;
     let parts = mir_library::to_parts(&bodies, false);
     let exported = mir_library::to_parts(&bodies.export(Visible::Generic), false);
     versions.add_encoded("all bodies", &parts.0);
     versions.add_encoded("exported bodies", &exported.0);
-    exports::write("app.rtb", versions, args.limits, parts)?;
-    disk::write("front.stats", format!("queries {}\n", session.executed().len()).as_bytes())
+    exports::write(args.output, versions, args.limits, parts)
 }
 
 struct Link {

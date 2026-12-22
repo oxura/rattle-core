@@ -391,7 +391,7 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
             continue;
         }
         if key.kind != KIND_FUNCTION {
-            return Err(String::from("scalar: expected only functions in the call graph"));
+            return Err(format!("scalar: unsupported item kind {} in the call graph", key.kind));
         }
         let Some(callee) = interner.callees.get(key.id as usize).cloned() else {
             return Err(String::from("scalar: missing callee"));
@@ -402,12 +402,23 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
         if let Output::Assembly(text) = &mut out {
             writeln!(text, ".Lfn{}:", key.id).map_err(|_| String::from("scalar: cannot write label"))?;
         }
+        let explain = |error: String| -> String {
+            for unit in crates {
+                for function in unit.functions() {
+                    if function.id() == callee.id { return format!("{error} in `{}`", function.name().as_str()); }
+                }
+            }
+            error
+        };
         if let Some(cache) = &mut cache {
-            cache.emit(&mut out, &mut types, &callee, packed, &mut interner, &foreign)?;
+            cache.emit(&mut out, &mut types, &callee, packed, &mut interner, &foreign).map_err(explain)?;
         } else {
             // LLVM still walks and checks the same reachable graph.
             let code = emit::compile_function(&mut types, &packed.get(), &callee.args,
-                                              &mut interner, &foreign, true, true)?;
+                                              &mut interner, &foreign, true, true).map_err(explain)?;
+            if !interner.tables.is_empty() {
+                return Err(explain(String::from("scalar: indirect type tables are unsupported")));
+            }
             match &mut out {
                 Output::Object(file) => file.function(&code)?,
                 Output::Assembly(text) => append(text, code.words.iter().copied(), &code.fixups)?,

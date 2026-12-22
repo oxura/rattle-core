@@ -5,6 +5,7 @@ import ctypes
 import os
 from pathlib import Path
 import secrets
+import select
 import shlex
 import struct
 import subprocess
@@ -28,6 +29,8 @@ class Compiler:
         self.platform = Path(self.temp.name) / 'platform'
         self.platform.mkdir()
         self.host = None
+        self.layout = None
+        self.entry = None
         self.target = None
         self.process = None
         self.sdk = {}
@@ -41,6 +44,9 @@ class Compiler:
             with self.process as child:
                 child.stdin.close()
             self.process = None
+
+    def entry_key(self):
+        return tuple(incremental.digest(self.work / name) for name in ('app.rti', 'app.rtc'))
 
     def sdk_digest(self, path):
         stamp = incremental.identity(path)
@@ -79,34 +85,90 @@ class Hot:
         self.channel = 'rt-' + secrets.token_hex(12) + '-'
         self.device = None
         self.target = None
+        self.transport = None
 
-    def send(self, library):
+    def open(self):
         adb, package, _ = self.device
-        name = self.channel + secrets.token_hex(8) + '.so'
-        # Hold the return FIFO open before publishing. A crashed or replaced
-        # app cannot acknowledge a module from a different foreground session.
+        # One shell and reply FIFO per connection. Each generation gets a
+        # fresh inode, created read-only before streaming through its open
+        # descriptor. Android checks the announced length before dlopen.
         script = f'''set -e
 cd files
 umask 077
-p={name}
-trap 'rm -f "$p" "$p.tmp" "$p.ack"' EXIT
-mkfifo "$p.ack"
-exec 3<>"$p.ack"
-cat >"$p.tmp"
-chmod 400 "$p.tmp"
-mv "$p.tmp" "$p"
-read -r -t 8 result <&3
-printf '%s\\n' "$result"'''
+id={self.channel}{secrets.token_hex(8)}
+trap 'rm -f "$id.ack"; if test -n "$p"; then rm -f "$p" "$p.tmp"; fi' EXIT
+mkfifo "$id.ack"
+exec 3<>"$id.ack"
+umask 377
+while read -r nonce size; do
+    p=$id-$nonce-$size.so
+    head -c "$size" >"$p.tmp"
+    mv "$p.tmp" "$p"
+    read -r -t 8 result <&3
+    printf '%s\\n' "$result"
+done'''
         command = shlex.join(['run-as', package, 'sh', '-c', script])
-        if os.getenv('RATTLE_BUILD_STATS'):
-            print(f'update {library.stat().st_size} bytes', file=sys.stderr)
+        self.transport = subprocess.Popen([*adb, 'shell', '-T', command], stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, bufsize=0)
+        os.set_blocking(self.transport.stdin.fileno(), False)
+
+    def close(self):
+        if self.transport:
+            with self.transport as process:
+                self.transport = None
+                process.stdin.close()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+    def transfer(self, stream, size, nonce):
+        if not self.transport:
+            self.open()
+        pipe = self.transport.stdin.fileno()
+        reply = self.transport.stdout.fileno()
+        deadline = time.monotonic() + 12
+        header = nonce + b' ' + str(size).encode() + b'\n'
+        if os.write(pipe, header) != len(header):
+            return None
+        # Splice from the staging file without materializing a second DSO
+        # in Python. Bound backpressure as well as the acknowledgement.
+        while size:
+            if not select.select([], [pipe], [], max(0, deadline - time.monotonic()))[1]:
+                return None
+            n = os.sendfile(pipe, stream.fileno(), None, size)
+            if not n:
+                return None
+            size -= n
+        ack = bytearray()
+        while not ack.endswith(b'\n'):
+            if not select.select([reply], [], [], max(0, deadline - time.monotonic()))[0]:
+                return None
+            part = os.read(reply, 256)
+            if not part or len(ack) + len(part) > 256:
+                return None
+            ack.extend(part)
+        token, _, result = ack.rstrip().partition(b' ')
+        if token == nonce:
+            return result.decode('ascii')
+
+    def send(self, library):
         with library.open('rb') as stream:
-            result = subprocess.run([*adb, 'shell', '-T', command], stdin=stream, stdout=subprocess.PIPE,
-                                    text=True, timeout=12)
-        if result.returncode or not result.stdout.strip():
+            size = os.fstat(stream.fileno()).st_size
+            if not 0 < size <= 64 * 1024 * 1024:
+                raise ValueError('invalid hot module size')
+            if os.getenv('RATTLE_BUILD_STATS'):
+                print(f'update {size} bytes', file=sys.stderr)
+            try:
+                result = self.transfer(stream, size, secrets.token_hex(8).encode())
+            except OSError as error:
+                self.close()
+                raise ValueError('hot reload outcome unknown: device channel interrupted') from error
+        if not result:
+            self.close()
             raise ValueError('hot reload outcome unknown: no device acknowledgement')
-        if result.stdout.strip() != 'ok':
-            raise ValueError('hot reload rejected: ' + result.stdout.strip())
+        if result != 'ok':
+            raise ValueError('hot reload rejected: ' + result)
 
 
 def changes(images):
@@ -167,7 +229,7 @@ def platform_key(translator):
     ui = apk.ROOT / 'sdk/ui'
     paths = [*port.glob('*.c'), *port.glob('*.h'), *(port / 'src').rglob('*.rt'),
              ui / 'BUILD.bazel', *(ui / 'src').rglob('*.rt'), apk.arm64.OUT / 'arm64-link',
-             apk.arm64.OUT / 'listings.rt', apk.arm64.dev.SDK / 'bin/rattle', apk.NDK / 'clang',
+             apk.arm64.OUT / 'listings.rt', apk.arm64.dev.SDK / 'bin/rattle', apk.NDK / 'clang', apk.NDK / 'ld.lld',
              *(apk.arm64.dev.SDK / 'lib').glob('*.rt?')]
     if translator:
         paths.append(translator)
@@ -177,7 +239,7 @@ def platform_key(translator):
 def run(args, android):
     hot = Hot() if args.hot else None
     compiler = nullcontext() if args.no_cache else closing(Compiler())
-    with compiler as session, ExitStack() as signing:
+    with compiler as session, closing(hot) if hot else nullcontext(), ExitStack() as signing:
         signer = signing.enter_context(apk.debug_session(not args.no_cache, watch=not args.hot))
         for resources in changes(args.images):
             if resources and hot and hot.device:

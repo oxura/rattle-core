@@ -147,7 +147,9 @@ fn compile(record: &mut Vec<u8>, types: &mut Types<'_>, callee: &CalleeKey, body
             KIND_FOREIGN_ADAPTER => record.extend_from_slice(&local.foreign_adapters[i].to_bits().to_le_bytes()),
             KIND_STATIC => record.extend_from_slice(&item.id.to_le_bytes()),
             KIND_SYSCALL => put(record, local.syscalls[i].as_bytes()),
-            _ => return Err(String::from("scalar: expected only functions in the call graph")),
+            crate::buf::KIND_TABLE => return Err(String::from("scalar: indirect type tables are unsupported")),
+            crate::buf::KIND_DESCRIPTOR => return Err(String::from("scalar: function descriptors are unsupported")),
+            _ => return Err(format!("scalar: unsupported item kind {} in the call graph", item.kind)),
         }
     }
     record.extend_from_slice(&(size as u32).to_le_bytes());

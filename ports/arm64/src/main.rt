@@ -36,12 +36,14 @@ fn optimized(crates: Vec<Bodies>, name: &str, limits: CompilationConfig) -> Resu
     let run = {
         let library = Library::new(std::slice::from_ref(&program), limits);
         let lent = library.lend();
-        // Unlike the x86 optimizer, this emitter gives most MIR locals
-        // permanent frame slots. Keep small helpers inline but bound
-        // aggregate expansion under the scalar entry's 64 KiB guard.
+        // The scalar entry and statics are the complete set of roots. Spend
+        // more rounds simplifying inlined code rather than growing frames:
+        // even promoted scalars have homes under the 64 KiB stack guard.
         let budget = Budget {
+            sees_all_calls: true,
             specializes_pointers: false,
-            inlining_fuel: 250,
+            rounds: 4,
+            inlining_fuel: 200,
             tiny_size: 5,
             hot_size: 32,
             ..Budget::large()
@@ -88,6 +90,7 @@ fn load(args: &[String], limits: CompilationConfig, executable: bool, optimize: 
 
 fn link(args: &[String]) -> Result<(), String> {
     if args.get(1).map(|s| s.as_str()) == Some("android-session") { return session::serve(&args[2..]); }
+    if args.get(1).map(|s| s.as_str()) == Some("android-crate") { return session::dependency(&args[2..]); }
     if args.len() < 5 {
         return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar[-opt|-incremental]|aarch64-obj[-opt|-incremental]|aarch64-model|aarch64-startup|aarch64-llvm-imports CRATE OUTPUT BODIES...".to_string());
     }

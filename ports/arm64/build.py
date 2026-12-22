@@ -36,7 +36,8 @@ def sources(workspace, target, server, *, scalar=False):
             yield label, f'/src/{crate.root}', crate.deps
 
 
-def prepare_link(workspace, units, platform, folder, *, hosted=False, source_file=None, sdk_cache=None, session=None):
+def prepare_link(workspace, units, platform, folder, *, hosted=False, source_file=None, sdk_cache=None, session=None,
+                 combined=False):
     """Run the frontend and return the linker invocation and its ordered MIR inputs."""
     # The ARM64 host needs only the SDK libraries, not the x86-64 SDK tools.
     box = dev.SANDBOX + ['--ro-bind', workspace, '/src', '--ro-bind', dev.SDK / 'lib', '/sdk/lib',
@@ -77,10 +78,23 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
         bodies.append(name + '.rtb')
         # The session pins the SDK graph and keeps its outputs in this
         # sandbox. The final crate depends on app's interface, so recheck it.
-        if session is not None and session.process and label != main:
-            continue
+        if session is not None:
+            if label != main:
+                if session.process:
+                    continue
+            else:
+                # Only the application interfaces are mutable for the life
+                # of this SDK graph. Keep the already checked entry bodies
+                # in the private workspace until either interface changes.
+                signature = session.entry_key()
+                if session.entry == signature:
+                    continue
 
         def compile_crate():
+            if combined and label != main:
+                subprocess.run(box + ['/link', 'android-crate', 'bodies', *flags, '--output', bodies[-1], path],
+                               check=True)
+                return
             if label != main:
                 subprocess.run(box + ['/front', 'interface', *flags, '--output', name + '.rti',
                                       '--codegen-output', name + '.rtc', path], check=True)
@@ -100,10 +114,15 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
             inputs.extend(base / (dep.name + ext) for ext in ('.rti', '.rtc'))
         outputs = [] if label == main else [folder / (name + ext) for ext in ('.rti', '.rtc')]
         key = [path, *flags, *(p.relative_to(workspace) for p in sources)]
-        with sdk_cache.compiling(folder / bodies[-1], companions=outputs, tools=[frontend],
+        if session is not None and label == main:
+            session.entry = None
+        tool = linker if combined and label != main else frontend
+        with sdk_cache.compiling(folder / bodies[-1], companions=outputs, tools=[tool],
                                  flags=key, inputs=inputs) as needed:
             if needed:
                 compile_crate()
+        if session is not None and label == main:
+            session.entry = signature
     return box + ['/link', platform, main.name, 'program'], bodies
 
 

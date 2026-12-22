@@ -185,7 +185,9 @@ static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
         h->dirty = false;
         status = (int)rattle_entry((uint8_t *)h, FRAME, 0, 0);
     }
-    return complete(h, op, status, leading);
+    // Only a stream of moves needs a tick to throttle the next sample.
+    // A release or key with no active animation has no trailing work.
+    return complete(h, op, status, leading && op == MOVE);
 }
 
 void job_result(struct host *h, uint32_t token, uint32_t n) {

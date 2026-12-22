@@ -19,6 +19,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 import app_files
 import incremental
+import relink
 
 PORT = Path(__file__).resolve().parent
 ROOT = PORT.parents[1]
@@ -171,7 +172,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         if compiler:
             folder = compiler.work
         command, bodies = arm64.prepare_link(ROOT, graph, mode, folder, source_file=source,
-                                             sdk_cache=sdk_cache, session=compiler)
+                                             sdk_cache=sdk_cache, session=compiler, combined=True)
         paths = [dev.SDK / path.removeprefix('/sdk/') if path.startswith('/sdk/') else folder / path
                  for path in bodies]
         tools = [arm64.OUT / 'arm64-link']
@@ -181,6 +182,14 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                 tools.append(NDK / 'ld.lld')
         obj = folder / ('model.o' if model_only else 'renderer.o' if split else 'app.o')
         flags = [abi, mode, graph[-1][0].name, obj.name, *bodies]
+
+        # The resident direct emitter already tracks the exact machine code
+        # and fixups. Do not hash, store and restore a second model.o cache.
+        if compiler and not backend:
+            compiler.link(False, bool(hot))
+            program = folder / 'program'
+            program.replace(obj)
+            return obj
 
         def fingerprint(path):
             if compiler and path.parent == dev.SDK / 'lib':
@@ -203,17 +212,29 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                     program.replace(obj)
         return obj
 
-    def shared(name, *inputs):
+    def shared(name, *inputs, model=None):
         lib = work / name
         linker = clang(abi, 29) if native_text else cc
         graphics = ['-lvulkan'] if vulkan else ['-lGLESv3', '-lEGL']
         # For small split builds, starting LLD's worker pool costs more than
         # the link itself. Leave larger (including native text) links alone.
         scheduling = ['-Wl,--threads=1'] if split and not native_text else []
-        run(NDK / 'clang', '--target=' + linker.name.removesuffix('-clang'), '-shared', *scheduling,
-            f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
-            '-Wl,--build-id=sha1,--icf=safe,--pack-dyn-relocs=android', '-s', *flags, *inputs, '-Wl,--as-needed',
-            *graphics, '-landroid', '-llog', '-o', lib)
+        direct = split and not llvm and not native_text
+        policy = '--build-id=0x' + '00' * 20 + ',--no-relax,--icf=none' if direct else '--build-id=sha1,--icf=safe'
+
+        def invoke():
+            run(NDK / 'clang', '--target=' + linker.name.removesuffix('-clang'), '-shared', *scheduling,
+                f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
+                f'-Wl,{policy},--pack-dyn-relocs=android', '-s', *flags, *inputs, '-Wl,--as-needed',
+                *graphics, '-landroid', '-llog', '-o', lib)
+
+        if direct:
+            # The initial --hot APK includes the renderer. Its layout cannot
+            # be used for the model-only DSOs sent to the running process.
+            owner = session if not hot or hot.device else None
+            relink.link(owner, model, lib, invoke)
+        else:
+            invoke()
         return lib
 
     def extensions(folder, arch):
@@ -341,7 +362,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                 if llvm:
                     adapters.append(host_object(PORT / 'llvm.c'))
             obj = compile_units(model_graph, work, standalone, model_only=True)
-            return [shared('librattle-update.so', obj, *adapters, '-Wl,-Bsymbolic')]
+            return [shared('librattle-update.so', obj, *adapters, '-Wl,-Bsymbolic', model=obj)]
 
         if session and session.host:
             code, objects = session.host
@@ -360,7 +381,8 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                 glue_obj, *platform = host
             if session:
                 session.host = code, [glue_obj, *platform]
-        return [shared('librattle.so', code, *support, glue_obj, *platform, *text, '-ljnigraphics', '-lz')]
+        return [shared('librattle.so', code, *support, glue_obj, *platform, *text, '-ljnigraphics', '-lz',
+                       model=support[0] if split else None)]
 
     # Keep EGL out of the startup path of ordinary widget applications.
     return [shared('librattle.so', model, *support),
@@ -440,11 +462,15 @@ def image_assets(folder):
 
 def resources_apk(work, name, package_id, activity, native_text, vulkan, version, cache, hot=False):
     unsigned = work / 'unsigned.apk'
-    if cache and not vulkan:
+    if cache:
         files = sorted(p for p in (PORT / 'res').rglob('*') if p.is_file())
-        flags = [name, package_id, str(native_text), repr(version), str(hot), *(p.relative_to(PORT) for p in files)]
+        flags = [name, package_id, str(native_text), repr(version), str(hot), str(vulkan),
+                 *(p.relative_to(PORT) for p in files)]
+        tools = [TOOLS / 'aapt2', ANDROID]
+        if vulkan:
+            tools.append(NDK_ROOT / 'shader-tools/linux-x86_64/glslc')
         resources = incremental.Objects(OUT / 'objects', [Path(__file__), Path(incremental.__file__)])
-        with resources.compiling(unsigned, tools=[TOOLS / 'aapt2', ANDROID], flags=flags,
+        with resources.compiling(unsigned, tools=tools, flags=flags,
                                  inputs=[PORT / 'NativeManifest.xml', *files]) as needed:
             if needed:
                 link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version, hot)
@@ -556,7 +582,10 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
             archive.writestr(ZipInfo('classes.dex'), dex)
         for lib in libs:
             archive.writestr(ZipInfo(f'lib/{abi}/{lib.name}'), lib.read_bytes())
-    run(TOOLS / 'zipalign', '-P', '16', '4', unsigned, aligned)
+    # The resident debug signer aligns libraries while writing the APK.
+    # Keep the independent zipalign verification below for every path.
+    if release or not debug_signer:
+        run(TOOLS / 'zipalign', '-P', '16', '4', unsigned, aligned)
 
     if not release:
         # Always use the SDK's disposable identity, never a project-supplied key.
@@ -612,7 +641,7 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
             fcntl.flock(lock, fcntl.LOCK_EX)
         stage = Path(folder)
         # All passes see the same read-only tree, even on editor renames.
-        app_tree = output is not None
+        app_tree = output is not None or (project.name == 'main.rt' and (project.parent / 'rattle.toml').is_file())
         if app_tree:
             sources = session.sources if session else app_files.Sources(stage / 'app')
             project = sources.capture(project.parent)

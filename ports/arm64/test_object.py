@@ -25,6 +25,18 @@ unsafe extern "C" {
     fn last(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, p: *mut u8) -> u64;
     fn scale(factor: f32, value: f32) -> f32;
 }
+#[derive(Clone, Copy)]
+struct Page { head: u64, bytes: [u8; 93], tail: u64 }
+
+// The result may be forwarded through the wrapper to the input page.
+// The trailing field still needs the original head after a long copy.
+#[inline(never)]
+fn replace(old: &Page, stamp: u8) -> Page {
+    Page { head: old.tail, bytes: [stamp; 93], tail: old.head + old.bytes[92] as u64 }
+}
+#[inline(never)]
+fn forward(old: &Page, stamp: u8) -> Page { replace(old, stamp) }
+
 fn same<T>(x: T) -> T { x }
 pub fn rattle_entry(p: *mut u8, n: u64, a: u32, b: u32) -> u64 {
     let wide = unsafe { mix(0.5, 0x100000001, -0.25, -4, 5.5, 6, 7.25, -8, 9.5,
@@ -32,7 +44,13 @@ pub fn rattle_entry(p: *mut u8, n: u64, a: u32, b: u32) -> u64 {
     let small = unsafe { scale(0.5, -4.5) };
     let spilled = unsafe { last(1, 2, 3, 4, 5, 6, 7, 8, p) };
     if wide != 19.75 || small != -2.25 || spilled != 0x10000002a { return 0; }
-    let value = same(*VALUES[(n & 1) as usize]);
+    let i = (n & 1) as usize;
+    let mut pages = [Page { head: 17, bytes: [9; 93], tail: 42 }; 2];
+    pages[i] = forward(&pages[i], a as u8);
+    let page = pages[i];
+    if page.head != 42 || page.tail != 26 || page.bytes[0] != a as u8 || page.bytes[92] != a as u8
+        || pages[1 - i].head != 17 || pages[1 - i].bytes[92] != 9 { return 0; }
+    let value = same(*VALUES[i]);
     let delta = value.wrapping_add(*LEDGER.step).wrapping_add(same(a) as u64);
     unsafe {
         *LEDGER.count.get() = (*LEDGER.count.get()).wrapping_add(delta);

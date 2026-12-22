@@ -18,7 +18,8 @@
 #define TRANSFER VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
 #define PRESENT VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
 
-enum { STRIDE = 40, BATCH = 512, FRAMES = 2, SLOTS = 9 };
+enum { STRIDE = 40, BATCH = 512, FRAMES = 2, SLOTS = 9, PAGE_SIZE_BYTES = 65536 };
+_Static_assert(BATCH * STRIDE <= PAGE_SIZE_BYTES, "Retained vertices must stay out of large transfer pages");
 static const VkImageSubresourceRange color_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
 static bool checked(VkResult result, int line) {
@@ -42,7 +43,7 @@ struct image {
 // Persistently mapped pages hold both instance data and tightly packed R8
 // rectangles. Reuse the pages and their copy lists only after the frame fence.
 struct page {
-    struct page *next;
+    struct page *next, *pending;
     VkBuffer buffer;
     VkDeviceMemory memory;
     void *map;
@@ -57,11 +58,21 @@ struct batch {
     uint32_t count;
 };
 
+// The two pipelines share their layout and dynamic states. These bindings
+// survive a render pass break, but never the start of a new command buffer.
+struct bindings {
+    VkPipeline pipeline;
+    VkDescriptorSet set;
+    VkRect2D clip;
+    float params[4];
+    struct batch pending;
+};
+
 struct frame {
     VkFence done;
     VkSemaphore available;
     VkCommandBuffer cmd;
-    struct page *pages;
+    struct page *pages, *large;
     struct batch borrowed[SLOTS];
     struct image *retired;
 };
@@ -94,8 +105,10 @@ struct renderer {
     struct frame frames[FRAMES];
     unsigned slot;
     VkCommandBuffer cmd;
-    struct page *page, *uploads;
+    struct page **cursor[2], *uploads;
+    struct bindings bound;
     VkClearValue background;
+    VkRect2D clip;
     float params[4]; // viewport.xy, transition shift, retained scroll delta
     int64_t x, bottom, width, height;
     bool initialized, acquired, recreate, suboptimal, drawing, clearing, clipped;
@@ -211,12 +224,22 @@ static bool swapchain(struct renderer *v) {
 
 static bool pass(struct renderer *v, VkAttachmentLoadOp load, VkRenderPass *out) {
     VkAttachmentDescription color = {.format = v->format, .samples = VK_SAMPLE_COUNT_1_BIT,
-        .loadOp = load, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .initialLayout = COLOR, .finalLayout = COLOR};
+        .loadOp = load, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .initialLayout = load == VK_ATTACHMENT_LOAD_OP_CLEAR ? VK_IMAGE_LAYOUT_UNDEFINED : COLOR, .finalLayout = COLOR};
     VkAttachmentReference ref = {0, COLOR};
     VkSubpassDescription subpass = {.pipelineBindPoint = GRAPHICS, .colorAttachmentCount = 1,
         .pColorAttachments = &ref};
+    // A clear can discard the old contents, not the acquire wait or a previous
+    // layer read. A pass resumed after uploads must also see the earlier store.
+    VkSubpassDependency dependency = {.srcSubpass = VK_SUBPASS_EXTERNAL, .dstSubpass = 0,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
     VkRenderPassCreateInfo info = {INFO(RENDER_PASS_CREATE_INFO), .attachmentCount = 1,
-        .pAttachments = &color, .subpassCount = 1, .pSubpasses = &subpass};
+        .pAttachments = &color, .subpassCount = 1, .pSubpasses = &subpass,
+        .dependencyCount = 1, .pDependencies = &dependency};
     return OK(vkCreateRenderPass(v->device, &info, NULL, out));
 }
 
@@ -390,6 +413,15 @@ static void collect(VkDevice device, struct frame *f) {
     }
 }
 
+static void free_page(VkDevice device, struct page **slot) {
+    struct page *p = *slot;
+    *slot = p->next;
+    vkDestroyBuffer(device, p->buffer, NULL);
+    vkFreeMemory(device, p->memory, NULL);
+    free(p->copies);
+    free(p);
+}
+
 static void release_windows(struct renderer *v) {
     for (uint32_t i = 0; i < v->count; i++) {
         struct image *im = &v->windows[i];
@@ -407,6 +439,11 @@ static void release_windows(struct renderer *v) {
 int32_t rattle_vk_detach(void *ctx) {
     struct renderer *v = ctx;
     if (!v || v->cmd || v->acquired || !OK(vkDeviceWaitIdle(v->device))) return 0;
+    for (unsigned i = 0; i < FRAMES; i++) {
+        struct frame *f = &v->frames[i];
+        collect(v->device, f);
+        while (f->large) free_page(v->device, &f->large);
+    }
     release_windows(v);
     vkDestroySurfaceKHR(v->instance, v->surface, NULL);
     v->surface = VK_NULL_HANDLE;
@@ -429,14 +466,8 @@ void rattle_vk_close(void *ctx) {
         for (unsigned i = 0; i < FRAMES; i++) {
             struct frame *f = &v->frames[i];
             collect(d, f);
-            while (f->pages) {
-                struct page *p = f->pages;
-                f->pages = p->next;
-                vkDestroyBuffer(d, p->buffer, NULL);
-                vkFreeMemory(d, p->memory, NULL);
-                free(p->copies);
-                free(p);
-            }
+            while (f->pages) free_page(d, &f->pages);
+            while (f->large) free_page(d, &f->large);
             vkDestroyFence(d, f->done, NULL);
             vkDestroySemaphore(d, f->available, NULL);
         }
@@ -487,34 +518,54 @@ static bool begin(struct renderer *v) {
             if (p && p->used < end) p->used = end;
         }
     }
-    v->page = f->pages;
+    // Large transfers cannot contain retained vertices. Keep them available
+    // for the next use of this frame slot, then drop idle staging allocations.
+    for (struct page **slot = &f->large; *slot;) {
+        struct page *p = *slot;
+        if (!p->used) free_page(v->device, slot);
+        else {
+            p->used = 0;
+            slot = &p->next;
+        }
+    }
+    v->cursor[0] = &f->pages;
+    v->cursor[1] = &f->large;
+    v->bound = (struct bindings){0};
     VkCommandBufferBeginInfo info = {INFO(COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     if (!OK(vkBeginCommandBuffer(f->cmd, &info))) return false;
     v->cmd = f->cmd;
     return true;
 }
 
-static void *reserve(struct renderer *v, size_t bytes, VkDeviceSize *offset) {
-    struct page **slot = v->page ? &v->page : &v->frames[v->slot].pages;
+static struct page *reserve(struct renderer *v, size_t bytes, bool mask, VkDeviceSize *offset) {
+    // Keep neighboring glyphs in one buffer even after a wide mask spills
+    // out of the stream. A photo already occupies its own copy command.
+    struct page *bulk = *v->cursor[1];
+    bool large = bytes > PAGE_SIZE_BYTES || (mask && bulk && bulk->used && bulk->size - bulk->used >= bytes);
+    struct page **slot = v->cursor[large];
     while (*slot && (*slot)->size - (*slot)->used < bytes) slot = &(*slot)->next;
     struct page *p = *slot;
     if (!p) {
         p = *slot = calloc(1, sizeof *p);
         if (!p) return NULL;
-        p->size = bytes < 65536 ? 65536 : bytes;
+        size_t minimum = large && mask ? 4 * PAGE_SIZE_BYTES : PAGE_SIZE_BYTES;
+        p->size = bytes < minimum ? minimum : bytes;
         VkBufferCreateInfo info = {INFO(BUFFER_CREATE_INFO), .size = p->size,
             .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT};
-        if (!OK(vkCreateBuffer(v->device, &info, NULL, &p->buffer))) return NULL;
+        if (!OK(vkCreateBuffer(v->device, &info, NULL, &p->buffer))) goto failed;
         VkMemoryRequirements req;
         vkGetBufferMemoryRequirements(v->device, p->buffer, &req);
         if (!allocate(v, req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &p->memory) ||
             !OK(vkBindBufferMemory(v->device, p->buffer, p->memory, 0)) ||
-            !OK(vkMapMemory(v->device, p->memory, 0, VK_WHOLE_SIZE, 0, &p->map))) return NULL;
+            !OK(vkMapMemory(v->device, p->memory, 0, VK_WHOLE_SIZE, 0, &p->map))) goto failed;
     }
-    v->page = p;
+    v->cursor[large] = slot;
     *offset = p->used;
     p->used += bytes;
-    return (uint8_t *)p->map + *offset;
+    return p;
+failed:
+    free_page(v->device, slot);
+    return NULL;
 }
 
 static VkPipelineStageFlags access_stage(VkImageLayout layout, VkAccessFlags *access) {
@@ -549,7 +600,8 @@ static void barrier(struct renderer *v, struct image *im, VkImageLayout next) {
 static void start_pass(struct renderer *v) {
     if (v->drawing) return;
     struct image *im = v->target;
-    barrier(v, im, COLOR);
+    if (!v->clearing && im->layout != COLOR) barrier(v, im, COLOR);
+    im->layout = COLOR;
     VkRenderPassBeginInfo info = {INFO(RENDER_PASS_BEGIN_INFO), .renderPass = v->clearing ? v->clear : v->load,
         .framebuffer = im->framebuffer, .renderArea.extent = im->size, .clearValueCount = 1, .pClearValues = &v->background};
     vkCmdBeginRenderPass(v->cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
@@ -557,8 +609,17 @@ static void start_pass(struct renderer *v) {
     v->drawing = true;
 }
 
+static void flush_draw(struct renderer *v) {
+    struct batch *b = &v->bound.pending;
+    if (!b->count) return;
+    vkCmdDraw(v->cmd, 4, b->count, 0, 0);
+    b->count = 0;
+}
+
 static void end_pass(struct renderer *v) {
-    if (v->drawing) vkCmdEndRenderPass(v->cmd);
+    if (!v->drawing) return;
+    flush_draw(v);
+    vkCmdEndRenderPass(v->cmd);
     v->drawing = false;
 }
 
@@ -574,9 +635,9 @@ int32_t rattle_vk_upload(void *ctx, int32_t x, int32_t y, int32_t w, int32_t h,
     VkExtent2D limit = v->atlas ? v->atlas->size : (VkExtent2D){2048, 2048};
     if ((uint32_t)x + w > limit.width || (uint32_t)y + h > limit.height || !begin(v)) return 0;
     VkDeviceSize offset;
-    uint8_t *dst = reserve(v, (w * h + 3) & ~3, &offset);
-    if (!dst) return 0;
-    struct page *p = v->page;
+    struct page *p = reserve(v, (w * h + 3) & ~3, true, &offset);
+    if (!p) return 0;
+    uint8_t *dst = (uint8_t *)p->map + offset;
     if (p->count == p->capacity) {
         uint32_t cap = p->capacity ? 2 * p->capacity : 16;
         void *copies = realloc(p->copies, cap * sizeof *p->copies);
@@ -586,9 +647,12 @@ int32_t rattle_vk_upload(void *ctx, int32_t x, int32_t y, int32_t w, int32_t h,
     }
     if (stride == w) memcpy(dst, alpha, w * h);
     else for (int i = 0; i < h; i++) memcpy(dst + i * w, alpha + (size_t)i * stride, w);
+    if (!p->count) {
+        p->pending = v->uploads;
+        v->uploads = p;
+    }
     p->copies[p->count++] = (VkBufferImageCopy){.bufferOffset = offset,
         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageOffset = {x, y, 0}, .imageExtent = {w, h, 1}};
-    if (!v->uploads) v->uploads = p;
     return 1;
 }
 
@@ -600,8 +664,7 @@ static bool uploads(struct renderer *v) {
     if (!v->atlas) return false;
     end_pass(v);
     barrier(v, v->atlas, TRANSFER);
-    for (struct page *p = v->uploads; p; p = p->next) {
-        if (!p->count) continue;
+    for (struct page *p = v->uploads; p; p = p->pending) {
         vkCmdCopyBufferToImage(v->cmd, p->buffer, v->atlas->handle, TRANSFER, p->count, p->copies);
         p->count = 0;
     }
@@ -613,17 +676,24 @@ int32_t rattle_vk_photo(void *ctx, unsigned index, unsigned w, unsigned h, const
     struct renderer *v = ctx;
     if (index >= PHOTO_SLOTS || !w || !h || w > 512 || h > 512 || !begin(v)) return 0;
     struct image **slot = &v->photos[index];
-    retire(v, slot);
-    if (!texture(v, slot, (VkExtent2D){w, h}, PHOTO)) return 0;
+    // The sampled -> transfer barrier orders prior reads on this queue,
+    // including previous frames. Only a size change needs a new descriptor.
+    if (!*slot || (*slot)->size.width != w || (*slot)->size.height != h) {
+        retire(v, slot);
+        if (!texture(v, slot, (VkExtent2D){w, h}, PHOTO)) {
+            retire(v, slot);
+            return 0;
+        }
+    }
     VkDeviceSize offset;
-    void *dst = reserve(v, 4 * w * h, &offset);
-    if (!dst) return 0;
-    memcpy(dst, pixels, 4 * w * h);
+    struct page *p = reserve(v, 4 * w * h, false, &offset);
+    if (!p) return 0;
+    memcpy((uint8_t *)p->map + offset, pixels, 4 * w * h);
     VkBufferImageCopy copy = {.bufferOffset = offset,
         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
     end_pass(v);
     barrier(v, *slot, TRANSFER);
-    vkCmdCopyBufferToImage(v->cmd, v->page->buffer, (*slot)->handle, TRANSFER, 1, &copy);
+    vkCmdCopyBufferToImage(v->cmd, p->buffer, (*slot)->handle, TRANSFER, 1, &copy);
     barrier(v, *slot, SAMPLED);
     return 1;
 }
@@ -641,6 +711,18 @@ static bool acquire(struct renderer *v) {
     v->acquired = true;
     v->windows[v->index].layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
+}
+
+static int32_t clamp_edge(int64_t value, uint32_t limit) {
+    return value < 0 ? 0 : value > limit ? limit : value;
+}
+
+static VkRect2D scissor(struct renderer *v) {
+    VkExtent2D size = v->target->size;
+    if (!v->clipped) return (VkRect2D){.extent = size};
+    int64_t end = size.height - v->bottom;
+    int32_t x = clamp_edge(v->x, size.width), y = clamp_edge(end - v->height, size.height);
+    return (VkRect2D){{x, y}, {clamp_edge(v->x + v->width, size.width) - x, clamp_edge(end, size.height) - y}};
 }
 
 static bool target(struct renderer *v, uint32_t layer, uint32_t w, uint32_t h, int32_t x, int32_t bottom) {
@@ -666,19 +748,12 @@ static bool target(struct renderer *v, uint32_t layer, uint32_t w, uint32_t h, i
     // in GL. The Vulkan vertex shader maps scene coordinates from the top.
     VkViewport viewport = {x, (float)v->target->size.height - bottom - h, w, h, 0, 1};
     vkCmdSetViewport(v->cmd, 0, 1, &viewport);
+    v->clip = scissor(v);
     return true;
 }
 
-static int32_t clamp_edge(int64_t value, uint32_t limit) {
-    return value < 0 ? 0 : value > limit ? limit : value;
-}
-
-static VkRect2D scissor(struct renderer *v) {
-    VkExtent2D size = v->target->size;
-    if (!v->clipped) return (VkRect2D){.extent = size};
-    int64_t end = size.height - v->bottom;
-    int32_t x = clamp_edge(v->x, size.width), y = clamp_edge(end - v->height, size.height);
-    return (VkRect2D){{x, y}, {clamp_edge(v->x + v->width, size.width) - x, clamp_edge(end, size.height) - y}};
+static bool visible(struct renderer *v) {
+    return v->clip.extent.width && v->clip.extent.height;
 }
 
 static void clear(struct renderer *v) {
@@ -687,25 +762,53 @@ static void clear(struct renderer *v) {
         return;
     }
     VkClearAttachment color = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .clearValue = v->background};
-    VkClearRect area = {.rect = scissor(v), .layerCount = 1};
-    if (!area.rect.extent.width || !area.rect.extent.height) return;
+    if (!visible(v)) return;
+    VkClearRect area = {.rect = v->clip, .layerCount = 1};
     start_pass(v);
+    flush_draw(v);
     vkCmdClearAttachments(v->cmd, 1, &color, 1, &area);
 }
 
-static bool draw(struct renderer *v, struct image *source, VkPipeline pipeline, const float *params, uint32_t count) {
+static bool draw(struct renderer *v, struct image *source, VkPipeline pipeline, const float *params, struct batch batch) {
     if (!v->target || !source || source == v->target) return false;
+    if (!visible(v)) return true;
+    struct bindings *state = &v->bound;
+    struct batch *prev = &state->pending;
+    bool new_clip = memcmp(&state->clip, &v->clip, sizeof v->clip) != 0;
+    bool new_params = !state->pipeline || memcmp(state->params, params, sizeof state->params) != 0;
+    // Adjacent groups may share one draw, but a scrolled batch needs its own
+    // instance zero: the shader keeps that background stationary.
+    if (prev->count && batch.page && prev->page == batch.page &&
+        prev->offset + STRIDE * prev->count == batch.offset && !params[3] &&
+        state->pipeline == pipeline && state->set == source->set && !new_clip && !new_params) {
+        prev->count += batch.count;
+        return true;
+    }
+    flush_draw(v);
     if (source->layout != SAMPLED) {
         end_pass(v);
         barrier(v, source, SAMPLED);
     }
     start_pass(v);
-    VkRect2D clip = scissor(v);
-    vkCmdSetScissor(v->cmd, 0, 1, &clip);
-    vkCmdBindPipeline(v->cmd, GRAPHICS, pipeline);
-    vkCmdBindDescriptorSets(v->cmd, GRAPHICS, v->layout, 0, 1, &source->set, 0, NULL);
-    vkCmdPushConstants(v->cmd, v->layout, STAGES, 0, sizeof v->params, params);
-    vkCmdDraw(v->cmd, 4, count, 0, 0);
+    if (new_clip) {
+        vkCmdSetScissor(v->cmd, 0, 1, &v->clip);
+        state->clip = v->clip;
+    }
+    if (state->pipeline != pipeline) {
+        vkCmdBindPipeline(v->cmd, GRAPHICS, pipeline);
+        state->pipeline = pipeline;
+    }
+    if (state->set != source->set) {
+        vkCmdBindDescriptorSets(v->cmd, GRAPHICS, v->layout, 0, 1, &source->set, 0, NULL);
+        state->set = source->set;
+    }
+    if (new_params) {
+        vkCmdPushConstants(v->cmd, v->layout, STAGES, 0, sizeof state->params, params);
+        memcpy(state->params, params, sizeof state->params);
+    }
+    if (batch.page && (prev->page != batch.page || prev->offset != batch.offset))
+        vkCmdBindVertexBuffers(v->cmd, 0, 1, &batch.page->buffer, &batch.offset);
+    *prev = batch;
     return true;
 }
 
@@ -726,24 +829,23 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         memcpy(&v->params[3], p + 1, sizeof(float));
         struct frame *f = &v->frames[v->slot];
         if (!f->borrowed[object].page) f->borrowed[object] = *b;
-        vkCmdBindVertexBuffers(v->cmd, 0, 1, &b->page->buffer, &b->offset);
-        bool ok = draw(v, v->atlas, v->scene, v->params, b->count);
+        bool ok = draw(v, v->atlas, v->scene, v->params, *b);
         v->params[3] = 0;
         return ok;
     }
     case 9: case 10: case 12: {
         if (!bytes || bytes > BATCH * STRIDE || bytes % STRIDE || !v->params[0]) return false;
-        VkDeviceSize offset;
-        void *instances = reserve(v, bytes, &offset);
-        if (!instances) return false;
-        memcpy(instances, p, bytes);
-        vkCmdBindVertexBuffers(v->cmd, 0, 1, &v->page->buffer, &offset);
-        if (op == 10) {
-            if (object >= SLOTS) return false;
-            v->retained[object] = (struct batch){v->page, offset, bytes / STRIDE};
-        }
+        if (op == 10 && object >= SLOTS) return false;
         if (op == 12 && (!object || object > PHOTO_SLOTS)) return false;
-        return draw(v, op == 12 ? v->photos[object-1] : v->atlas, v->scene, v->params, bytes / STRIDE);
+        struct image *source = op == 12 ? v->photos[object-1] : v->atlas;
+        // A clipped capture is still needed for future retained draws.
+        if (op != 10 && !visible(v)) return v->target && source;
+        struct batch b = {.count = bytes / STRIDE};
+        b.page = reserve(v, bytes, false, &b.offset);
+        if (!b.page) return false;
+        memcpy((uint8_t *)b.page->map + b.offset, p, bytes);
+        if (op == 10) v->retained[object] = b;
+        return draw(v, source, v->scene, v->params, b);
     }
     case 2:
         if (bytes != 20 || !p[1] || !p[2]) return false;
@@ -757,12 +859,12 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         struct image *source = v->layers[p[1]];
         float step[4] = {0};
         step[p[1]] = 1.f / (p[1] ? source->size.height : source->size.width);
-        return draw(v, source, v->blur, step, 1);
+        return draw(v, source, v->blur, step, (struct batch){.count = 1});
     }
     case 4:
         if (bytes != 8 || !p[0] || !p[1] || p[0] > 2048 || p[1] > 2048) return false;
         // Uploads predating the initial allocation had no atlas to check against.
-        for (struct page *page = v->uploads; page; page = page->next) {
+        for (struct page *page = v->uploads; page; page = page->pending) {
             for (uint32_t i = 0; i < page->count; i++) {
                 VkBufferImageCopy *r = &page->copies[i];
                 if (r->imageOffset.x + r->imageExtent.width > p[0] ||
@@ -792,10 +894,12 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         v->bottom = (int64_t)(int32_t)p[0] - (int32_t)p[1] - (int32_t)p[2];
         v->height = (int64_t)(int32_t)p[2] - (int32_t)p[3];
         if (v->height < 0) v->height = 0;
+        if (v->target) v->clip = scissor(v);
         return true;
     case 8:
         if (bytes) return false;
         v->clipped = false;
+        if (v->target) v->clip = scissor(v);
         return true;
     default: return false;
     }

@@ -39,7 +39,8 @@ class DebugSigner {
                 bytes = current;
             }
             var output = dir.resolve("signed.apk").toFile();
-            new ApkSigner.Builder(List.of(signer)).setInputApk(dir.resolve("aligned.apk").toFile())
+            new ApkSigner.Builder(List.of(signer)).setInputApk(dir.resolve("unsigned.apk").toFile())
+                .setAlignmentPreserved(false).setLibraryPageAlignmentBytes(16384)
                 .setOutputApk(output).setV4SigningEnabled(false).build().sign();
             var result = new ApkVerifier.Builder(output).build().verify();
             if (!result.isVerified()) throw new IllegalStateException(result.getErrors().toString());

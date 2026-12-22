@@ -250,9 +250,9 @@
 +
 +    // Repeat a 1/2/4/8-byte value over at least 16 bytes. A final
 +    // overlapping store preserves the pattern since its period divides 16.
-+    pub fn repeat_word(&mut self, depth: u64, width: u64, size: u64) {
++    pub fn repeat_word(&mut self, base: u32, depth: u64, width: u64, size: u64) {
 +        self.emit(0x4e00_0d3f | ((width as u32) << 16)); // DUP V31, W9/X9
-+        self.sub_const(X10, FP, depth);
++        self.sub_const(X10, base, depth);
 +        let pairs = size / 32;
 +        if pairs > 4 {
 +            self.load_imm(X12, pairs);
@@ -1449,10 +1449,24 @@
      Statement, Ty, UnaryOp, VectorOp,
  };
  use std::collections::HashMap;
-@@ -29,6 +30,17 @@
+@@ -27,8 +28,31 @@
+     align: u64,
+     ty: Concrete,
      is_word: bool,
++    // A direct result goes to the next Store or Return, not a local slot.
++    direct: bool,
++    call_only: bool,
  }
  
++#[derive(Clone, Copy)]
++struct Lifetime {
++    first: usize,
++    last: usize,
++    mentions: u32,
++    call: bool,
++    direct: bool,
++}
++
 +fn integer_test(op: BinaryOp, signed: bool) -> Option<Cond> {
 +    Some(match op {
 +        BinaryOp::Eq => Cond::Eq, BinaryOp::Ne => Cond::Ne,
@@ -1467,29 +1481,55 @@
  fn neg_off(d: u64) -> i64 {
      0i64.wrapping_sub(d as i64)
  }
-@@ -43,6 +55,85 @@
+@@ -43,6 +67,116 @@
      }
  }
  
 +// MIR values are copied, not addressable storage. Pointers refer to
 +// WithStorage (measured separately); a non-word argument is copied by
-+// the callee before it executes. Share only large, never-promoted homes
-+// with disjoint lifetimes. Count an entire loop as one point so no
-+// loop-carried value can be overwritten by another iteration.
++// the callee before it executes. Share large homes and records passed
++// by address, which are already excluded from register promotion.
++// Treat a loop as one point, including all loop-carried values.
 +#[partial]
 +fn compact(func: &Function<'_>, homes: &mut [Home], original: u64) -> u64 {
-+    if original <= 4096 || !matches!(func.entry, Entry::Start)
-+        || homes.iter().filter(|h| h.size > 64).nth(1).is_none() { return original; }
-+    let mut spans = vec![(usize::MAX, 0usize); homes.len()];
-+    let mut walk = mir::Preorder::new(func.body.clone(), false);
++    if !matches!(func.entry, Entry::Start) || !homes.iter().any(|h| h.size > 8) { return original; }
++    let mut spans = vec![Lifetime {
++        first: usize::MAX, last: 0, mentions: 0, call: false, direct: false,
++    }; homes.len()];
++    let mut bodies = mir::BodyList::new();
++    let mut rest = func.body.clone();
++    let mut in_loop = false;
 +    let mut point = 0usize;
-+    while let Some((stmt, in_loop)) = walk.next() {
++    loop {
++        let Some(stmt) = rest.next() else {
++            let Some((body, nested)) = bodies.pop() else { break; };
++            rest = body;
++            in_loop = nested;
++            continue;
++        };
 +        if !in_loop { point = point.wrapping_add(1); }
-+        walk.enter(&stmt, in_loop || matches!(&stmt, Statement::Loop(_)));
++        if matches!(&stmt, Statement::Loop(_) | Statement::Block(_) | Statement::WithStorage(..)
++            | Statement::Switch(..) | Statement::Cond(..)) {
++            if !rest.is_empty() { bodies.push(rest, in_loop); }
++            bodies.enter(&stmt, in_loop || matches!(&stmt, Statement::Loop(_)));
++            rest = Body::empty();
++        }
++        // Look only within this body, never through an exit or into the
++        // other arm. The count below also rules out self-use and reuse.
++        if let Statement::Assign(to, Rvalue::Construct(..) | Rvalue::Intrinsic(Intrinsic::Repeat(_), _))
++            | Statement::Call(to, _, _) = &stmt
++            && let Some(span) = spans.get_mut(*to as usize)
++            && let Some(Statement::Store(_, Operand::Copy(l)) | Statement::Return(Operand::Copy(l))) = rest.clone().next()
++            && l == *to {
++            span.direct = true;
++        }
++        let call = matches!(&stmt, Statement::Call(..));
 +        let mut touch = |op: Operand| {
 +            if let Operand::Copy(local) = op && let Some(span) = spans.get_mut(local as usize) {
-+                span.0 = span.0.min(point);
-+                span.1 = point;
++                span.first = span.first.min(point);
++                span.last = point;
++                span.mentions = span.mentions.wrapping_add(1);
++                span.call |= call;
 +            }
 +        };
 +        // Place bases and indices, generic tables and indirect callees
@@ -1532,8 +1572,13 @@
 +    let mut previous: HashMap<u64, (usize, u64)> = HashMap::new();
 +    let mut cursor = 64u64;
 +    let params = func.parameters.len();
-+    for (i, h) in homes.iter_mut().enumerate() {
-+        if h.size > 64 && let Some(&(first, last)) = spans.get(i) {
++    for (i, (h, span)) in homes.iter_mut().zip(spans.iter()).enumerate() {
++        let temporary = i >= params && h.size > 8 && span.mentions == 2;
++        h.call_only = span.call && temporary;
++        h.direct = span.direct && temporary;
++        if h.size == 0 || h.direct { h.depth = 0; continue; }
++        if h.size > 64 || (span.call && h.size > 8) {
++            let (first, last) = (span.first, span.last);
 +            if i >= params && let Some(&(end, depth)) = previous.get(&h.size)
 +                && end < first && depth % h.align == 0 {
 +                h.depth = depth;
@@ -1553,7 +1598,7 @@
  /// Measure peak `WithStorage` stack usage and maximum outgoing call stack args in a MIR body.
  #[partial]
  fn measure_body(
-@@ -127,6 +218,7 @@
+@@ -127,6 +261,7 @@
      result_is_word: bool,
      b: CodeBuf,
      exits: Vec<usize>,
@@ -1561,7 +1606,16 @@
      resume_labels: Vec<usize>,
      /// Scratch slot below FP for temporary evaluations (16 bytes at `[FP - scratch_depth]`).
      scratch_depth: u64,
-@@ -308,6 +400,16 @@
+@@ -173,6 +308,8 @@
+                 align: 8,
+                 ty: Concrete::scalar(Ty::Usize),
+                 is_word: true,
++                direct: false,
++                call_only: false,
+             })
+     }
+ 
+@@ -308,6 +445,16 @@
          Ok(())
      }
  
@@ -1578,7 +1632,7 @@
      /// Compute address of `Place` into `dst_reg`, returning the final concrete `Concrete` type at that place.
      /// Clobbers X9, X11, X12, X15 (not `dst_reg` if `dst_reg` is X0..X7 or X10).
      #[partial]
-@@ -344,10 +446,7 @@
+@@ -344,10 +491,7 @@
                          .layout(elem_ty)
                          .map_err(|_| String::from("arm64: elem layout failed"))?
                          .size();
@@ -1590,7 +1644,7 @@
                      cur_ty = elem_ty;
                  }
                  Projection::Further(idx_op) => {
-@@ -356,10 +455,7 @@
+@@ -356,10 +500,7 @@
                          .layout(cur_ty)
                          .map_err(|_| String::from("arm64: Further layout failed"))?
                          .size();
@@ -1602,7 +1656,7 @@
                  }
                  Projection::Unaligned => {}
              }
-@@ -735,6 +831,51 @@
+@@ -735,6 +876,51 @@
              Rvalue::Binary(op, ty, a, b_op) => {
                  let c = self.resolve_ty(*ty)?;
                  let st = self.scalar_ty_of(c);
@@ -1654,7 +1708,7 @@
                  match st {
                      Ty::Int(IntTy::U128) => {
                          self.load_128(*a, X0, X1);
-@@ -778,8 +919,71 @@
+@@ -778,8 +964,71 @@
                      }
                      _ => {
                          self.load_word(*a, X0);
@@ -1728,15 +1782,61 @@
                          self.store_word(to, X0);
                      }
                  }
-@@ -1332,24 +1536,47 @@
+@@ -835,6 +1084,7 @@
+                 self.write_operand_to(*a, FP, neg_off(h.depth))?;
+             }
+             Rvalue::Construct(ty, variant, fields) => {
++                let (base, depth) = (if h.direct { X14 } else { FP }, h.depth);
+                 let c = self.resolve_ty(*ty)?;
+                 let _ = self
+                     .types
+@@ -842,7 +1092,7 @@
+                     .map_err(|_| String::from("arm64: Construct layout failed"))?;
+                 if let View::MaybeUninit(_) = self.types.view(c) {
+                     for fop in fields.clone() {
+-                        self.write_operand_to(fop, FP, neg_off(h.depth))?;
++                        self.write_operand_to(fop, base, neg_off(depth))?;
+                         break;
+                     }
+                     return Ok(());
+@@ -868,8 +1118,8 @@
+                     if let Some(&foff) = field_offs.get(fi) {
+                         self.write_operand_to(
+                             fop,
+-                            FP,
+-                            neg_off(h.depth).wrapping_add((foff as i64)),
++                            base,
++                            neg_off(depth).wrapping_add(foff as i64),
+                         )?;
+                     }
+                     fi = fi.wrapping_add(1);
+@@ -880,8 +1130,8 @@
+                         self.b.store_at(
+                             Width::from_bytes(tag_sz),
+                             X9,
+-                            FP,
+-                            neg_off(h.depth).wrapping_add((tag_off as i64)),
++                            base,
++                            neg_off(depth).wrapping_add(tag_off as i64),
+                         );
+                     }
+                 }
+@@ -1327,29 +1577,54 @@
+                 }
+             }
+             Intrinsic::Repeat(_) => {
++                let (base, depth) = (if h.direct { X14 } else { FP }, h.depth);
+                 if let Some(&elem_op) = ops.get(0) {
+                     if let View::Array(elem_ty, count) | View::Simd(elem_ty, count) =
                          self.types.view(h.ty)
                      {
                          let esz = self.types.layout(elem_ty).map(|l| l.size()).unwrap_or(0);
 -                        if esz > 0 && count > 0 {
+-                            self.write_operand_to(elem_op, FP, neg_off(h.depth))?;
 +                        let bytes = esz.wrapping_mul(count);
 +                        if matches!(esz, 1 | 2 | 4 | 8) && bytes >= 16 {
 +                            self.load_word(elem_op, X9);
-+                            self.b.repeat_word(h.depth, esz, bytes);
++                            self.b.repeat_word(base, depth, esz, bytes);
 +                        } else if esz == 1 && count > 1 && let Operand::Constant(_, byte) = elem_op {
 +                            // A tiny fixed byte array needs no address, reread or loop.
 +                            let pattern = (byte & 255).wrapping_mul(0x0101_0101_0101_0101);
@@ -1747,20 +1847,22 @@
 +                            let mut left = count;
 +                            for w in [Width::B64, Width::B32, Width::B16, Width::B8] {
 +                                while left >= w.bytes() {
-+                                    let off = neg_off(h.depth).wrapping_add((count - left) as i64);
-+                                    self.b.store_at(w, reg, FP, off);
++                                    let off = neg_off(depth).wrapping_add((count - left) as i64);
++                                    self.b.store_at(w, reg, base, off);
 +                                    left = left.wrapping_sub(w.bytes());
 +                                }
 +                            }
 +                        } else if matches!(esz, 1 | 2 | 4 | 8) && count > 1 {
 +                            self.load_word(elem_op, X9);
 +                            for i in 0..count {
-+                                self.b.store_at(Width::from_bytes(esz), X9, FP, neg_off(h.depth - i * esz));
++                                let off = neg_off(depth).wrapping_add((i * esz) as i64);
++                                self.b.store_at(Width::from_bytes(esz), X9, base, off);
 +                            }
 +                        } else if esz > 0 && count > 0 {
-                             self.write_operand_to(elem_op, FP, neg_off(h.depth))?;
++                            self.write_operand_to(elem_op, base, neg_off(depth))?;
                              if count > 1 {
-                                 self.b.sub_const(X11, FP, h.depth);
+-                                self.b.sub_const(X11, FP, h.depth);
++                                self.b.sub_const(X11, base, depth);
                                  self.b.add_const(X10, X11, esz);
 -                                self.b.load_imm(X12, esz.wrapping_mul(count.wrapping_sub(1)));
 -                                // Byte-by-byte forward overlapping spread!
@@ -1790,7 +1892,7 @@
                              }
                          }
                      }
-@@ -1665,6 +1892,112 @@
+@@ -1665,6 +1940,112 @@
          Ok(())
      }
  
@@ -1903,7 +2005,7 @@
      #[partial]
      fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), String> {
          let h = self.home(to);
-@@ -1699,6 +2032,15 @@
+@@ -1699,6 +2080,15 @@
                  let mty = self.operand_ty(*mask_op)?;
                  if let View::Simd(lane_ty, count) = self.types.view(mty) {
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
@@ -1919,7 +2021,7 @@
                      let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
                      let sign_shift = if is_bool {
                          0
-@@ -1709,15 +2051,9 @@
+@@ -1709,15 +2099,9 @@
                      let mut i: u64 = 0;
                      while i < count {
                          self.load_lane(*mask_op, i, X9)?;
@@ -1938,7 +2040,7 @@
                          i = i.wrapping_add(1);
                      }
                      self.store_word(to, X0);
-@@ -1743,6 +2079,11 @@
+@@ -1743,6 +2127,11 @@
              VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
                  let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
                  if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
@@ -1950,7 +2052,7 @@
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
                      let lw = Width::from_bytes(lsz);
                      let mut i: u64 = 0;
-@@ -2184,9 +2525,7 @@
+@@ -2184,9 +2573,7 @@
              }
              Mask::SetBits(op) => {
                  self.load_word(op, X0);
@@ -1961,17 +2063,86 @@
              }
              Mask::FirstLanes(op) => {
                  self.load_word(op, X0);
-@@ -2200,7 +2539,8 @@
+@@ -2198,18 +2585,97 @@
+         Ok(())
+     }
  
++    // After inlining, a bounds check often constructs its diagnostic argument
++    // on the fast path. Build a record only on the edge that passes it. Its
++    // definition and this call must be its only two mentions. Only cross a
++    // comparison and optional scalar load that cannot overwrite a field.
      #[partial]
++    fn conditional_argument(&mut self, to: Local, value: &Rvalue<'_>, rest: &mut Body<'_>,
++                            depth: u64) -> Result<bool, String> {
++        let Rvalue::Construct(_, _, fields) = value else { return Ok(false); };
++        let mut next = rest.clone();
++        let load = if let Some(Statement::Assign(l, v @ Rvalue::Load(_))) = next.clone().next() {
++            if self.home(l).size > 8 || fields.clone().any(|a| a == Operand::Copy(l)) { return Ok(false); }
++            let _ = next.next();
++            Some((l, v))
++        } else { None };
++        let Some(Statement::Assign(flag, cmp @ Rvalue::Binary(..))) = next.next() else { return Ok(false); };
++        let Some(Statement::Cond(Operand::Copy(test), yes, no)) = next.next() else { return Ok(false); };
++        if test != flag || fields.clone().any(|a| a == Operand::Copy(flag)) { return Ok(false); }
++        let (arm, skip) = if no.is_empty() { (yes, false) }
++            else if yes.is_empty() { (no, true) } else { return Ok(false); };
++        let Some(Statement::Call(_, _, mut args)) = arm.clone().find(|s| !matches!(s, Statement::Assign(..)))
++            else { return Ok(false); };
++        if !args.any(|a| a == Operand::Copy(to)) { return Ok(false); }
++        if let Some((l, v)) = load { self.emit_assign(l, &v)?; }
++        self.emit_assign(flag, &cmp)?;
++        let end = self.b.new_label();
++        self.load_word(Operand::Copy(test), X0);
++        self.b.test(skip, end);
++        self.emit_assign(to, value)?;
++        self.emit_body(&arm, depth)?;
++        self.b.bind(end);
++        *rest = next;
++        Ok(true)
++    }
++
++    // A place is computed from local values, not loads through its pointer.
++    // A callee writes its indirect result only on return, so its arguments
++    // may still read or modify the old contents during the call.
++    fn destination(&mut self, rest: &mut Body<'_>, reg: u32) -> Result<bool, String> {
++        match rest.next() {
++            Some(Statement::Store(place, _)) => {
++                let _ = self.eval_place(&place, reg)?;
++                Ok(false)
++            }
++            Some(Statement::Return(_)) => {
++                self.b.load_at(Width::B64, reg, FP, -8);
++                Ok(true)
++            }
++            _ => unreachable!(),
++        }
++    }
++
++    fn finish_return(&mut self) {
++        // B, not Exit: X0 is live until RET, not just the homes.
++        let ret = *self.epilogue.get_or_insert_with(|| self.b.new_label());
++        self.b.b(ret);
++    }
++
++    #[partial]
      fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
 -        for stmt in body.clone() {
 +        let mut rest = body.clone();
 +        while let Some(stmt) = rest.next() {
              match stmt {
                  Statement::Assign(to, rval) => {
++                    let h = self.home(to);
++                    if h.call_only && self.conditional_argument(to, &rval, &mut rest, cur_depth)? {
++                        continue;
++                    }
++                    // Only MIR value operands are read by a constructor.
++                    // X14 survives all field copies, including large ones.
++                    let returning = h.direct && self.destination(&mut rest, X14)?;
                      self.emit_assign(to, &rval)?;
-@@ -2210,6 +2550,19 @@
++                    if returning { self.finish_return(); }
+                 }
+                 Statement::Store(place, op) => {
+                     let _ = self.eval_place(&place, X10)?;
                      self.write_operand_to(op, X10, 0)?;
                  }
                  Statement::Vector(to, vop) => {
@@ -1991,7 +2162,7 @@
                      self.emit_vector(to, &vop)?;
                  }
                  Statement::Bulk(to, bop, args) => {
-@@ -2234,8 +2587,12 @@
+@@ -2234,8 +2700,12 @@
                              {
                                  self.load_word(dst, X10);
                                  self.load_word(src, X11);
@@ -2006,7 +2177,25 @@
                              }
                          }
                          BulkOp::FillBytes => {
-@@ -2383,7 +2740,7 @@
+@@ -2326,7 +2796,8 @@
+ 
+                     // Hidden indirect-return pointer in X8 (RES_REG)
+                     let rh = self.home(to);
+-                    if !rh.is_word && rh.size > 0 {
++                    let returning = rh.direct && self.destination(&mut rest, RES_REG)?;
++                    if !rh.direct && !rh.is_word && rh.size > 0 {
+                         self.b.sub_const(RES_REG, FP, rh.depth);
+                     }
+                     if let Some(key) = direct {
+@@ -2334,6 +2805,7 @@
+                     } else {
+                         self.b.emit(blr(X16));
+                     }
++                    if returning { self.finish_return(); }
+                     if rh.is_word && rh.size > 0 {
+                         self.store_word(to, X0);
+                     }
+@@ -2383,7 +2855,7 @@
                          let other = self.b.new_label();
                          self.b.test(false, other);
                          self.emit_body(&t_body, cur_depth)?;
@@ -2015,7 +2204,7 @@
                          self.b.bind(other);
                          self.emit_body(&f_body, cur_depth)?;
                      }
-@@ -2421,8 +2778,16 @@
+@@ -2421,8 +2893,16 @@
                                      self.b.b_cond(Cond::Eq, albl);
                                      self.b.bind(skip);
                                  } else {
@@ -2034,7 +2223,7 @@
                                      self.b.b_cond(Cond::Eq, albl);
                                  }
                              }
-@@ -2432,14 +2797,14 @@
+@@ -2432,14 +2912,14 @@
  
                      // Fall through to `otherwise`
                      self.emit_body(&otherwise, cur_depth)?;
@@ -2051,7 +2240,7 @@
                          }
                          ai = ai.wrapping_add(1);
                      }
-@@ -2458,12 +2823,12 @@
+@@ -2458,12 +2938,12 @@
                      self.exits.push(l_top);
                      self.emit_body(&inner, cur_depth)?;
                      let _ = self.exits.pop();
@@ -2066,21 +2255,32 @@
                      }
                  }
                  Statement::Return(op) => {
-@@ -2473,9 +2838,10 @@
+@@ -2473,9 +2953,7 @@
                          self.b.load_at(Width::B64, X14, FP, -8);
                          self.write_operand_to(op, X14, 0)?;
                      }
 -                    self.b.emit(mov_sp(SP, FP));
 -                    self.b.emit(ldp_post(FP, LR, SP, 2));
 -                    self.b.emit(RET);
-+                    // All returns use the same saved-register set. Use B,
-+                    // not Exit: X0 is live until RET, not just the homes.
-+                    let ret = *self.epilogue.get_or_insert_with(|| self.b.new_label());
-+                    self.b.b(ret);
++                    self.finish_return();
                  }
                  Statement::Label(n) => {
                      if let Some(&lbl) = self.resume_labels.get(n as usize) {
-@@ -2576,6 +2942,8 @@
+@@ -2555,6 +3033,8 @@
+             align: al,
+             ty: c,
+             is_word: is_word_type(types, c),
++            direct: false,
++            call_only: false,
+         });
+     }
+     for vty in func.variables.clone() {
+@@ -2573,9 +3053,13 @@
+             align: al,
+             ty: c,
+             is_word: is_word_type(types, c),
++            direct: false,
++            call_only: false,
          });
      }
  
@@ -2089,7 +2289,7 @@
      // Reserve 16-byte scratch slot right after homes
      cursor = align_up(cursor.wrapping_add(16), 16);
      let scratch_depth = cursor;
-@@ -2601,6 +2969,7 @@
+@@ -2601,6 +3085,7 @@
          result_is_word,
          b: CodeBuf::new(),
          exits: Vec::new(),
@@ -2097,19 +2297,21 @@
          resume_labels: Vec::new(),
          scratch_depth,
          armv80_atomics,
-@@ -2674,9 +3043,15 @@
+@@ -2674,9 +3159,16 @@
      }
  
      ctx.emit_body(&func.body, cursor)?;
+-    let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
+-    ctx.b.promote(entry, &ranges);
+-    ctx.b.simplify_copies();
 +    if let Some(ret) = ctx.epilogue {
 +        ctx.b.bind(ret);
 +        ctx.b.emit(mov_sp(SP, FP));
 +        ctx.b.emit(ldp_post(FP, LR, SP, 2));
 +        ctx.b.emit(RET);
 +    }
-     let ranges: Vec<(u64, u64)> = ctx.homes.iter().map(|h| (h.depth, h.size)).collect();
--    ctx.b.promote(entry, &ranges);
--    ctx.b.simplify_copies();
++    let ranges: Vec<(u64, u64)> = ctx.homes.iter()
++        .map(|h| (h.depth, if h.direct { 0 } else { h.size })).collect();
 +    let ends = ctx.b.promote(entry, &ranges);
 +    ctx.b.simplify_copies(&ends);
      ctx.b.resolve_labels();

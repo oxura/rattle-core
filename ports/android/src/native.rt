@@ -95,7 +95,7 @@ struct Runtime {
     handle: Option<i32>, pull: i32, entering: Option<Spring>,
     start_x: i32, drag: i32, rebound: Option<Spring>, remainder: i32,
     editor: Option<u32>,
-    pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<i32>, outside: bool,
+    pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<(i32, u32)>, outside: bool,
     velocity: i32, last: u32,
 }
 
@@ -245,13 +245,17 @@ impl Runtime {
         self.action(h, i, 0)?;
         Some(FRAME)
     }
-    fn slider(&mut self, h: &Host, x: i32) -> Option<()> {
-        let i = self.top().rows.iter().position(|r| r.key == self.pressed && r.kind == 42)?;
+    fn slider_value(h: &Host, x: i32, max: u32) -> u32 {
         let edge = h.gutter() + h.px(14);
         let width = (h.width - 2*edge).max(1) as u32;
         let pos = (x - edge).clamp(0, width as i32) as u32;
-        let value = (pos * self.top().rows[i].max + width/2) / width;
-        self.action(h, i, value)
+        (pos * max + width/2) / width
+    }
+    fn slider(&mut self, h: &Host, x: i32) -> Option<()> {
+        let i = self.top().rows.iter().position(|r| r.key == self.pressed && r.kind == 42)?;
+        let max = self.top().rows[i].max;
+        self.slide = Some((x, max));
+        self.action(h, i, Self::slider_value(h, x, max))
     }
     fn scroll(&mut self, h: &Host, distance: i32) {
         let page = self.top_mut();
@@ -313,8 +317,9 @@ impl Runtime {
                 let row = &page.rows[i];
                 let kind = row.kind;
                 let token = row.token;
+                let max = row.max;
                 self.pressed = row.key;
-                if kind == 42 { self.slide = Some(x); return Some(FRAME); }
+                if kind == 42 { self.slide = Some((x, max)); return Some(FRAME); }
                 if kind == 33 {
                     h.sample(x, y);
                     if h.model(CAPTURE, token, h.dpi) != 0 { self.capture = Some(i); }
@@ -343,11 +348,17 @@ impl Runtime {
             }
             return Some(FRAME);
         }
-        if self.slide.is_some() {
+        if let Some((previous, max)) = self.slide {
             if op == 12 {
                 self.slider(h, x)?;
                 self.cancel(h)?;
-            } else { self.slide = Some(x); }
+            } else {
+                // Compare against the last queued sample, not the displayed
+                // value: a reversal before vsync must cancel the pending step.
+                if x == previous { return Some(OK); }
+                self.slide = Some((x, max));
+                if Self::slider_value(h, previous, max) == Self::slider_value(h, x, max) { return Some(OK); }
+            }
             return Some(FRAME);
         }
         unsafe {
@@ -432,7 +443,7 @@ impl Runtime {
     fn frame(&mut self, h: &Host) -> Option<u64> {
         if !self.active || !self.display.live() || h.width <= 0 || h.height <= 0 { return Some(OK); }
         if self.pointer < 0 && self.capture.is_some() { self.gesture(h, GLIDE)?; }
-        if let Some(x) = self.slide { self.slider(h, x)?; }
+        if let Some((x, _)) = self.slide { self.slider(h, x)?; }
         if self.velocity != 0 {
             let elapsed = (h.now.wrapping_sub(self.last) as i32).clamp(0, 40);
             if elapsed > 0 { self.last = h.now; }

@@ -58,7 +58,7 @@ verify "$compiler_sha" "$pkg/$sdk/bin/rattle"
 include 644 LICENSE NOTICE examples/reading.rt lsp/{proof_host.py,tools/inputs.sh} \
     ports/arm64/build.py build/arm64/listings.rt sdk/ui/BUILD.bazel \
     sdk/ui/src/{lib,controls,gesture,host,motion,navigation,scene,screen,search,state}.rt
-include 644 ports/android/{apk.py,app_files.py,incremental.py,watch.py,DebugSigner.java,NativeManifest.xml} \
+include 644 ports/android/{apk.py,app_files.py,incremental.py,relink.py,watch.py,DebugSigner.java,NativeManifest.xml} \
     ports/android/{activity,bridge,editor,images,jobs,llvm,masks,reload,text,vulkan}.c ports/android/{activity,editor,jobs,reload,vulkan}.h \
     ports/android/src/{display,egl,entry,frame,geometry,gles,gpu,heap,model,native,vulkan}.rt \
     ports/android/res/{values,values-night}/theme.xml ports/android/res/raw/{scene,blur}_{vert,frag}.glsl \

@@ -105,6 +105,7 @@ pub(super) struct Writer {
     // The text section starts immediately after the ELF header and grows
     // in place. All instruction positions below are relative to .text.
     image: Vec<u8>,
+    split: bool,
     labels: HashMap<ItemKey, usize>,
     branches: Vec<(usize, ItemKey, bool)>,
     text_relocs: Vec<Relocation>,
@@ -133,7 +134,10 @@ impl Writer {
             labels.insert(ItemKey { kind: KIND_RUNTIME, id, extra: 0 }, trap);
         }
         image.extend_from_slice(&brk(1).to_le_bytes());
-        Writer { image, labels, branches: Vec::new(), text_relocs: Vec::new(), statics: HashMap::new(),
+        // The split Android host owns its own .text and .rodata. Keep the
+        // replaceable model sections separate all the way through LLD.
+        let split = matches!(export, "rattle_model" | "rattle_startup");
+        Writer { image, split, labels, branches: Vec::new(), text_relocs: Vec::new(), statics: HashMap::new(),
             data: [Data::new(), Data::new(), Data::new()], names, globals, imports: HashMap::new() }
     }
 
@@ -231,9 +235,11 @@ impl Writer {
         let mut headers = vec![0u8; 64]; // SHT_NULL
         let file = &mut self.image;
         let names = &mut self.names;
-        section(&mut headers, string(names, ".text"), 1, 6, HEADER, file.len() - HEADER, 0, 0, 4, 0);
+        let code = if self.split { ".rtcode" } else { ".text" };
+        let constants = if self.split { ".rtconst" } else { ".rodata" };
+        section(&mut headers, string(names, code), 1, 6, HEADER, file.len() - HEADER, 0, 0, 4, 0);
         let mut indices = [0u32; 3];
-        for (i, name) in [".rodata", ".data", ".data.rel.ro"].iter().enumerate() {
+        for (i, name) in [constants, ".data", ".data.rel.ro"].iter().enumerate() {
             let data = &self.data[i];
             // A referenced zero-sized static still needs a section symbol.
             if data.alignment == 0 { continue; }
@@ -259,7 +265,7 @@ impl Writer {
         // Use one string table for symbol names and section names.
         let strtab = string(names, ".strtab");
         let stack = string(names, ".note.GNU-stack");
-        let text_rela = string(names, ".rela.text");
+        let text_rela = string(names, if self.split { ".rela.rtcode" } else { ".rela.text" });
         let data_rela = string(names, ".rela.data");
         let relro_rela = string(names, ".rela.data.rel.ro");
         section(&mut headers, strtab, 3, 0, file.len(), names.len(), 0, 0, 1, 0);

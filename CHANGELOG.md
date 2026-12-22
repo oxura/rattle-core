@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Try [Atlas](docs/platforms.md#atlas-a-multi-file-trip-planner), an offline trip planner with illustrations, search, editable itineraries and a local journal.
+- Reuse eligible ARM64 debug link layouts, cache Vulkan resources and stream hot updates over a foreground ADB session. Rebuild the cross tools with `./ports/arm64/setup.sh`.
+- Reduce ARM64 aggregate copies, Vulkan draw and staging costs, redundant slider frames and background task memory.
+
 - Split an [Android app into modules](docs/installation.md#rebuilding-an-app). Builds, watch mode and hot reload resolve nested files with Rattle's own module loader. Missing or conflicting modules leave the previous APK intact.
 - Emit relocatable ARM64 ELF objects directly, reuse function code and relocations between edits, and improve register allocation across branches and loops. Rebuild with `./ports/arm64/setup.sh`.
 - Reduce input latency for native button releases, avoid redundant worker frames and [measure Reset latency](docs/platforms.md#compare-android-runtimes). The portable Android SDK now includes a precompiled debug signing helper, without keys.

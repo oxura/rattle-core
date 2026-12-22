@@ -105,7 +105,7 @@ Run `rattle build apk --watch` for a signed debug APK after each save, or `rattl
 
 `--watch` replaces the APK and starts a new process when installing. Only state your app persists survives. A foreground JDK 17+ helper uses Android Build Tools' `apksig` to sign and verify debug APKs. It reads the local debug key, never the release key. It runs on the build machine, not in the app. Release signing still uses `apksigner` directly.
 
-`run android` and `build apk` always type-check the application. SDK crates reuse checked interfaces, layouts and bodies when their sources, dependency interfaces and compiler match. In debug builds the model and the renderer are separate objects in the same library. Editing a label does not regenerate the host. The builder also caches Clang objects by preprocessed input and reuses the GLES resource package. Native linking, image packaging and signature checks for signed builds still run.
+`run android` and `build apk` always type-check the application. SDK crates reuse checked interfaces, layouts and bodies when their sources, dependency interfaces and compiler match. In debug builds the model and the renderer are separate objects in the same library. Editing a label does not regenerate the host. The builder caches Clang objects by preprocessed input and reuses unchanged GLES or Vulkan resources. Each APK still includes the current images and each signed build verifies its signature and alignment.
 
 Use `--no-cache` on either command to bypass native object reads and writes. The SDK's private `build/android/objects/` directory contains compiled code from the last build of each configuration. Remove it between builds to clear the cache. Keep the SDK user-writable and private: the checksums detect accidental corruption, not tampering by someone with write access to your tools.
 
@@ -123,7 +123,9 @@ The old model calls `Application::save`; the replacement must accept the same `V
 
 Use only trusted code on a development device. The module runs inside the app with its permissions; a native crash or side effect cannot be rolled back. Android must permit `run-as` and loading a read-only library from private app storage. No network listener, release signing or release loader is involved. The [device test](../ports/android/tests/reload.py) changes both the state layout and button behavior, checks the slider pixels and PID, and exercises rejected edits.
 
-Both `--watch` and `--hot` keep an incremental compiler session and native platform objects until exit. Direct ARM64 generation reuses matching function bodies and resolves branches and data addresses again. Type or import changes can invalidate more than one function. A final native link still runs. The [optional LLVM backend](platforms.md#optional-android-llvm-experiment) regenerates IR, but can skip unchanged debug modules. Set `RATTLE_BUILD_STATS=1` to see compiler query counts and, on a direct incremental link, function reuse. `--no-cache` bypasses the resident compiler and object caches.
+Both `--watch` and `--hot` keep a compiler session and native platform objects until exit. Direct ARM64 generation reuses matching function bodies and resolves branches and data addresses again. Edits confined to instructions and constants that do not affect placement or relocations can reuse the last LLD layout. A change to section sizes, symbols, relocation sites or writable data forces a fresh link. The first update after installation also needs a fresh link: its library does not contain the renderer.
+
+Release, `--native-text` and [LLVM](platforms.md#optional-android-llvm-experiment) builds always use the system linker. The LLVM backend can skip unchanged debug modules. Set `RATTLE_BUILD_STATS=1` to see query counts, function reuse and `reused LLD layout` on eligible updates. `--no-cache` bypasses the resident compiler and object caches.
 
 ### Move the Android SDK to another machine
 

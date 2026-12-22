@@ -141,6 +141,18 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
             rebuilt()
             if label_edit == debug.read_bytes():
                 raise AssertionError('the resident compiler missed a changed constant')
+            # Same-size data and instructions can reuse placement, not
+            # relocated bytes or a stale build ID. Compare the signed APK.
+            changed = debug.read_bytes()
+            cli('build', 'apk', '--no-cache')
+            if changed != debug.read_bytes():
+                raise AssertionError('layout reuse changed the signed APK')
+            source.write_bytes(before.replace(b'Reading log', b'The long reading list'))
+            rebuilt()
+            resized = debug.read_bytes()
+            cli('build', 'apk', '--no-cache')
+            if resized == changed or resized != debug.read_bytes():
+                raise AssertionError('resized model did not match a fresh link')
             source.write_bytes(before.replace(b'const GOAL: u32 = 30;', b'mod goals;\nuse goals::limits::GOAL;'))
             attached = rebuilt()
             if b'rattle: ' in attached:

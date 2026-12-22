@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+use crate::{Action, App, PAGE};
+use crate::journal::{PLACES, Trip};
+use ui::Screen;
+use ui::controls::{Button, Overlay, Theme, solid};
+use ui::scene::{Align::*, Cell, Element::*, Style, Symbol};
+
+fn palette(ui: &Screen<Action>) -> Theme {
+    let mut t = ui.theme();
+    if ui.dark() {
+        t.canvas = 0xff101b26;
+        t.surface = 0xff1d3040;
+        t.accent = 0xff9edaff;
+        t.on_accent = 0xff06263d;
+        t.track = 0xff314757;
+    } else {
+        t.canvas = 0xfff4f7fa;
+        t.ink = 0xff102d40;
+        t.accent = 0xff075d8c;
+        t.track = 0xffdce8f2;
+    }
+    t.radius = 14;
+    t
+}
+
+fn contains(text: &str, query: &str) -> bool {
+    query.is_empty() || text.as_bytes().windows(query.len()).any(|s| s.eq_ignore_ascii_case(query.as_bytes()))
+}
+
+fn field<const N: usize>(ui: &mut Screen<Action>, t: Theme, key: u32, action: Action,
+    label: &str, value: &ui::Text<N>, search: bool) {
+    let hint = if !search { "Tap to edit" } else if ui.scaled(222) > ui.width() { "Search" }
+        else { "Search places or notes" };
+    let text = if value.as_str().is_empty() { Text(Style::Body, Start, t.muted, hint) }
+        else { Text(Style::Body, Start, t.ink, value.as_str()) };
+    let row = [Cell(0, text), Cell(20, Icon(if search { Symbol::Tune } else { Symbol::Next }, t.accent))];
+    ui.scene_editor(key, action, label, value, search, ui.scaled(28) + 34,
+        &Inset(0, 5, &Surface(solid(t.surface, 14), &Inset(16, 0, &Row(8, &row)))));
+}
+
+fn back(ui: &mut Screen<Action>, t: Theme, label: &str) {
+    let line = [Cell(20, Icon(Symbol::Back, t.accent)), Cell(0, Text(Style::Action, Start, t.accent, label))];
+    ui.scene_action(5, Action::Back, true, ui.scaled(50), &Row(6, &line));
+}
+
+fn trip_row(ui: &mut Screen<Action>, t: Theme, key: u32, trip: &Trip) {
+    let place = &PLACES[trip.place];
+    let length = ui::Text::<12>::number("", trip.days, if trip.days == 1 { " day" } else { " days" }).unwrap();
+    let state = if trip.visited { "Visited" } else { "Planned" };
+    let lines = [Cell(ui.scaled(28), Text(Style::Action, Start, t.ink, trip.title.as_str())),
+        Cell(ui.scaled(23), Text(Style::Note, Start, t.muted, place.name))];
+    let info = [Cell(ui.scaled(25), Text(Style::Note, End, t.ink, length.as_str())),
+        Cell(ui.scaled(23), Text(Style::Note, End, t.accent, state))];
+    let row = [Cell(0, Column(2, &lines)), Cell(ui.scaled(70), Column(2, &info))];
+    ui.scene_action(key, Action::Edit(trip.id), false, ui.scaled(52) + 38,
+        &Inset(0, 5, &Surface(solid(t.surface, 14), &Inset(16, 12, &Row(8, &row)))));
+}
+
+impl App {
+    fn browse(&self, ui: &mut Screen<Action>, t: Theme) {
+        let heading = [Cell(0, Text(Style::Title, Start, t.ink, "Atlas")),
+            Cell(ui.scaled(96), Text(Style::Note, End, t.muted, "Trip planner"))];
+        let compact = ui.width() < ui.scaled(212);
+        if compact { ui.panel(1, ui.scaled(56), &Text(Style::Title, Start, t.ink, "Atlas")); }
+        else { ui.panel(1, ui.scaled(56), &Row(4, &heading)); }
+        field(ui, t, 2, Action::Search, "Search places or notes", &self.search, true);
+        let query = self.search.as_str();
+        if !query.is_empty() { ui.action_button(3, Action::Clear, t, Button::Cancel, "Clear search"); }
+        let mut first = true;
+        for (i, place) in PLACES.iter().enumerate() {
+            let ids = self.journal.ids(i);
+            if !contains(place.name, query) && !contains(place.region, query) && !ids.iter().any(|id| {
+                let trip = self.journal.get(*id).unwrap();
+                contains(trip.title.as_str(), query) || contains(trip.note.as_str(), query)
+            }) { continue; }
+            let count = ui::Text::<16>::number("", ids.len() as u32, if ids.len() == 1 { " trip" } else { " trips" }).unwrap();
+            let lines = [Cell(ui.scaled(27), Text(Style::Action, Start, t.ink, place.name)),
+                Cell(ui.scaled(22), Text(Style::Note, Start, t.muted, place.region))];
+            let image = Image(place.image, 15, place.name);
+            if first {
+                let summary = if ids.is_empty() { "Explore" } else { count.as_str() };
+                let caption = [Cell(0, Column(0, &lines)), Cell(ui.scaled(68), Text(Style::Note, End, t.accent, summary)),
+                    Cell(18, Icon(Symbol::Next, t.accent))];
+                let full = [Cell(0, Column(0, &lines)), Cell(18, Icon(Symbol::Next, t.accent))];
+                let line = if compact { Row(4, &full) } else { Row(4, &caption) };
+                let card = [Cell(0, image), Cell(ui.scaled(49), Inset(8, 0, &line))];
+                ui.scene_action(100 + i as u32, Action::Open(i), false, ui.width() / 2 + ui.scaled(49) + 46,
+                    &Inset(0, 10, &Surface(solid(t.surface, 20), &Inset(7, 8, &Column(10, &card)))));
+                first = false;
+            } else {
+                let row = [Cell(if compact { 60 } else { 84 }, image), Cell(0, Column(0, &lines)),
+                    Cell(18, Icon(Symbol::Next, t.muted))];
+                ui.scene_action(100 + i as u32, Action::Open(i), false, ui.scaled(51) + 34,
+                    &Inset(0, 6, &Row(14, &row)));
+            }
+        }
+        if first { ui.panel(4, ui.scaled(80), &Text(Style::Body, Center, t.muted, "No matching places")); }
+    }
+    fn trips(&self, ui: &mut Screen<Action>, t: Theme) {
+        let count = self.count();
+        if let Some(i) = self.place {
+            let place = &PLACES[i];
+            back(ui, t, "Places");
+            ui.panel(6, ui.width() / 2, &Image(place.image, 18, place.name));
+            ui.panel(7, ui.scaled(54), &Text(Style::Title, Start, t.ink, place.name));
+            ui.panel(8, ui.scaled(30), &Text(Style::Body, Start, t.muted, place.region));
+            if !self.journal.full() { ui.action_button(9, Action::Add, t, Button::Primary, "Plan a trip"); }
+            else { ui.panel(9, ui.scaled(58), &Text(Style::Body, Start, t.ink, "Trip limit reached")); }
+        } else {
+            ui.panel(1, ui.scaled(56), &Text(Style::Title, Start, t.ink, "My trips"));
+            if count > 0 {
+                let done = self.journal.rows().iter().filter(|row| row.visited).count() as u32;
+                let prefix = if ui.width() < ui.scaled(212) { "Visited: " } else { "Trips completed: " };
+                let tally = ui::Text::<28>::number(prefix, done, "").unwrap();
+                ui.panel(6, ui.scaled(30), &Text(Style::Body, Start, t.ink, tally.as_str()));
+                ui.panel(7, 32, &Inset(0, 12, &ProgressTo(100 * done / count as u32, t.accent, 220)));
+            } else {
+                ui.panel(6, ui.scaled(64), &Text(Style::Body, Start, t.muted, "No trips planned yet"));
+                ui.action_button(7, Action::Browse, t, Button::Primary, "Explore places");
+            }
+        }
+        let start = self.page * PAGE;
+        for j in start..(start + PAGE).min(count) {
+            let index = count - j - 1;
+            let trip = if let Some(i) = self.place { self.journal.get(self.journal.ids(i)[index]).unwrap() }
+                else { &self.journal.rows()[index] };
+            trip_row(ui, t, 200 + j as u32, trip);
+        }
+        if start > 0 { ui.action_button(12, Action::Previous, t, Button::Secondary, "Newer trips"); }
+        if start + PAGE < count { ui.action_button(13, Action::Next, t, Button::Secondary, "Older trips"); }
+    }
+    pub fn duration(&self, ui: &mut Screen<Action>) {
+        let t = palette(ui);
+        let days = self.draft.as_ref().unwrap().days;
+        let duration = ui::Text::<24>::number("Duration: ", days, if days == 1 { " day" } else { " days" }).unwrap();
+        ui.panel(27, ui.scaled(32), &Text(Style::Body, Start, t.ink, duration.as_str()));
+        ui.slider(28, Action::Days, t, "Trip duration in days", days - 1, 29);
+    }
+    fn edit(&self, ui: &mut Screen<Action>, t: Theme, trip: &Trip) {
+        back(ui, t, "Cancel");
+        ui.panel(20, ui.scaled(54), &Text(Style::Title, Start, t.ink, PLACES[trip.place].name));
+        ui.panel(21, ui.scaled(32), &Text(Style::Body, Start, t.ink, "Trip name"));
+        field(ui, t, 22, Action::Title, "Trip name", &trip.title, false);
+        if self.missing_title { ui.panel(23, ui.scaled(28), &Text(Style::Note, Start, t.ink, "Enter a trip name to save")); }
+        ui.panel(24, ui.scaled(32), &Text(Style::Body, Start, t.ink, "Travel note"));
+        field(ui, t, 25, Action::Note, "Travel note", &trip.note, false);
+        self.duration(ui);
+        ui.switch(29, Action::Visited, t, "Visited", trip.visited);
+        ui.action_button(30, Action::Save, t, Button::Primary, "Save trip");
+        if trip.id != 0 { ui.action_button(31, Action::Remove, t, Button::Destructive, "Delete trip"); }
+        if self.removing {
+            ui.overlay(50, t, Overlay::Dialog);
+            ui.panel(51, ui.scaled(46), &Text(Style::Action, Center, t.ink, "Delete this trip?"));
+            ui.panel(52, ui.scaled(42), &Text(Style::Body, Center, t.muted, trip.title.as_str()));
+            ui.action_button(53, Action::Confirm, t, Button::Destructive, "Delete");
+            ui.action_button(54, Action::Back, t, Button::Cancel, "Keep trip");
+        }
+    }
+    pub fn render(&self, ui: &mut Screen<Action>) {
+        let t = palette(ui);
+        if let Some(trip) = &self.draft {
+            ui.themed_page(20, t);
+            self.edit(ui, t, trip);
+        } else if let Some(i) = self.place {
+            ui.themed_page(3 + i as u32, t);
+            self.trips(ui, t);
+        } else {
+            ui.themed_page(1 + self.trips as u32, t);
+            if self.trips { self.trips(ui, t); } else { self.browse(ui, t); }
+            ui.navigation(40, t, self.trips as usize,
+                &[(Action::Browse, Symbol::Plane, "Places"), (Action::Trips, Symbol::History, "My trips")]);
+        }
+    }
+}

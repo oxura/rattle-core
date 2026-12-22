@@ -65,13 +65,13 @@ void reload_stop(struct host *h, int fd) {
     free(gen);
 }
 
-static const char *replace(struct host *h, const char *path) {
+static const char *replace(struct host *h, const char *path, long expected) {
     if (h->failed || h->editor.draft || jobs_busy(h)) return "busy";
     uint32_t viewport = rattle_entry((uint8_t *)h, VIEWPORT, 0, 0);
     if (!viewport) return "busy";
     struct stat info;
     if (lstat(path, &info) || !S_ISREG(info.st_mode) || info.st_uid != getuid() ||
-        (info.st_mode & 0222) || info.st_size <= 0 || info.st_size > 64 * 1024 * 1024) return "invalid file";
+        (info.st_mode & 0222) || info.st_size != expected) return "invalid file";
     void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         ERROR("Cannot open hot model: %s", dlerror());
@@ -120,17 +120,23 @@ bool reload_receive(struct host *h, int fd) {
         if (!ev->len || !(ev->mask & IN_MOVED_TO)) continue;
         const char *name = ev->name;
         if (strncmp(name, RATTLE_CHANNEL, sizeof(RATTLE_CHANNEL)-1)) continue;
-        const char *nonce = name + sizeof(RATTLE_CHANNEL) - 1;
-        if (strspn(nonce, "0123456789abcdef") != 16 || strcmp(nonce+16, ".so")) continue;
+        const char *hex = "0123456789abcdef";
+        const char *id = name + sizeof(RATTLE_CHANNEL) - 1;
+        if (strspn(id, hex) != 16 || id[16] != '-') continue;
+        const char *nonce = id + 17;
+        if (strspn(nonce, hex) != 16 || nonce[16] != '-') continue;
+        char *end;
+        long expected = strtol(nonce + 17, &end, 10);
+        if (expected <= 0 || expected > 64 * 1024 * 1024 || strcmp(end, ".so")) continue;
         char path[4096], ack[4096];
         if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path ||
-            snprintf(ack, sizeof ack, "%s.ack", path) >= (int)sizeof ack) continue;
+            snprintf(ack, sizeof ack, "%s/" RATTLE_CHANNEL "%.16s.ack", dir, id) >= (int)sizeof ack) continue;
         int reply = open(ack, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
         struct stat info;
         if (reply >= 0 && !fstat(reply, &info) && S_ISFIFO(info.st_mode)) {
-            const char *error = replace(h, path);
+            const char *error = replace(h, path, expected);
             changed |= !error;
-            dprintf(reply, "%s\n", error ? error : "ok");
+            dprintf(reply, "%.16s %s\n", nonce, error ? error : "ok");
         }
         if (reply >= 0) close(reply);
         unlink(path);

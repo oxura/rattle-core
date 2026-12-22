@@ -120,6 +120,21 @@ This mode is experimental. Set `Application::scene_only()` to true and emit only
 
 For an unpressed page without a bottom bar or bitmap images, a single batch of up to 512 records can stay on the GPU. The renderer scrolls the batch with a vertex offset and rebuilds it when the viewport leaves the prefetched range. A changed page, list window, mask atlas or viewport invalidates the batch. Larger pages still stream in batches. Drag right on a detail page to navigate back; short drags spring back. Animated pages, sheet settling and fling motion respect the system's animation setting.
 
+### Atlas: a multi-file trip planner
+
+[Atlas](../examples/atlas/main.rt) uses the Android project CLI, the [Fieldbook illustrations](../examples/fieldbook-images), a [local indexed journal](../examples/atlas/journal.rt) and [native scenes](../examples/atlas/views.rt). From a checkout with the Android tools installed:
+
+```sh
+cd examples/atlas
+../../rattle run android --images ../fieldbook-images --vulkan --hot
+```
+
+Choose **Lake Bled → Plan a trip**, enter a name and a note, adjust the duration and choose **Save trip**. Return to **Places** and search for a word from the note. **My trips** lists the newest trips first. Open one to edit or delete it. A saved trip survives a cold start; navigation and draft fields survive compatible hot updates but are not committed to the journal.
+
+The database is an application-owned table, not SQLite. It indexes trips by ID and destination and stores up to 256 rows in a single private, checksummed snapshot. Each commit writes the whole table. Trip names and notes are limited to 64 and 144 UTF-8 bytes respectively. Search folds ASCII case. The file is not encrypted or shared between processes. Omit `--vulkan` for GLES; omit `--hot` to install the regular debug app, which has its own storage.
+
+From the repository root, run `./ports/android/apk.py --native --images examples/fieldbook-images --probe ports/android/tests/atlas.c examples/atlas/main.rt` to exercise the model under QEMU. Add `--abi x86_64 --llvm "$translator"` for a bytewise comparison with the LLVM model.
+
 ### Fieldbook: native images and editing
 
 [Fieldbook](../examples/fieldbook.rt) is an offline notebook. Build it for an ARM64 device:

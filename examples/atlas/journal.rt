@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One ordered primary index and a list of trip IDs per destination. The
+//! indexes are rebuilt from validated rows, never deserialized as pointers.
+use ui::{Reader, Text, Writer};
+
+pub struct Place { pub name: &'static str, pub region: &'static str, pub image: &'static str }
+// Stable keys, also used in saved trips. Append new places; do not renumber.
+pub const PLACES: [Place; 6] = [
+    Place { name: "Lake Bled", region: "Slovenia", image: "bled.png" },
+    Place { name: "Dolomites", region: "Italy", image: "dolomites.jpg" },
+    Place { name: "Mount Fuji", region: "Japan", image: "fuji.webp" },
+    Place { name: "Sahara", region: "Morocco", image: "sahara.webp" },
+    Place { name: "Lofoten", region: "Norway", image: "lofoten.png" },
+    Place { name: "Yosemite", region: "California", image: "yosemite.jpg" },
+];
+
+// Each row occupies at most 226 bytes on disk. Even the largest table,
+// the unsaved form and its navigation state fit in a 64 KiB snapshot.
+const LIMIT: usize = 256;
+
+#[derive(Clone, Copy)]
+pub struct Trip {
+    pub id: u32,
+    pub place: usize,
+    pub title: Text<64>,
+    pub note: Text<144>,
+    pub days: u32,
+    pub visited: bool,
+}
+
+impl Trip {
+    pub fn draft(place: usize) -> Self {
+        Self { id: 0, place, title: Text::empty(), note: Text::empty(), days: 3, visited: false }
+    }
+    pub fn write(&self, out: &mut Writer) {
+        out.word(self.id);
+        out.byte(self.place as u8);
+        out.text(self.title.as_str());
+        out.text(self.note.as_str());
+        out.word(self.days);
+        out.byte(self.visited as u8);
+    }
+    pub fn read(input: &mut Reader) -> Option<Self> {
+        let id = input.word()?;
+        let place = input.byte()? as usize;
+        let title = Text::new(input.text()?)?;
+        let note = Text::new(input.text()?)?;
+        let days = input.word()?;
+        let visited = input.byte()?;
+        if place >= PLACES.len() || days == 0 || days > 30 || visited > 1 { return None; }
+        Some(Self { id, place, title, note, days, visited: visited != 0 })
+    }
+}
+
+pub struct Journal {
+    rows: Vec<Trip>,
+    by_place: Vec<Vec<u32>>,
+    last: u32,
+}
+
+impl Journal {
+    pub fn new() -> Self {
+        let mut by_place = Vec::with_capacity(PLACES.len());
+        for _ in 0..PLACES.len() { by_place.push(Vec::new()); }
+        Self { rows: Vec::new(), by_place, last: 0 }
+    }
+    pub fn full(&self) -> bool { self.rows.len() == LIMIT || self.last == u32::MAX }
+    pub fn rows(&self) -> &[Trip] { &self.rows }
+    pub fn ids(&self, place: usize) -> &[u32] { &self.by_place[place] }
+    fn position(&self, id: u32) -> Option<usize> {
+        self.rows.binary_search_by_key(&id, |row| row.id).ok()
+    }
+    pub fn get(&self, id: u32) -> Option<&Trip> { Some(&self.rows[self.position(id)?]) }
+    fn append(&mut self, row: Trip) {
+        self.by_place[row.place].push(row.id);
+        self.rows.push(row);
+    }
+    // The form edits only mutable fields. Preserve the indexed key and
+    // destination of an existing trip, even after a draft restoration.
+    pub fn commit(&mut self, mut row: Trip) {
+        if row.id == 0 {
+            self.last += 1;
+            row.id = self.last;
+            self.append(row);
+        } else {
+            let i = self.position(row.id).unwrap();
+            row.place = self.rows[i].place;
+            self.rows[i] = row;
+        }
+    }
+    pub fn delete(&mut self, id: u32) {
+        let i = self.position(id).unwrap();
+        let row = self.rows.remove(i);
+        let index = &mut self.by_place[row.place];
+        let j = index.binary_search(&id).ok().unwrap();
+        index.remove(j);
+    }
+    pub fn write(&self, out: &mut Writer) {
+        out.word(self.last);
+        out.word(self.rows.len() as u32);
+        for row in &self.rows { row.write(out); }
+    }
+    pub fn read(input: &mut Reader) -> Option<Self> {
+        let mut db = Self::new();
+        db.last = input.word()?;
+        let count = input.word()? as usize;
+        if count > LIMIT { return None; }
+        db.rows.reserve(count);
+        let mut previous = 0;
+        for _ in 0..count {
+            let row = Trip::read(input)?;
+            if row.id <= previous || row.id > db.last || row.title.as_str().trim().is_empty() { return None; }
+            previous = row.id;
+            db.append(row);
+        }
+        Some(db)
+    }
+}

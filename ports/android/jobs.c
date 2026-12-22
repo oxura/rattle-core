@@ -20,14 +20,13 @@ struct jobs {
     pthread_cond_t work;
     pthread_t thread;
     int ready;
-    bool stop;
+    bool stop, running;
 #ifdef RATTLE_HOT
-    bool running;
     model_fn entry;
 #endif
     uint64_t generation;
     uint32_t pending, size, completed, length;
-    uint8_t input[CAP];
+    uint8_t *queued;
     _Alignas(16) uint8_t scratch[2 * CAP];
 };
 
@@ -39,9 +38,13 @@ static void *worker(void *arg) {
         uint64_t current = q->generation;
         uint32_t id = q->pending, n = q->size;
         q->pending = 0;
-        memcpy(q->scratch, q->input, n);
-#ifdef RATTLE_HOT
+        if (q->queued) {
+            memcpy(q->scratch, q->queued, n);
+            free(q->queued);
+            q->queued = NULL;
+        }
         q->running = true;
+#ifdef RATTLE_HOT
         model_fn entry = q->entry;
 #else
         uint64_t (*entry)(uint8_t *, uint64_t, uint32_t, uint32_t) = rattle_entry;
@@ -49,9 +52,7 @@ static void *worker(void *arg) {
         pthread_mutex_unlock(&q->lock);
         uint64_t result = entry(q->scratch, WORK, id, n);
         pthread_mutex_lock(&q->lock);
-#ifdef RATTLE_HOT
         q->running = false;
-#endif
         if (current != q->generation || q->stop) continue;
         q->completed = id;
         q->length = result && result <= CAP + 1 ? (uint32_t)result - 1 : UINT32_MAX;
@@ -108,6 +109,16 @@ uint32_t rattle_schedule(struct host *h, uint32_t id, uint32_t n) {
     struct jobs *q = h->jobs;
     if (!q) return 0;
     pthread_mutex_lock(&q->lock);
+    // WORK owns scratch only while the lock is released. The common idle
+    // case needs a single copy and no 32 KiB permanent pending buffer.
+    if (id && n && q->running && !q->queued) {
+        q->queued = malloc(CAP);
+        if (!q->queued) { pthread_mutex_unlock(&q->lock); return 0; }
+    }
+    if (!id || !q->running) {
+        free(q->queued);
+        q->queued = NULL;
+    }
     ++q->generation;
     q->completed = 0;
     q->pending = id;
@@ -116,7 +127,7 @@ uint32_t rattle_schedule(struct host *h, uint32_t id, uint32_t n) {
 #ifdef RATTLE_HOT
         q->entry = reload_entry(h);
 #endif
-        memcpy(q->input, h->model, n);
+        if (n) memcpy(q->running ? q->queued : q->scratch, h->model, n);
         pthread_cond_signal(&q->work);
     }
     pthread_mutex_unlock(&q->lock);
@@ -147,6 +158,7 @@ void jobs_close(struct host *h) {
     pthread_cond_destroy(&q->work);
     pthread_mutex_destroy(&q->lock);
     close(q->ready);
+    free(q->queued);
     free(q);
     h->jobs = NULL;
 }
