@@ -23,6 +23,7 @@ struct generation {
     _Alignas(16) uint8_t bytes[81920];
     model_fn entry;
     void *library;
+    int source;
 };
 
 model_fn reload_entry(struct host *h) {
@@ -35,7 +36,10 @@ uint64_t rattle_model(uint8_t *p, uint64_t op, uint32_t token, uint32_t value) {
 
 static void release(struct generation *gen) {
     gen->entry(gen->bytes, CLOSE, 0, 0);
-    if (gen->library) dlclose(gen->library);
+    if (gen->library) {
+        dlclose(gen->library);
+        close(gen->source);
+    }
     free(gen);
 }
 
@@ -61,8 +65,26 @@ void reload_stop(struct host *h, int fd) {
     }
     // The ordinary STOP event already closed the session.
     struct generation *gen = (struct generation *)h->model;
-    if (gen && gen->library) dlclose(gen->library);
+    if (gen && gen->library) {
+        dlclose(gen->library);
+        close(gen->source);
+    }
     free(gen);
+}
+
+// Keep just the accepted module's read-only descriptor. In particular a
+// comment edit must not create another native-bridge translation. The
+// original filename is already unlinked; compare the full bytes, not a
+// build ID (the fast debug linker may deliberately use a constant ID).
+static bool identical(int current, int incoming, long size) {
+    struct stat old;
+    if (fstat(current, &old) || old.st_size != size) return false;
+    uint8_t a[4096], b[4096];
+    for (long pos = 0; pos < size; pos += sizeof a) {
+        ssize_t n = size - pos < (long)sizeof a ? size - pos : (long)sizeof a;
+        if (pread(current, a, n, pos) != n || pread(incoming, b, n, pos) != n || memcmp(a, b, n)) return false;
+    }
+    return true;
 }
 
 static const char *replace(struct host *h, const char *path, long expected) {
@@ -72,20 +94,29 @@ static const char *replace(struct host *h, const char *path, long expected) {
     struct stat info;
     if (lstat(path, &info) || !S_ISREG(info.st_mode) || info.st_uid != getuid() ||
         (info.st_mode & 0222) || info.st_size != expected) return "invalid file";
+    int source = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (source < 0) return "invalid file";
+    struct generation *old = (struct generation *)h->model;
+    if (old->library && identical(old->source, source, expected)) {
+        close(source);
+        return "ok";
+    }
     void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
+        close(source);
         ERROR("Cannot open hot model: %s", dlerror());
         return "load failed";
     }
     model_fn entry = (model_fn)dlsym(handle, "rattle_reload_v1");
     struct generation *next = entry ? calloc(1, sizeof *next) : NULL;
     if (!next) {
+        close(source);
         dlclose(handle);
         return "missing entry or insufficient memory";
     }
     next->entry = entry;
     next->library = handle;
-    struct generation *old = (struct generation *)h->model;
+    next->source = source;
     const char *error = "configuration changed";
     if (old->entry(old->bytes, CONFIG, 0, 0) != entry(next->bytes, CONFIG, 0, 0)) goto reject;
     uint64_t size = old->entry(old->bytes, SAVE, 0, 0);

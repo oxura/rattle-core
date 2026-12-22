@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Borrow JSON fields directly from a response. Validate the entire document
+//! once, including unknown fields. No heap allocation for numeric lookups.
+use crate::Text;
+use alloc::vec::Vec;
+
+#[derive(Clone, Copy)]
+pub struct Value<'a> { source: &'a str }
+
+pub fn parse(source: &str) -> Option<Value<'_>> {
+    let mut parser = Parser { source, pos: 0 };
+    let value = parser.value()?;
+    parser.space();
+    if parser.pos != source.len() { return None; }
+    Some(value)
+}
+
+impl<'a> Value<'a> {
+    pub fn raw(&self) -> &'a str { self.source }
+    pub fn number(&self) -> Option<&'a str> {
+        if matches!(self.source.as_bytes()[0], b'-' | b'0'..=b'9') { Some(self.source) } else { None }
+    }
+    pub fn boolean(&self) -> Option<bool> {
+        match self.source { "true" => Some(true), "false" => Some(false), _ => None }
+    }
+    pub fn text<const N: usize>(&self) -> Option<Text<N>> {
+        let mut decoder = Parser { source: self.source, pos: 0 };
+        let mut output = Text::empty();
+        decoder.chars(|part| output.push(part))?;
+        Some(output)
+    }
+    /// Returns None for a missing or ambiguous member, including escaped duplicates.
+    pub fn get(&self, key: &str) -> Option<Value<'a>> {
+        let mut parser = Parser { source: self.source, pos: 0 };
+        if !parser.eat(b'{') { return None; }
+        let mut result = None;
+        loop {
+            parser.space();
+            if parser.eat(b'}') { return result; }
+            let mut matched = 0;
+            let mut equal = true;
+            parser.chars(|part| {
+                if key.as_bytes().get(matched..matched + part.len()) != Some(part.as_bytes()) { equal = false; }
+                matched += part.len();
+                true
+            })?;
+            parser.space();
+            if !parser.eat(b':') { return None; }
+            let item = parser.value()?;
+            if equal && matched == key.len() {
+                if result.is_some() { return None; }
+                result = Some(item);
+            }
+            parser.space();
+            if !parser.eat(b',') { return result; }
+        }
+    }
+    pub fn at(&self, index: usize) -> Option<Value<'a>> {
+        let mut parser = Parser { source: self.source, pos: 0 };
+        if !parser.eat(b'[') { return None; }
+        let mut i = 0;
+        loop {
+            let item = parser.value()?;
+            if i == index { return Some(item); }
+            parser.space();
+            if !parser.eat(b',') { return None; }
+            i += 1;
+        }
+    }
+}
+
+/// Append one quoted string to a UTF-8 request body, including the quotes.
+pub fn quote(out: &mut Vec<u8>, value: &str) {
+    out.push(b'"');
+    for &byte in value.as_bytes() {
+        match byte {
+            b'"' | b'\\' => { out.push(b'\\'); out.push(byte); }
+            0..=31 => {
+                let hex = b"0123456789abcdef";
+                out.extend_from_slice(b"\\u00");
+                out.push(hex[(byte >> 4) as usize]);
+                out.push(hex[(byte & 15) as usize]);
+            }
+            _ => out.push(byte),
+        }
+    }
+    out.push(b'"');
+}
+
+struct Parser<'a> { source: &'a str, pos: usize }
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<u8> { self.source.as_bytes().get(self.pos).copied() }
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() != Some(byte) { return false; }
+        self.pos += 1;
+        true
+    }
+    fn space(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\n' | b'\r' | b'\t')) { self.pos += 1; }
+    }
+    fn digits(&mut self) -> bool {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9')) { self.pos += 1; }
+        self.pos > start
+    }
+    fn hex4(&mut self) -> Option<u32> {
+        let mut code = 0;
+        for _ in 0..4 {
+            code = code * 16 + (self.peek()? as char).to_digit(16)?;
+            self.pos += 1;
+        }
+        Some(code)
+    }
+    fn escape(&mut self) -> Option<char> {
+        let b = self.peek()?;
+        self.pos += 1;
+        match b {
+            b'"' | b'\\' | b'/' => Some(b as char),
+            b'b' => Some('\x08'), b'f' => Some('\x0c'), b'n' => Some('\n'), b'r' => Some('\r'), b't' => Some('\t'),
+            b'u' => {
+                let high = self.hex4()?;
+                if high < 0xd800 || high > 0xdbff { return char::from_u32(high); }
+                if !self.eat(b'\\') || !self.eat(b'u') { return None; }
+                let low = self.hex4()?;
+                if low < 0xdc00 || low > 0xdfff { return None; }
+                char::from_u32(0x10000 + (high - 0xd800) * 1024 + low - 0xdc00)
+            }
+            _ => None,
+        }
+    }
+    fn chars<F: FnMut(&str) -> bool>(&mut self, mut visit: F) -> Option<()> {
+        if !self.eat(b'"') { return None; }
+        let mut start = self.pos;
+        loop {
+            match self.peek()? {
+                b'"' | b'\\' => {
+                    if !visit(&self.source[start..self.pos]) { return None; }
+                    if self.eat(b'"') { return Some(()); }
+                    self.pos += 1;
+                    let mut bytes = [0u8; 4];
+                    if !visit(self.escape()?.encode_utf8(&mut bytes)) { return None; }
+                    start = self.pos;
+                }
+                0..=31 => return None,
+                _ => self.pos += 1,
+            }
+        }
+    }
+    fn member(&mut self, end: u8) -> Option<()> {
+        if end == b'}' {
+            self.chars(|_| true)?;
+            self.space();
+            if !self.eat(b':') { return None; }
+            self.space();
+        }
+        Some(())
+    }
+
+    // The direct Android entry has a fixed stack budget. Never turn
+    // attacker-controlled nesting into native call depth.
+    fn value(&mut self) -> Option<Value<'a>> {
+        self.space();
+        let start = self.pos;
+        let mut ends = [0u8; 16];
+        let mut depth = 0;
+        loop {
+            if matches!(self.peek(), Some(b'{' | b'[')) {
+                if depth == ends.len() { return None; }
+                let end = if self.peek() == Some(b'{') { b'}' } else { b']' };
+                self.pos += 1;
+                self.space();
+                if !self.eat(end) {
+                    self.member(end)?;
+                    ends[depth] = end;
+                    depth += 1;
+                    continue;
+                }
+            } else {
+                self.scalar()?;
+            }
+            loop {
+                if depth == 0 { return Some(Value { source: self.source.get(start..self.pos)? }); }
+                let end = ends[depth - 1];
+                self.space();
+                if self.eat(end) { depth -= 1; continue; }
+                if !self.eat(b',') { return None; }
+                self.space();
+                self.member(end)?;
+                break;
+            }
+        }
+    }
+
+    fn scalar(&mut self) -> Option<()> {
+        match self.peek()? {
+            b'"' => self.chars(|_| true)?,
+            b'n' | b't' | b'f' => {
+                let token = match self.peek()? { b'n' => "null", b't' => "true", _ => "false" };
+                if !self.source.get(self.pos..)?.starts_with(token) { return None; }
+                self.pos += token.len();
+            }
+            b'-' | b'0'..=b'9' => {
+                self.eat(b'-');
+                if !self.eat(b'0') && !self.digits() { return None; }
+                if self.eat(b'.') && !self.digits() { return None; }
+                if self.eat(b'e') || self.eat(b'E') {
+                    if !self.eat(b'+') { self.eat(b'-'); }
+                    if !self.digits() { return None; }
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+}

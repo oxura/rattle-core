@@ -107,7 +107,7 @@ Run `rattle build apk --watch` for a signed debug APK after each save, or `rattl
 
 `run android` and `build apk` always type-check the application. SDK crates reuse checked interfaces, layouts and bodies when their sources, dependency interfaces and compiler match. In debug builds the model and the renderer are separate objects in the same library. Editing a label does not regenerate the host. The builder caches Clang objects by preprocessed input and reuses unchanged GLES or Vulkan resources. Each APK still includes the current images and each signed build verifies its signature and alignment.
 
-Use `--no-cache` on either command to bypass native object reads and writes. The SDK's private `build/android/objects/` directory contains compiled code from the last build of each configuration. Remove it between builds to clear the cache. Keep the SDK user-writable and private: the checksums detect accidental corruption, not tampering by someone with write access to your tools.
+Use `--no-cache` on either command to bypass the mutable build cache. The portable SDK includes the app-independent ARM64 debug renderer for GLES and Vulkan. A mismatch in its checksum, compiler or Rattle inputs forces recompilation from source. Source checkouts build the renderer locally. The SDK's private `build/android/objects/` directory contains compiled code from the last build of each configuration. Remove it between builds to clear the cache. Keep the SDK user-writable and private: the checksums detect accidental corruption, not tampering by someone with write access to your tools.
 
 ### Hot reload on Android
 
@@ -125,7 +125,7 @@ Use only trusted code on a development device. The module runs inside the app wi
 
 Both `--watch` and `--hot` keep a compiler session and native platform objects until exit. Direct ARM64 generation reuses matching function bodies and resolves branches and data addresses again. Edits confined to instructions and constants that do not affect placement or relocations can reuse the last LLD layout. A change to section sizes, symbols, relocation sites or writable data forces a fresh link. The first update after installation also needs a fresh link: its library does not contain the renderer.
 
-Release, `--native-text` and [LLVM](platforms.md#optional-android-llvm-experiment) builds always use the system linker. The LLVM backend can skip unchanged debug modules. Set `RATTLE_BUILD_STATS=1` to see query counts, function reuse and `reused LLD layout` on eligible updates. `--no-cache` bypasses the resident compiler and object caches.
+Release, `--native-text` and [LLVM](platforms.md#optional-android-llvm-experiment) builds always use the system linker. Rebuild the optional translator with the current patch before using watch mode. The resident translator retains decoded SDK inputs, rebuilds the call graph and skips Clang for unchanged debug modules. Hot reload compares incoming code with the last accepted module before loading another copy. Set `RATTLE_BUILD_STATS=1` to see query counts, function reuse and `reused LLD layout` on eligible updates. `--no-cache` bypasses the resident compiler and mutable object caches.
 
 ### Move the Android SDK to another machine
 

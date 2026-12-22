@@ -24,6 +24,10 @@ struct host {
     jstring package;
     struct editor editor;
     void *jobs;
+#ifdef RATTLE_SQLITE
+    jobject database;
+    bool legacy;
+#endif
 #ifdef RATTLE_NATIVE_TEXT
     struct text *text;
     const uint8_t *pixels;

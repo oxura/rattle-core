@@ -19,6 +19,7 @@ const RELEASE: u64 = 21;
 const CANCEL: u64 = 22;
 const GLIDE: u64 = 23;
 const RESTORE: u64 = 24;
+const STORE_FAILED: u64 = 25;
 const PAGE: u64 = 0xffff_ffff_0000_0000;
 const INERTIA: u32 = 1 << 30;
 const CANCELLED: u32 = 1 << 31;
@@ -143,6 +144,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         return 1;
     }
     let mut patch = None;
+    let mut dirty = 0;
     if (DRAG..=GLIDE).contains(&op) {
         // PATCH refreshes tokens. Validate the *current* token and key, but
         // keep sending the message that originally won this touch stream.
@@ -177,6 +179,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
             Delivery::Send => {}
         }
         let reply = session.app.gesture(*message, drag.event);
+        dirty = reply.dirty;
         flags |= reply.flags & !INERTIA;
         if flags & Reply::PATCH.flags != 0 { patch = Some(binding); }
         if flags & CANCELLED != 0 { session.capture = None; }
@@ -200,6 +203,8 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         flags = session.app.completed(token, &mut result).flags;
         if !result.rest.is_empty() || flags & (1 << 28) != 0 { return 0; }
         if repaint { flags &= !(Reply::QUIET.flags | Reply::BODY.flags); }
+    } else if op == STORE_FAILED {
+        if !session.app.store_failed() { return 0; }
     } else if op != OPEN {
         let Some(binding) = session.bindings.lookup(token) else { return 0; };
         if op != binding.kind && !(op == SUBMIT && binding.kind == CHANGE) { return 0; }
@@ -217,7 +222,9 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
             }
             _ => return 0,
         };
-        flags = session.app.update(event).flags;
+        let reply = session.app.update(event);
+        flags = reply.flags;
+        dirty = reply.dirty;
         if flags & Reply::PATCH.flags != 0 {
             if !matches!(op, TOGGLE | SLIDE | PRESS | SUBMIT) { return 0; }
             patch = Some(binding);
@@ -228,6 +235,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         let partial = op != OPEN && flags & Reply::BODY.flags != 0;
         let mut ui = Screen::new(bytes, &mut session.bindings, partial, session.viewport, patch);
         if let Some(binding) = patch {
+            ui.dirty = dirty;
             session.app.redraw(binding.message, &mut ui);
         } else {
             if !partial { session.app.view(&mut ui); }

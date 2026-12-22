@@ -131,7 +131,7 @@ cd examples/atlas
 
 Choose **Lake Bled → Plan a trip**, enter a name and a note, adjust the duration and choose **Save trip**. Return to **Places** and search for a word from the note. **My trips** lists the newest trips first. Open one to edit or delete it. A saved trip survives a cold start; navigation and draft fields survive compatible hot updates but are not committed to the journal.
 
-The database is an application-owned table, not SQLite. It indexes trips by ID and destination and stores up to 256 rows in a single private, checksummed snapshot. Each commit writes the whole table. Trip names and notes are limited to 64 and 144 UTF-8 bytes respectively. Search folds ASCII case. The file is not encrypted or shared between processes. Omit `--vulkan` for GLES; omit `--hot` to install the regular debug app, which has its own storage.
+Atlas stores up to 256 trips in private SQLite storage. Trip names and notes are limited to 64 and 144 UTF-8 bytes respectively. Search folds ASCII case. **Refresh weather** sends only the selected destination's fixed coordinates to [Open-Meteo](https://open-meteo.com/); it does not use GPS, upload the journal or contact the service at launch. The last successful temperature and timestamp (UTC) remain visible after a failed refresh and across offline restarts. See [Open-Meteo's terms](https://open-meteo.com/en/terms) before distributing an app that uses the service. Omit `--vulkan` for GLES; omit `--hot` to install the regular debug app, which has its own storage.
 
 From the repository root, run `./ports/android/apk.py --native --images examples/fieldbook-images --probe ports/android/tests/atlas.c examples/atlas/main.rt` to exercise the model under QEMU. Add `--abi x86_64 --llvm "$translator"` for a bytewise comparison with the LLVM model.
 
@@ -177,11 +177,29 @@ Build the [interval picker](../ports/android/bench/grid.rt), [boarding pass](../
 - `ui.animated_panel(key, slot_height, target, millis, &element)` animates a passive subtree. `ui::motion::Motion` specifies position and dimensions in dp relative to the slot, centered scale in percent and per-paint opacity (0–255). The host transforms the drawing, not layout or touch targets. Changing the target mid-flight starts from the current pose. The first frame, zero duration and disabled animations snap to the target.
 - Opt a `scene_action` into `Gestures::Horizontal`, `Vertical` or `PanZoom` in `Application::gestures`. In `gesture`, use `dx` and `dy` as **totals** from touch-down in dp, `scale` as a ratio, and `vx` and `vy` in dp/s. Preview on `Drag`, revert on `Cancel`, commit on `Release`. A single-finger release can report a `swipe`. Request optional `Glide` events with `Reply::PATCH.inertia()`; a new touch interrupts them. Provide a tap or keyboard alternative. These gesture and motion APIs target NativeActivity, not the widget host.
 
+### Reactive rows and text input
+
+For fixed scene layouts, group dependent rows in `ui.region(slot, |ui| { ... })`. Each `Signal::get(ui)` inside the closure subscribes that region to the signal. Use distinct signal slots and distinct region slots (0–31 in each namespace). Call the same region declarations in `view` and `redraw`, as in [Atlas](../examples/atlas/views.rt). Return `signal.set(value)` from the event handler: equal values skip rendering, otherwise only subscribed closures run and replace their dependencies. The changed control must be included. Use `value()` for an untracked read. Regions cannot nest; return `RENDER` for structural changes. This tracks explicit signals, not arbitrary field writes.
+
+`scene_text_area` opens a scrollable Android EditText over the row. Enter inserts a newline. Android handles selection, composing text and undo. Only **Save** commits. An invalid surrogate or excess UTF-8 bytes leaves the draft open. The app supplies its own collapsed preview; an active native composition is not a durable snapshot.
+
+### SQLite records
+
+Set `sqlite = true` in `rattle.toml` for a persistent NativeActivity app. In `store`, write `out.records(last_id, count)` then one `out.record(id, bucket, |out| { ... })` per row, in increasing positive ID order, followed by optional application data. Read them with the matching [Reader methods](../sdk/ui/src/database.rt). The header, records and tail together must fit in 64 KiB, including the application version. This is an indexed record store, not a SQL console. The whole snapshot is validated at load and compared on save; only changed records and metadata are written. Commits run on the native event thread. Don't save on every drag.
+
+The Android SQLite API owns `databases/rattle.db`. Schema 2 adds an index on `(bucket,id)` to schema 1. Migrations and writes are transactional. Unknown schema versions, malformed records and checksum errors fail closed. A legacy `files/rattle.data` snapshot is imported only if no database state exists and the model accepts the old format. The old file is not deleted. Storage is private, not encrypted by the SDK. Don't switch storage backends or downgrade an installed app without a migration plan.
+
+An app that implements `store_failed` can return `true` to render a recovery screen after a rejected save. Atlas keeps the current model in memory and offers **Save failed. Retry**. This is not durable until retry succeeds. Without a handler the host stops rather than claiming a successful save.
+
 ### Background jobs
 
 [Parcel search](../ports/android/bench/dispatch.rt) builds and filters 50,000 labels off the Activity's input thread. `Reply::RENDER.run(id)` requests a job (nonzero 24-bit ID, incompatible with `clear`). `request` writes a snapshot on the app looper. Static `work` reads it on a dedicated thread without access to the model, writes the result, then `completed` runs on the looper and returns a normal render or quiet reply. Consume the entire input in each callback. Request and result each have a 32 KiB limit; invalid payloads fail the transaction.
 
 NativeActivity has one running job and at most one queued replacement. A newer request or page change invalidates older results, **not** the computation itself. Keep jobs bounded: teardown joins the worker. Results are transient; don't persist a pending state that requires delivery after process death. This is not an Android background service or a durable queue.
+
+Set `internet = true` in `rattle.toml` to request Android's INTERNET permission. Use `Reply::RENDER.http(id)` and serialize one `ui::http::get`, `post` or `download` in `request`. Read `http::response` in `completed` and inspect the status before parsing the body. `Reply::RENDER.cancel_job()` invalidates pending results, not side effects at the server. A newer job replaces the old one. HTTPS uses Android's trust store. There are no automatic redirects. Add `cleartext = true` only for development against an HTTP endpoint.
+
+[Atlas weather](../examples/atlas/weather.rt) uses `ui::json::parse`, which validates a complete UTF-8 document with at most 16 nested containers. `get` and `at` scan borrowed input; ambiguous keys return `None`. Numbers retain their source spelling. `text::<N>()` decodes escapes into bounded UTF-8, and `json::quote` writes a quoted string to a byte vector. An in-memory response is limited to 32,759 bytes. A download streams at most 64 MiB into private `files/downloads/` and replaces the requested file only on complete success. Exercise the [loopback tests](../ports/android/tests/http_device.py) on a disposable emulator.
 
 ### Native lifecycle tests
 

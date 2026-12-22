@@ -40,8 +40,8 @@ def project():
         raise ValueError('run from a Rattle project containing rattle.toml and main.rt')
     with open('rattle.toml', 'rb') as file:
         config = tomllib.load(file)
-    if config.keys() != {'name', 'package', 'version_code', 'version_name'}:
-        raise ValueError('rattle.toml expects exactly name, package, version_code and version_name')
+    if config.keys() - apk.CAPABILITIES != {'name', 'package', 'version_code', 'version_name'}:
+        raise ValueError('rattle.toml expects name, package, version_code, version_name and optional sqlite, internet, cleartext')
     package, code, label = config['package'], config['version_code'], config['version_name']
     if not isinstance(package, str) or len(package) > 249 or not re.fullmatch(
             r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+', package):
@@ -50,7 +50,7 @@ def project():
         raise ValueError('version_code must be an integer between 1 and 2100000000')
     if not isinstance(label, str) or not re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,62}', label):
         raise ValueError('version_name must be a short version string such as "1.0.0-beta.1"')
-    return app_name(config['name']), package, (code, label)
+    return app_name(config['name']), package, (code, label), apk.capabilities(config)
 
 
 def device(serial, native_text):
@@ -93,7 +93,7 @@ def signing_key(args):
 
 
 def android(args, signing, debug_signer=None, session=None, hot=None):
-    name, package, version = project()
+    name, package, version, capabilities = project()
     if not args.release:
         package += '.debug'
     if hot:
@@ -114,7 +114,7 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
         # A resident host (including --hot --no-cache) can't switch SDK
         # inputs or architectures under a running model.
         owner = session or hot
-        target = (abi, watch.platform_key(llvm))
+        target = (abi, capabilities, watch.platform_key(llvm))
         if owner.target and owner.target != target:
             raise RuntimeError('device ABI or SDK changed; restart the watch session')
         owner.target = target
@@ -131,7 +131,7 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
         apk.build(Path.cwd() / 'main.rt', name, package, activity=True, abi=abi, llvm=llvm, version=version,
                   native_text=args.native_text, vulkan=args.vulkan, images=args.images,
                   release=args.release, signing=signing, output=output, cache=not args.no_cache,
-                  debug_signer=debug_signer, session=session, hot=hot)
+                  debug_signer=debug_signer, session=session, hot=hot, features=capabilities)
         if hot and hot.device:
             return
         if args.command == 'run':

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One ordered primary index and a list of trip IDs per destination. The
 //! indexes are rebuilt from validated rows, never deserialized as pointers.
-use ui::{Reader, Text, Writer};
+use ui::{Reader, Signal, Text, Writer};
 
 pub struct Place { pub name: &'static str, pub region: &'static str, pub image: &'static str }
 // Stable keys, also used in saved trips. Append new places; do not renumber.
@@ -14,7 +14,7 @@ pub const PLACES: [Place; 6] = [
     Place { name: "Yosemite", region: "California", image: "yosemite.jpg" },
 ];
 
-// Each row occupies at most 226 bytes on disk. Even the largest table,
+// Each indexed row occupies at most 231 bytes. Even the largest table,
 // the unsaved form and its navigation state fit in a 64 KiB snapshot.
 const LIMIT: usize = 256;
 
@@ -24,31 +24,38 @@ pub struct Trip {
     pub place: usize,
     pub title: Text<64>,
     pub note: Text<144>,
-    pub days: u32,
-    pub visited: bool,
+    pub days: Signal<u32>,
+    pub visited: Signal<bool>,
 }
 
 impl Trip {
     pub fn draft(place: usize) -> Self {
-        Self { id: 0, place, title: Text::empty(), note: Text::empty(), days: 3, visited: false }
+        Self { id: 0, place, title: Text::empty(), note: Text::empty(),
+            days: Signal::new(0, 3), visited: Signal::new(1, false) }
     }
+    // Drafts and legacy rows use the original compact key encoding.
     pub fn write(&self, out: &mut Writer) {
         out.word(self.id);
         out.byte(self.place as u8);
+        self.write_fields(out);
+    }
+    fn write_fields(&self, out: &mut Writer) {
         out.text(self.title.as_str());
         out.text(self.note.as_str());
-        out.word(self.days);
-        out.byte(self.visited as u8);
+        out.word(self.days.value());
+        out.byte(self.visited.value() as u8);
     }
     pub fn read(input: &mut Reader) -> Option<Self> {
-        let id = input.word()?;
-        let place = input.byte()? as usize;
+        Self::read_fields(input.word()?, input.byte()? as u32, input)
+    }
+    fn read_fields(id: u32, bucket: u32, input: &mut Reader) -> Option<Self> {
+        let place = bucket as usize;
         let title = Text::new(input.text()?)?;
         let note = Text::new(input.text()?)?;
         let days = input.word()?;
         let visited = input.byte()?;
         if place >= PLACES.len() || days == 0 || days > 30 || visited > 1 { return None; }
-        Some(Self { id, place, title, note, days, visited: visited != 0 })
+        Some(Self { id, place, title, note, days: Signal::new(0, days), visited: Signal::new(1, visited != 0) })
     }
 }
 
@@ -96,19 +103,28 @@ impl Journal {
         index.remove(j);
     }
     pub fn write(&self, out: &mut Writer) {
-        out.word(self.last);
-        out.word(self.rows.len() as u32);
-        for row in &self.rows { row.write(out); }
+        out.records(self.last, self.rows.len());
+        for row in &self.rows {
+            out.record(row.id, row.place as u32, |out| row.write_fields(out));
+        }
     }
     pub fn read(input: &mut Reader) -> Option<Self> {
         let mut db = Self::new();
-        db.last = input.word()?;
-        let count = input.word()? as usize;
-        if count > LIMIT { return None; }
+        // Original snapshots have an untagged count (at most LIMIT). Both
+        // encodings stop exactly at the end of the journal, before the tail.
+        let records = input.records();
+        let (last, count) = match records {
+            Some(header) => header,
+            None => (input.word()?, input.word()? as usize),
+        };
+        if count > LIMIT || count > last as usize { return None; }
+        db.last = last;
         db.rows.reserve(count);
         let mut previous = 0;
         for _ in 0..count {
-            let row = Trip::read(input)?;
+            let row = if records.is_some() {
+                input.record(Trip::read_fields)?
+            } else { Trip::read(input)? };
             if row.id <= previous || row.id > db.last || row.title.as_str().trim().is_empty() { return None; }
             previous = row.id;
             db.append(row);

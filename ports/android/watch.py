@@ -33,6 +33,7 @@ class Compiler:
         self.entry = None
         self.target = None
         self.process = None
+        self.translator = None
         self.sdk = {}
 
     def close(self):
@@ -40,10 +41,34 @@ class Compiler:
         self.temp.cleanup()
 
     def stop(self):
+        if self.translator:
+            with self.translator as child:
+                child.stdin.close()
+            self.translator = None
         if self.process:
             with self.process as child:
                 child.stdin.close()
             self.process = None
+
+    def translate(self, command):
+        # stdout is a one-line protocol. Diagnostics go straight to the CLI
+        # so a failed large translation never blocks on an unread error pipe.
+        if not self.translator:
+            self.translator = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        child = self.translator
+        try:
+            child.stdin.write(b'I')
+            child.stdin.flush()
+            if not select.select([child.stdout], [], [], 60)[0]:
+                raise ValueError('LLVM translation timed out')
+            if child.stdout.readline() != b'ok\n':
+                raise ValueError('LLVM translation failed; use the translator built with the current llvm.patch')
+        except (OSError, ValueError):
+            # Discard the pipe and any late reply before accepting another edit.
+            self.translator = None
+            with child:
+                child.kill()
+            raise
 
     def entry_key(self):
         return tuple(incremental.digest(self.work / name) for name in ('app.rti', 'app.rtc'))
@@ -108,8 +133,10 @@ while read -r nonce size; do
     printf '%s\\n' "$result"
 done'''
         command = shlex.join(['run-as', package, 'sh', '-c', script])
+        # Ctrl-C belongs to the watcher. Let close() deliver EOF so the
+        # device shell can remove its FIFO before adb disconnects.
         self.transport = subprocess.Popen([*adb, 'shell', '-T', command], stdin=subprocess.PIPE,
-                                          stdout=subprocess.PIPE, bufsize=0)
+                                          stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
         os.set_blocking(self.transport.stdin.fileno(), False)
 
     def close(self):

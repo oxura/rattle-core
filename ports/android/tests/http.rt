@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Text, Writer, http};
+use ui::http::Error;
+use ui::scene::{Align::Center, Element, Style};
+
+const CANCEL: u32 = 10;
+const CANCELLED: u32 = 11;
+const WORK: u32 = 12;
+const PASSED: u32 = 13;
+const FAILED: u32 = 14;
+
+fn decoded(body: &str) -> Option<bool> {
+    let items = ui::json::parse(body)?;
+    let text = items.at(0)?.text::<9>()?;
+    let mut encoded = Vec::new();
+    ui::json::quote(&mut encoded, text.as_str());
+    let output = core::str::from_utf8(&encoded).ok()?;
+    Some(text.as_str() == "café𝄞" && items.at(0)?.text::<8>().is_none()
+         && ui::json::parse(output)?.text::<9>()?.as_str() == text.as_str()
+         && items.at(1)?.boolean()? && items.at(2)?.number()? == "-0.25e+2" && items.at(3).is_none())
+}
+
+pub struct App { step: u32 }
+
+impl Application for App {
+    type Message = u32;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn init() -> Self { Self { step: 0 } }
+
+    fn view(&self, ui: &mut Screen<u32>) {
+        let t = ui.theme();
+        ui.themed_page(1, t);
+        let label = match self.step {
+            0 => "Start HTTP checks",
+            CANCEL => "Cancel download",
+            CANCELLED => "Run ordinary job",
+            PASSED => "Checks passed",
+            FAILED => "Check failed",
+            _ => "Checking…",
+        };
+        let content = Element::Text(Style::Action, Center, t.ink, label);
+        if matches!(self.step, 0 | CANCEL | CANCELLED) { ui.card(1, 1, t, 160, &content); }
+        else { ui.panel(1, 170, &content); }
+    }
+
+    fn update(&mut self, event: Event<u32>) -> Reply {
+        if !matches!(event, Event::Press(1)) { return Reply::QUIET; }
+        match self.step {
+            0 => { self.step = 1; Reply::RENDER.http(1) }
+            CANCEL => { self.step = CANCELLED; Reply::RENDER.cancel_job() }
+            CANCELLED => { self.step = WORK; Reply::RENDER.run(WORK) }
+            _ => Reply::QUIET,
+        }
+    }
+
+    fn request(&self, id: u32, out: &mut Writer) {
+        if id == WORK { out.word(21); return; }
+        let path = match id {
+            1 => "/utf8", 2 => "/echo", 3 => "/missing", 4 => "/redirect", 5 => "/large",
+            6 => "/file", 7 => "/forbidden", 8 => "/short", 9 => "/timeout", CANCEL => "/cancel",
+            PASSED => "/passed", _ => "/failed",
+        };
+        let url = Text::<64>::number("http://127.0.0.1:", 8080, path).unwrap();
+        let url = url.as_str();
+        match id {
+            2 => http::post(out, url, "application/octet-stream", &[0, 255, 1], 5000),
+            6 | 8 | CANCEL => http::download(out, url, "example.bin", 30000),
+            7 => http::download(out, url, "../rattle.data", 5000),
+            9 => http::get(out, url, 250),
+            _ => http::get(out, url, 5000),
+        }
+    }
+
+    fn work(_id: u32, input: &mut Reader, out: &mut Writer) { out.word(input.word().unwrap() * 2); }
+
+    fn completed(&mut self, id: u32, input: &mut Reader) -> Reply {
+        let ok = if id == WORK { input.word() == Some(42) } else {
+            let result = http::response(input);
+            if id == PASSED || id == FAILED { return Reply::QUIET; }
+            match (id, result) {
+                (1, Ok(r)) => r.status == 200 && r.text().and_then(decoded) == Some(true),
+                (2, Ok(r)) => r.status == 201 && r.body == [0, 255, 1],
+                (3, Ok(r)) => r.status == 404 && r.text() == Some("missing"),
+                (4, Ok(r)) => r.status == 302,
+                (5, Err(Error::TooLarge)) => true,
+                (6, Ok(r)) => r.status == 200 && r.size == 131072 && r.body.is_empty(),
+                (7, Err(Error::Invalid)) | (8, Err(Error::Network)) | (9, Err(Error::Timeout)) => true,
+                _ => false,
+            }
+        };
+        // Receiving a completion for the cancelled transfer also fails.
+        self.step = if ok && id == self.step { id + 1 } else { FAILED };
+        Reply::RENDER.http(self.step)
+    }
+
+    fn save(&self, out: &mut Writer) { out.word(self.step); }
+    fn restore(input: &mut Reader) -> Option<Self> { Some(Self { step: input.word()? }) }
+}

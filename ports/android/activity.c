@@ -3,6 +3,9 @@
 // live in native.rt; this adapter owns only OS handles and callback plumbing.
 #include "activity.h"
 #include "jobs.h"
+#ifdef RATTLE_SQLITE
+#include "database.h"
+#endif
 #ifdef RATTLE_HOT
 #include "reload.h"
 #endif
@@ -34,6 +37,13 @@ int64_t rattle_snapshot(struct host *h, int mode, uint32_t size, uint32_t scroll
         memcpy(h->model, (uint8_t *)app->savedState + 4, size);
         return ((uint64_t)scroll << 32) | size;
     }
+    if (mode == 3) {
+#ifdef RATTLE_SQLITE
+        return h->legacy;
+#else
+        return 0;
+#endif
+    }
     if (mode == 0 && !size) return 0;
     if (mode && (size < 4 || size > 65536)) return -1;
     if (mode == 1) {
@@ -45,6 +55,11 @@ int64_t rattle_snapshot(struct host *h, int mode, uint32_t size, uint32_t scroll
         app->savedStateSize = size + 4;
         return 1;
     }
+#ifdef RATTLE_SQLITE
+    if (mode == 2) return database_store(h, size);
+    int64_t loaded = database_load(h);
+    if (loaded != -2) return loaded;
+#endif
     int dir = open(app->activity->internalDataPath, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     if (dir < 0) return -1;
     const char *name = "rattle.data", *tmp = "rattle.pending";
@@ -74,6 +89,10 @@ int64_t rattle_snapshot(struct host *h, int mode, uint32_t size, uint32_t scroll
         }
     }
     close(dir);
+#ifdef RATTLE_SQLITE
+    // Only the model can validate and upgrade a legacy .data snapshot.
+    h->legacy = result > 0;
+#endif
     return result;
 }
 
@@ -338,6 +357,9 @@ void android_main(struct android_app *app) {
 #endif
     h.dirty = false;
     jobs_close(&h);
+#ifdef RATTLE_SQLITE
+    if (attached) database_close(&h);
+#endif
     editor_release(&h);
     if (initialized) rattle_entry((uint8_t *)&h, STOP, 0, 0);
 #ifdef RATTLE_NATIVE_TEXT

@@ -6,7 +6,30 @@ use crate::arm64::*;
 use crate::buf::{CodeBuf, Fixup, FixupKind, ItemKey, KIND_FOREIGN_ADAPTER, KIND_FUNCTION,
     KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
 use crate::data::EncodedData;
+use mir::{Entry, IntTy, Operand, PackedFunction, Rvalue, Statement, Ty};
 use std::collections::HashMap;
+
+// Debug builds skip the whole-program MIR optimizer. Summarize only
+// literal returns with no other effects and an unambiguous X0 ABI.
+// The original body stays available for tail branches and is still checked.
+fn immediate(body: &PackedFunction) -> Option<u32> {
+    let f = body.get();
+    if !matches!(f.entry, Entry::Start)
+        || !matches!(f.result, Ty::Unit | Ty::Bool | Ty::Usize | Ty::Int(IntTy::U32 | IntTy::U64)) {
+        return None;
+    }
+    let mut code = f.body;
+    let (ty, value) = match code.next()? {
+        Statement::Return(Operand::Constant(ty, bits)) => (ty, bits),
+        Statement::Assign(local, Rvalue::Operand(Operand::Constant(ty, bits))) => {
+            if !matches!(code.next()?, Statement::Return(Operand::Copy(i)) if i == local) { return None; }
+            (ty, bits)
+        }
+        _ => return None,
+    };
+    if ty != f.result || !code.is_empty() || value > 65535 { return None; }
+    Some(movz(X0, value as u32, 0))
+}
 
 const HEADER: usize = 64;
 const TEXT: u32 = 1;
@@ -106,7 +129,7 @@ pub(super) struct Writer {
     // in place. All instruction positions below are relative to .text.
     image: Vec<u8>,
     split: bool,
-    labels: HashMap<ItemKey, usize>,
+    labels: HashMap<ItemKey, (usize, Option<u32>)>,
     branches: Vec<(usize, ItemKey, bool)>,
     text_relocs: Vec<Relocation>,
     statics: HashMap<u64, (usize, u64)>,
@@ -131,7 +154,7 @@ impl Writer {
         symbol(&mut globals, string(&mut names, export), 0x12, 2, TEXT, trap as u64);
         let mut labels = HashMap::new();
         for id in [RT_OVERFLOW, RT_PANIC] {
-            labels.insert(ItemKey { kind: KIND_RUNTIME, id, extra: 0 }, trap);
+            labels.insert(ItemKey { kind: KIND_RUNTIME, id, extra: 0 }, (trap, None));
         }
         image.extend_from_slice(&brk(1).to_le_bytes());
         // The split Android host owns its own .text and .rodata. Keep the
@@ -158,8 +181,9 @@ impl Writer {
         self.instruction(if link { bl_rel(0) } else { b_rel(0) });
     }
 
-    pub(super) fn label(&mut self, key: ItemKey) {
-        self.labels.insert(key, self.image.len() - HEADER);
+    pub(super) fn label(&mut self, key: ItemKey, body: Option<&PackedFunction>) {
+        let value = if self.split { body.and_then(immediate) } else { None };
+        self.labels.insert(key, (self.image.len() - HEADER, value));
     }
 
     pub(super) fn function(&mut self, code: &CodeBuf) -> Result<(), String> {
@@ -223,15 +247,24 @@ impl Writer {
     }
 
     #[partial]
-    pub(super) fn finish(mut self) -> Result<Vec<u8>, String> {
+    pub(super) fn finish(mut self, stats: &mut String) -> Result<Vec<u8>, String> {
+        let mut folded = 0usize;
         for (at, target, link) in self.branches {
-            let Some(&address) = self.labels.get(&target) else { return Err(String::from("scalar: unresolved branch")); };
+            let Some(&(address, value)) = self.labels.get(&target) else { return Err(String::from("scalar: unresolved branch")); };
+            // Decide at final fixup, not when caching a caller: editing just
+            // the callee must undo or change the substitution immediately.
+            if link && let Some(word) = value {
+                patch(&mut self.image, HEADER + at, word);
+                folded += 1;
+                continue;
+            }
             let delta = (address as i64 - at as i64) / 4;
             if delta < -(1 << 25) || delta >= 1 << 25 {
                 return Err(String::from("scalar: branch outside signed 26-bit range"));
             }
             patch(&mut self.image, HEADER + at, if link { bl_rel(delta) } else { b_rel(delta) });
         }
+        if self.split && !stats.is_empty() { stats.push_str(&format!("folded {folded}\n")); }
         let mut headers = vec![0u8; 64]; // SHT_NULL
         let file = &mut self.image;
         let names = &mut self.names;

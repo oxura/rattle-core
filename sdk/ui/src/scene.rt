@@ -405,8 +405,16 @@ impl<'a, M: Copy> Screen<'a, M> {
     pub fn scene_editor<const N: usize>(&mut self, key: u32, message: M, title: &str,
         value: &crate::Text<N>, search: bool, height: u32, root: &Element) {
         assert!(N > 0 && N <= 16384 && !title.is_empty() && title.len() <= 1024);
-        self.editor_data(key, message, title, value.as_str(), N as u32, search);
+        self.editor_data(key, message, title, value.as_str(), N as u32, search as u32);
         self.contents(height.max(48), root);
+    }
+
+    /// Native scrolling editor. Enter inserts a newline; only Save commits.
+    pub fn scene_text_area<const N: usize>(&mut self, key: u32, message: M, title: &str,
+        value: &crate::Text<N>, height: u32, root: &Element) {
+        assert!(N > 0 && N <= 16384 && !title.is_empty() && title.len() <= 1024);
+        self.editor_data(key, message, title, value.as_str(), N as u32, 2);
+        self.contents(height.max(88), root);
     }
 
     /// A terminal run of passive rows, populated by Application::list_row

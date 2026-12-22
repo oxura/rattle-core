@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- Try [Atlas](docs/platforms.md#atlas-a-multi-file-trip-planner), an offline trip planner with illustrations, search, editable itineraries and a local journal.
+- Try [Atlas](docs/platforms.md#atlas-a-multi-file-trip-planner), an offline-first trip planner with a SQLite journal, multiline notes, reactive controls and optional weather updates. Native apps can opt into [SQLite](docs/platforms.md#sqlite-records) and [HTTP jobs](docs/platforms.md#background-jobs) separately.
+- Ship both ARM64 debug renderers in the portable SDK. Rebuild the [optional LLVM translator](docs/platforms.md#optional-android-llvm-experiment) before using `--watch` or `--hot`.
 - Reuse eligible ARM64 debug link layouts, cache Vulkan resources and stream hot updates over a foreground ADB session. Rebuild the cross tools with `./ports/arm64/setup.sh`.
 - Reduce ARM64 aggregate copies, Vulkan draw and staging costs, redundant slider frames and background task memory.
 

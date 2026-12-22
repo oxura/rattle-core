@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+//! NativeActivity HTTP jobs. Write one request in Application::request after
+//! Reply::http(id), then consume its response in Application::completed.
+//! Use an absolute, percent-encoded HTTPS URL. Redirects are returned, not
+//! followed. The timeout (1..=60000 ms) starts when the worker takes the job.
+use crate::{Reader, Writer};
+
+const GET: u8 = 0;
+const POST: u8 = 1;
+const DOWNLOAD: u8 = 2;
+
+fn request(out: &mut Writer, kind: u8, url: &str, arg: &str, body: &[u8], timeout_ms: u32) {
+    // Don't fail the entire host transaction on a too-large POST. Send a
+    // one-byte rejection instead; the ordinary completion reports TooLarge.
+    if url.len() > 4096 || arg.len() > 256 || body.len() > 32768 - 13 - url.len() - arg.len() {
+        out.byte(3);
+        return;
+    }
+    out.byte(kind);
+    out.word(timeout_ms);
+    out.text(url);
+    if kind != GET { out.text(arg); }
+    if kind == POST { out.append(body); }
+}
+
+pub fn get(out: &mut Writer, url: &str, timeout_ms: u32) {
+    request(out, GET, url, "", &[], timeout_ms);
+}
+
+/// `content_type` is a single printable ASCII Content-Type value.
+pub fn post(out: &mut Writer, url: &str, content_type: &str, body: &[u8], timeout_ms: u32) {
+    request(out, POST, url, content_type, body, timeout_ms);
+}
+
+/// Stream at most 64 MiB to the app's private downloads directory. A name
+/// has 1..=128 ASCII letters, digits, '.', '-' or '_', and no leading '.'.
+/// Only a complete, successful response can replace an existing file.
+pub fn download(out: &mut Writer, url: &str, name: &str, timeout_ms: u32) {
+    request(out, DOWNLOAD, url, name, &[], timeout_ms);
+}
+
+#[derive(Clone, Copy)]
+pub enum Error {
+    Invalid,
+    Network,
+    Timeout,
+    TooLarge,
+    Storage,
+    Disabled,
+}
+
+pub struct Response<'a> {
+    pub status: u32,
+    /// In-memory results borrow the completion payload. Empty for downloads.
+    pub body: &'a [u8],
+    /// Number of body bytes or bytes saved to the private file.
+    pub size: u32,
+}
+
+impl<'a> Response<'a> {
+    pub fn text(&self) -> Option<&'a str> { core::str::from_utf8(self.body).ok() }
+}
+
+/// HTTP error statuses are responses too; inspect `status` before using the
+/// body. Transport errors use Err. Replaced or cancelled jobs don't complete.
+pub fn response<'a>(input: &mut Reader<'a>) -> Result<Response<'a>, Error> {
+    let mut data = Reader { rest: input.rest };
+    input.rest = &[];
+    let kind = data.byte().ok_or(Error::Invalid)?;
+    if kind > 1 {
+        if !data.rest.is_empty() { return Err(Error::Invalid); }
+        return Err(match kind {
+            3 => Error::Network,
+            4 => Error::Timeout,
+            5 => Error::TooLarge,
+            6 => Error::Storage,
+            7 => Error::Disabled,
+            _ => Error::Invalid,
+        });
+    }
+    let status = data.word().ok_or(Error::Invalid)?;
+    let size = data.word().ok_or(Error::Invalid)?;
+    if !(100..=599).contains(&status) || (kind == 0 && size as usize != data.rest.len())
+        || (kind == 1 && (!data.rest.is_empty() || size > 64 * 1024 * 1024)) {
+        return Err(Error::Invalid);
+    }
+    Ok(Response { status, body: data.rest, size })
+}

@@ -235,28 +235,30 @@ pub fn link(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool) 
 pub fn incremental(crates: &[Unit], name: &str, limits: CompilationConfig, previous: &[u8])
     -> Result<(String, Vec<u8>, String), String> {
     let mut text = String::from(ENTRY);
-    let (next, stats) = render(crates, name, limits, Output::Assembly(&mut text), "rattle_entry", Some(previous))?;
+    let (next, stats) = render(crates, name, limits, Output::Assembly(&mut text), "rattle_entry", Some((previous, 0)))?;
     Ok((text, next, stats))
 }
 
 // The MIR root is always rattle_entry. Only its ELF name changes when the
 // model is linked separately from the reloadable entry point.
 #[partial]
-pub fn object(crates: &[Unit], name: &str, limits: CompilationConfig, symbol: &str, previous: Option<&[u8]>)
+pub fn object(crates: &[Unit], name: &str, limits: CompilationConfig, symbol: &str, previous: Option<(&[u8], usize)>)
     -> Result<(Vec<u8>, Vec<u8>, String), String> {
     if !matches!(symbol, "rattle_entry" | "rattle_model" | "rattle_startup") {
         return Err(String::from("scalar: unsupported entry symbol"));
     }
     let mut file = elf::Writer::new(symbol);
-    let (next, stats) = render(crates, name, limits, Output::Object(&mut file), symbol, previous)?;
-    Ok((file.finish()?, next, stats))
+    let (next, mut stats) = render(crates, name, limits, Output::Object(&mut file), symbol, previous)?;
+    Ok((file.finish(&mut stats)?, next, stats))
 }
 
 #[partial]
 fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Output<'_>,
-          export: &str, previous: Option<&[u8]>) -> Result<(Vec<u8>, String), String> {
+          export: &str, previous: Option<(&[u8], usize)>) -> Result<(Vec<u8>, String), String> {
     let mut items = ItemMap::new(limits);
-    let mut functions: HashMap<u64, &PackedFunction> = HashMap::new();
+    let mut count = 0;
+    for unit in crates { count += unit.functions().len(); }
+    let mut functions: HashMap<u64, &PackedFunction> = HashMap::with_capacity(count);
     let mut statics = HashMap::new();
     let mut foreign = HashMap::new();
     for unit in crates {
@@ -301,11 +303,15 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
             return Err(format!("scalar: conflicting import `{}`", crossing.name().as_str()));
         }
     }
-    let mut cache = previous.map(|bytes| cache::Cache::new(bytes, crates, name, limits, &foreign));
+    // A watch session owns the immutable SDK prefix and its previous
+    // generation together. A disk sidecar always compares every unit.
+    let mut cache = previous.map(|(bytes, pinned)| cache::Cache::new(bytes, &crates[pinned..], name, limits, &foreign));
     let mut index = 0usize;
     while let Some(key) = interner.worklist.get(index).copied() {
         index = index.wrapping_add(1);
-        if let Output::Object(file) = &mut out && key.kind != KIND_STATIC { file.label(key); }
+        if let Output::Object(file) = &mut out && key.kind != KIND_STATIC && key.kind != KIND_FUNCTION {
+            file.label(key, None);
+        }
         if key.kind == KIND_SYSCALL {
             let Some(call) = interner.syscalls.get(key.id as usize) else {
                 return Err(String::from("scalar: missing system call"));
@@ -399,6 +405,7 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
         let Some(&packed) = functions.get(&callee.id.to_bits()) else {
             return Err(String::from("scalar: missing function body"));
         };
+        if let Output::Object(file) = &mut out { file.label(key, Some(packed)); }
         if let Output::Assembly(text) = &mut out {
             writeln!(text, ".Lfn{}:", key.id).map_err(|_| String::from("scalar: cannot write label"))?;
         }

@@ -33,8 +33,18 @@ NDK_ROOT = SDK / 'ndk/28.2.13676358'
 NDK = NDK_ROOT / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
 ANDROID = SDK / 'platforms/android-36/android.jar'
 TEXT_ROOT = OUT
+CAPABILITIES = frozenset(('sqlite', 'internet', 'cleartext'))
 sys.path.insert(0, str(ROOT / 'ports/arm64'))
 import build as arm64
+
+
+def capabilities(config):
+    for key in CAPABILITIES & config.keys():
+        if type(config[key]) is not bool:
+            raise ValueError(f'{key} must be a boolean')
+    if config.get('cleartext') and not config.get('internet'):
+        raise ValueError('cleartext requires internet = true')
+    return frozenset(key for key in CAPABILITIES if config.get(key))
 
 
 def clang(abi, api=26):
@@ -85,11 +95,13 @@ def llvm_object(tool, abi, graph, folder, imports, obj, optimize, session):
         if dest.exists():
             shutil.rmtree(dest)
         dest.mkdir()
-    result = subprocess.run(box + ['/translate', mode, graph[-1][0].name, dest.name, *bodies],
-                            stderr=subprocess.PIPE, text=True, timeout=60)
-    if result.returncode or result.stderr:
-        hint = ' Rebuild the translator with the current llvm.patch for x86_64.' if abi == X64 else ''
-        raise ValueError(f'LLVM translation failed for {abi}.{hint}\n{result.stderr.strip()}')
+    args = [graph[-1][0].name, dest.name, *bodies]
+    if session:
+        session.translate(box + ['/translate', mode + '-watch', *args])
+    else:
+        result = subprocess.run(box + ['/translate', mode, *args], stderr=subprocess.PIPE, text=True, timeout=60)
+        if result.returncode or result.stderr:
+            raise ValueError(f'LLVM translation failed for {abi}; check llvm.patch\n{result.stderr.strip()}')
     if optimize:
         run(clang(abi), '-O2', '-fPIC', '-Werror', '-c', dest, '-o', obj)
     else:
@@ -119,8 +131,42 @@ def llvm_object(tool, abi, graph, folder, imports, obj, optimize, session):
     return obj
 
 
+def runtime_graph(backend):
+    dev = arm64.dev
+    entry, gpu = dev.Target('', 'android_entry'), dev.Target('', 'scene_gpu')
+    return [(entry, '/src/ports/android/src/model.rt', [dev.CORE, dev.STD]),
+            (gpu, f'/src/ports/android/src/{backend}.rt', [dev.CORE]),
+            (dev.Target('', 'native_activity'), '/src/ports/android/src/native.rt', [dev.CORE, dev.STD, entry, gpu])]
+
+
+def runtime_digest(obj):
+    # Portable SDK object, not a mutable build cache. Match both the shipped
+    # bytes and their sources even if the user modifies an unpacked SDK.
+    digest = hashlib.sha256()
+    dev = arm64.dev
+    for path in [obj, Path(__file__), Path(arm64.__file__), arm64.OUT / 'arm64-link',
+                 arm64.OUT / 'listings.rt', dev.SDK / 'bin/rattle', *sorted((dev.SDK / 'lib').glob('*.rt?')),
+                 *sorted((PORT / 'src').rglob('*.rt'))]:
+        digest.update(os.fsencode(path.name) + b'\0')
+        digest.update(incremental.digest(path))
+    return digest.hexdigest()
+
+
+def package_runtimes():
+    dest = ROOT / 'sdk/android'
+    dest.mkdir()
+    for backend in ('gpu', 'vulkan'):
+        obj = dest / (backend + '.o')
+        with TemporaryDirectory(dir=dest) as folder:
+            command, bodies = arm64.prepare_link(ROOT, runtime_graph(backend), 'aarch64-obj-opt', Path(folder),
+                                                 combined=True)
+            run(*command, *bodies)
+            (Path(folder) / 'program').replace(obj)
+        obj.with_suffix('.sha256').write_text(runtime_digest(obj) + '\n')
+
+
 def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None, native_text=False, abi=ARM,
-           vulkan=False, cache=False, split=False, session=None, hot=None, app_tree=False):
+           vulkan=False, cache=False, split=False, session=None, hot=None, app_tree=False, features=()):
     dev = arm64.dev
     # A low-level probe must always exercise both emitters, never a saved object.
     cached = cache and activity and not probe and not c_sources and project.is_file()
@@ -149,10 +195,9 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         units = list(arm64.sources(ROOT, str(app), False, scalar=True))
         if ui not in units[-1][2]:
             raise ValueError(f'{app} must depend on {ui}')
-    entry, gpu = dev.Target('', 'android_entry'), dev.Target('', 'scene_gpu')
-    units.append((entry, '/src/ports/android/src/entry.rt', [dev.CORE, dev.STD, ui, app]))
     backend = 'vulkan' if vulkan else 'gpu'
-    renderer = (gpu, f'/src/ports/android/src/{backend}.rt', [dev.CORE])
+    model, renderer, activity_root = runtime_graph(backend)
+    units.append((model[0], '/src/ports/android/src/entry.rt', [dev.CORE, dev.STD, ui, app]))
     target = 'aarch64-obj-opt' if optimize else 'aarch64-obj'
     cc = clang(abi)
     flags = ['-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden']
@@ -301,13 +346,20 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
             # The debug host crosses the same four-word boundary as a model
             # probe. A model edit no longer regenerates the renderer or looper.
             model_graph = units
-            units = [(entry, '/src/ports/android/src/model.rt', [dev.CORE, dev.STD])]
-        units.extend([renderer, (dev.Target('', 'native_activity'), '/src/ports/android/src/native.rt',
-                                 [dev.CORE, dev.STD, entry, gpu])])
+            units = [model]
+        units.extend([renderer, activity_root])
         glue = NDK_ROOT / 'sources/android/native_app_glue'
         sources = [glue / 'android_native_app_glue.c', PORT / 'activity.c', PORT / 'masks.c',
                    PORT / 'editor.c', PORT / 'images.c', PORT / 'jobs.c']
         defines = ['-I', glue]
+        if 'sqlite' in features:
+            defines.append('-DRATTLE_SQLITE')
+            sources.append(PORT / 'database.c')
+        if 'internet' in features:
+            defines.append('-DRATTLE_HTTP')
+            sources.append(PORT / 'http.c')
+        if 'cleartext' in features:
+            defines.append('-DRATTLE_CLEARTEXT')
         if split:
             sources.append(PORT / 'bridge.c')
             if llvm:
@@ -369,9 +421,17 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
             glue_obj, *platform = objects
             support = [compile_units(model_graph, work, standalone, model_only=True)]
         else:
-            with ThreadPoolExecutor(max_workers=4) as workers:
+            def runtime():
+                obj = ROOT / 'sdk/android' / (backend + '.o')
+                checksum = obj.with_suffix('.sha256')
+                if not llvm and abi == ARM and optimize and obj.is_file() and checksum.is_file():
+                    if checksum.read_text().strip() == runtime_digest(obj):
+                        return obj
+                return compile_units(units, draw)
+
+            with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as workers:
                 if split:
-                    fixed = workers.submit(compile_units, units, draw)
+                    fixed = workers.submit(runtime)
                 host = workers.map(host_object, sources)
                 if split:
                     support = [compile_units(model_graph, work, standalone, model_only=True)]
@@ -460,11 +520,11 @@ def image_assets(folder):
     return files
 
 
-def resources_apk(work, name, package_id, activity, native_text, vulkan, version, cache, hot=False):
+def resources_apk(work, name, package_id, activity, native_text, vulkan, version, cache, hot=False, features=()):
     unsigned = work / 'unsigned.apk'
     if cache:
         files = sorted(p for p in (PORT / 'res').rglob('*') if p.is_file())
-        flags = [name, package_id, str(native_text), repr(version), str(hot), str(vulkan),
+        flags = [name, package_id, str(native_text), repr(version), str(hot), str(vulkan), *sorted(features),
                  *(p.relative_to(PORT) for p in files)]
         tools = [TOOLS / 'aapt2', ANDROID]
         if vulkan:
@@ -473,18 +533,22 @@ def resources_apk(work, name, package_id, activity, native_text, vulkan, version
         with resources.compiling(unsigned, tools=tools, flags=flags,
                                  inputs=[PORT / 'NativeManifest.xml', *files]) as needed:
             if needed:
-                link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version, hot)
+                link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version, hot, features)
     else:
-        link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version, hot)
+        link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version, hot, features)
     return unsigned
 
 
-def link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version, hot):
+def link_resources(work, unsigned, name, package_id, activity, native_text, vulkan, version, hot, features):
     res, gen = work / 'resources.zip', work / 'gen'
     gen.mkdir()
     manifest = work / 'AndroidManifest.xml'
     template = PORT / ('NativeManifest.xml' if activity else manifest.name)
     xml = template.read_text().replace('@string/app_name', name.replace('-', ' ').title())
+    if 'internet' in features:
+        xml = xml.replace('<application ', '<uses-permission android:name="android.permission.INTERNET"/>\n    <application ')
+        policy = 'true' if 'cleartext' in features else 'false'
+        xml = xml.replace('<application ', f'<application android:usesCleartextTraffic="{policy}" ')
     if hot:
         xml = xml.replace('<application ', '<application android:debuggable="true" ', 1)
     if native_text:
@@ -617,7 +681,7 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
 
 def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, native_text=False, vulkan=False,
           images=None, probe=None, optimize=True, c_sources=(), version=None, release=False, signing=None,
-          output=None, cache=False, debug_signer=None, session=None, hot=None):
+          output=None, cache=False, debug_signer=None, session=None, hot=None, features=()):
     split = activity and not release and output is not None and not probe and not c_sources
     if hot and not split:
         raise ValueError('hot reload needs a standalone debug build')
@@ -643,6 +707,12 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
         # All passes see the same read-only tree, even on editor renames.
         app_tree = output is not None or (project.name == 'main.rt' and (project.parent / 'rattle.toml').is_file())
         if app_tree:
+            if output is None:
+                import tomllib
+                with (project.parent / 'rattle.toml').open('rb') as manifest:
+                    features = capabilities(tomllib.load(manifest))
+                if features and not activity:
+                    raise ValueError('Android storage and network capabilities require --native')
             sources = session.sources if session else app_files.Sources(stage / 'app')
             project = sources.capture(project.parent)
         # Neither resources nor first-use key generation depend on the model.
@@ -652,10 +722,10 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
                 if not release and not (OUT / 'debug.p12').exists():
                     key = worker.submit(create_debug_key)
                 resources = worker.submit(resources_apk, stage, name, package_id, activity, native_text, vulkan,
-                                          version, cache and activity, bool(hot))
+                                          version, cache and activity, bool(hot), features)
             libs = native(stage, project, probe, optimize, c_sources, activity=activity, llvm=llvm,
                           native_text=native_text, abi=abi, vulkan=vulkan, cache=cache, split=split,
-                          session=session, hot=hot, app_tree=app_tree)
+                          session=session, hot=hot, app_tree=app_tree, features=features)
             if key:
                 key.result()
         if updating:

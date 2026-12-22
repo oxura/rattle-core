@@ -38,7 +38,12 @@ fn replace(old: &Page, stamp: u8) -> Page {
 fn forward(old: &Page, stamp: u8) -> Page { replace(old, stamp) }
 
 fn same<T>(x: T) -> T { x }
+fn limit() -> u64 { 65535 }
+fn large() -> u64 { 65536 }
+fn set(slot: &mut u32) -> u64 { *slot = 17; 65535 }
 pub fn rattle_entry(p: *mut u8, n: u64, a: u32, b: u32) -> u64 {
+    let mut slot = 0;
+    if set(&mut slot) != limit() || slot != 17 || large() != limit() + 1 { return 0; }
     let wide = unsafe { mix(0.5, 0x100000001, -0.25, -4, 5.5, 6, 7.25, -8, 9.5,
                            10.25, 11.5, 12.5, -13.25, 14.5, 15, -16) };
     let small = unsafe { scale(0.5, -4.5) };

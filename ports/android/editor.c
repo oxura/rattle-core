@@ -12,7 +12,7 @@
 struct draft {
     uint32_t token, title_n, value_n, limit;
     int x, y, width, height, padding, action_width, font;
-    bool search, dark;
+    bool search, multiline, dark;
     uint8_t bytes[];
 };
 
@@ -46,10 +46,10 @@ static bool arm(int fd, bool active) {
 }
 
 bool rattle_edit(struct host *h, uint32_t token, const uint8_t *title, uint32_t title_n,
-                 const uint8_t *value, uint32_t value_n, uint32_t limit, uint32_t search,
+                 const uint8_t *value, uint32_t value_n, uint32_t limit, uint32_t mode,
                  const int32_t *bounds) {
     struct editor *ed = &h->editor;
-    if (limit > MAX_BYTES || value_n > limit || title_n > INT32_MAX || ed->draft ||
+    if (mode > 2 || limit > MAX_BYTES || value_n > limit || title_n > INT32_MAX || ed->draft ||
         bounds[2] <= 0 || bounds[3] <= 0) return false;
     size_t size = (size_t)title_n + value_n;
     struct draft *d = malloc(sizeof *d + (size > limit ? size : limit));
@@ -60,7 +60,7 @@ bool rattle_edit(struct host *h, uint32_t token, const uint8_t *title, uint32_t 
         .x = bounds[0], .y = bounds[1] < 0 ? 0 : bounds[1],
         .width = bounds[2], .height = bounds[3], .padding = (8 * h->dpi + 80) / 160,
         .action_width = button < bounds[2] / 4 ? button : bounds[2] / 4,
-        .font = (14 * h->font + 50) / 100, .search = search == 1, .dark = h->dark
+        .font = (14 * h->font + 50) / 100, .search = mode == 1, .multiline = mode == 2, .dark = h->dark
     };
     if (title_n) memcpy(d->bytes, title, title_n);
     if (value_n) memcpy(d->bytes + title_n, value, value_n);
@@ -146,15 +146,24 @@ static void show(struct host *h, JNIEnv *e) {
     CHECK(VOID(field, METHOD(edit, "setHint", "(Ljava/lang/CharSequence;)V"), title));
     // Some releases install a 5000 UTF-16-unit filter here. Never clip a
     // paste or composition: validate the complete byte string at submit.
-    CHECK(VOID(field, METHOD(edit, "setSingleLine", "()V")));
+    if (d->multiline) {
+        // TYPE_CLASS_TEXT | TYPE_TEXT_FLAG_MULTI_LINE. Leave selection,
+        // composing spans, undo, drag handles and cursor scrolling to EditText.
+        CHECK(VOID(field, METHOD(edit, "setInputType", "(I)V"), 0x20001));
+        CHECK(VOID(field, METHOD(edit, "setGravity", "(I)V"), 0x800033)); // START | TOP
+        CHECK(VOID(field, METHOD(view, "setVerticalScrollBarEnabled", "(Z)V"), JNI_TRUE));
+    } else {
+        CHECK(VOID(field, METHOD(edit, "setSingleLine", "()V")));
+    }
     jobjectArray filters;
     CHECK(filters = (*e)->NewObjectArray(e, 0, CLASS("android/text/InputFilter"), NULL));
     CHECK(VOID(field, METHOD(edit, "setFilters", "([Landroid/text/InputFilter;)V"), filters));
     // NO_FULLSCREEN | NO_EXTRACT_UI | DONE. Done hides the keyboard, but
     // only the explicit Save/Search action commits the draft.
-    CHECK(VOID(field, METHOD(edit, "setImeOptions", "(I)V"), 0x12000006));
+    CHECK(VOID(field, METHOD(edit, "setImeOptions", "(I)V"), d->multiline ? 0x52000001 : 0x12000006));
     CHECK(VOID(field, METHOD(edit, "setTextSize", "(F)V"), 16.f));
-    CHECK(VOID(field, METHOD(view, "setPadding", "(IIII)V"), d->padding, 0, d->padding, 0));
+    int pad = d->multiline ? d->padding : 0;
+    CHECK(VOID(field, METHOD(view, "setPadding", "(IIII)V"), d->padding, pad, d->padding, pad));
     CHECK(VOID(field, METHOD(edit, "setText", "(Ljava/lang/CharSequence;)V"), value));
     CHECK(VOID(field, METHOD(edit, "setSelection", "(I)V"), (*e)->GetStringLength(e, value)));
     jmethodID add = METHOD(group, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
@@ -241,18 +250,35 @@ static void collect(struct host *h, JNIEnv *e) {
     jclass edit = CLASS("android/widget/EditText");
     uint32_t n;
     jbyteArray bytes = NULL;
+    bool valid = true;
     CHECK(n = (*e)->CallIntMethod(e, ed->field, METHOD(edit, "length", "()I")));
     if (n && n <= d->limit) {
         jobject editable;
         jstring text;
         CHECK(editable = OBJ(ed->field, METHOD(edit, "getText", "()Landroid/text/Editable;")));
         CHECK(text = OBJ(editable, METHOD(CLASS("java/lang/Object"), "toString", "()Ljava/lang/String;")));
-        CHECK(bytes = OBJ(text, METHOD(CLASS("java/lang/String"), "getBytes", "(Ljava/lang/String;)[B"), STR("UTF-8")));
-        n = (*e)->GetArrayLength(e, bytes);
+        // getBytes silently replaces incomplete surrogates with '?'. A
+        // composition may still be in progress; keep the draft editable.
+        const jchar *units;
+        CHECK(units = (*e)->GetStringChars(e, text, NULL));
+        if (!units) goto failed;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (units[i] < 0xd800 || units[i] > 0xdfff) continue;
+            if (units[i] >= 0xdc00 || ++i == n || units[i] < 0xdc00 || units[i] > 0xdfff) {
+                valid = false;
+                break;
+            }
+        }
+        (*e)->ReleaseStringChars(e, text, units);
+        if (valid) {
+            CHECK(bytes = OBJ(text, METHOD(CLASS("java/lang/String"), "getBytes", "(Ljava/lang/String;)[B"), STR("UTF-8")));
+            n = (*e)->GetArrayLength(e, bytes);
+        }
     }
-    if (n > d->limit) {
+    if (!valid || n > d->limit) {
         char error[64];
-        snprintf(error, sizeof error, "Limit: %u UTF-8 bytes", d->limit);
+        if (valid) snprintf(error, sizeof error, "Limit: %u UTF-8 bytes", d->limit);
+        else snprintf(error, sizeof error, "Finish composing the text");
         CHECK(VOID(ed->actions, METHOD(CLASS("android/widget/RadioGroup"), "clearCheck", "()V")));
         CHECK((*e)->CallBooleanMethod(e, ed->field, METHOD(edit, "requestFocus", "()Z")));
         CHECK(VOID(ed->field, METHOD(edit, "setError", "(Ljava/lang/CharSequence;)V"), STR(error)));

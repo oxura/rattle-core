@@ -34,8 +34,20 @@ fn field<const N: usize>(ui: &mut Screen<Action>, t: Theme, key: u32, action: Ac
     let text = if value.as_str().is_empty() { Text(Style::Body, Start, t.muted, hint) }
         else { Text(Style::Body, Start, t.ink, value.as_str()) };
     let row = [Cell(0, text), Cell(20, Icon(if search { Symbol::Tune } else { Symbol::Next }, t.accent))];
-    ui.scene_editor(key, action, label, value, search, ui.scaled(28) + 34,
-        &Inset(0, 5, &Surface(solid(t.surface, 14), &Inset(16, 0, &Row(8, &row)))));
+    if matches!(action, Action::Note) {
+        let mut lines = value.as_str().split('\n');
+        let first = lines.next().unwrap_or("");
+        let second = lines.next().unwrap_or("");
+        let parts = [Cell(0, Text(Style::Body, Start, t.ink, first)),
+                     Cell(0, Text(Style::Body, Start, t.ink, second))];
+        let preview = if value.as_str().is_empty() { Text(Style::Body, Start, t.muted, "Add notes") }
+            else { Column(2, &parts) };
+        ui.scene_text_area(key, action, label, value, ui.scaled(60) + 34,
+            &Inset(0, 5, &Surface(solid(t.surface, 14), &Inset(16, 10, &preview))));
+    } else {
+        ui.scene_editor(key, action, label, value, search, ui.scaled(28) + 34,
+            &Inset(0, 5, &Surface(solid(t.surface, 14), &Inset(16, 0, &Row(8, &row)))));
+    }
 }
 
 fn back(ui: &mut Screen<Action>, t: Theme, label: &str) {
@@ -45,8 +57,9 @@ fn back(ui: &mut Screen<Action>, t: Theme, label: &str) {
 
 fn trip_row(ui: &mut Screen<Action>, t: Theme, key: u32, trip: &Trip) {
     let place = &PLACES[trip.place];
-    let length = ui::Text::<12>::number("", trip.days, if trip.days == 1 { " day" } else { " days" }).unwrap();
-    let state = if trip.visited { "Visited" } else { "Planned" };
+    let days = trip.days.value();
+    let length = ui::Text::<12>::number("", days, if days == 1 { " day" } else { " days" }).unwrap();
+    let state = if trip.visited.value() { "Visited" } else { "Planned" };
     let lines = [Cell(ui.scaled(28), Text(Style::Action, Start, t.ink, trip.title.as_str())),
         Cell(ui.scaled(23), Text(Style::Note, Start, t.muted, place.name))];
     let info = [Cell(ui.scaled(25), Text(Style::Note, End, t.ink, length.as_str())),
@@ -106,10 +119,18 @@ impl App {
             ui.panel(8, ui.scaled(30), &Text(Style::Body, Start, t.muted, place.region));
             if !self.journal.full() { ui.action_button(9, Action::Add, t, Button::Primary, "Plan a trip"); }
             else { ui.panel(9, ui.scaled(58), &Text(Style::Body, Start, t.ink, "Trip limit reached")); }
+            let button = if self.loading { "Cancel request" } else { "Refresh weather" };
+            ui.action_button(14, Action::Weather, t, Button::Secondary, button);
+            let status = if self.loading { "Contacting Open-Meteo" }
+                else if self.unavailable { "Update failed" } else { "Open-Meteo" };
+            ui.panel(15, ui.scaled(26), &Text(Style::Note, Start, t.muted, status));
+            if let Some(report) = &self.weather[i] {
+                ui.panel(16, ui.scaled(30), &Text(Style::Action, Start, t.ink, report.as_str()));
+            }
         } else {
             ui.panel(1, ui.scaled(56), &Text(Style::Title, Start, t.ink, "My trips"));
             if count > 0 {
-                let done = self.journal.rows().iter().filter(|row| row.visited).count() as u32;
+                let done = self.journal.rows().iter().filter(|row| row.visited.value()).count() as u32;
                 let prefix = if ui.width() < ui.scaled(212) { "Visited: " } else { "Trips completed: " };
                 let tally = ui::Text::<28>::number(prefix, done, "").unwrap();
                 ui.panel(6, ui.scaled(30), &Text(Style::Body, Start, t.ink, tally.as_str()));
@@ -129,12 +150,22 @@ impl App {
         if start > 0 { ui.action_button(12, Action::Previous, t, Button::Secondary, "Newer trips"); }
         if start + PAGE < count { ui.action_button(13, Action::Next, t, Button::Secondary, "Older trips"); }
     }
-    pub fn duration(&self, ui: &mut Screen<Action>) {
+    pub fn controls(&self, ui: &mut Screen<Action>) {
         let t = palette(ui);
-        let days = self.draft.as_ref().unwrap().days;
-        let duration = ui::Text::<24>::number("Duration: ", days, if days == 1 { " day" } else { " days" }).unwrap();
-        ui.panel(27, ui.scaled(32), &Text(Style::Body, Start, t.ink, duration.as_str()));
-        ui.slider(28, Action::Days, t, "Trip duration in days", days - 1, 29);
+        let trip = self.draft.as_ref().unwrap();
+        ui.region(0, |ui| {
+            let days = trip.days.get(ui);
+            let duration = ui::Text::<24>::number("Duration: ", days, if days == 1 { " day" } else { " days" }).unwrap();
+            ui.panel(27, ui.scaled(32), &Text(Style::Body, Start, t.ink, duration.as_str()));
+        });
+        ui.region(1, |ui| {
+            let days = trip.days.get(ui);
+            ui.slider(28, Action::Days, t, "Trip duration in days", days - 1, 29);
+        });
+        ui.region(2, |ui| {
+            let visited = trip.visited.get(ui);
+            ui.switch(29, Action::Visited, t, "Visited", visited);
+        });
     }
     fn edit(&self, ui: &mut Screen<Action>, t: Theme, trip: &Trip) {
         back(ui, t, "Cancel");
@@ -144,8 +175,7 @@ impl App {
         if self.missing_title { ui.panel(23, ui.scaled(28), &Text(Style::Note, Start, t.ink, "Enter a trip name to save")); }
         ui.panel(24, ui.scaled(32), &Text(Style::Body, Start, t.ink, "Travel note"));
         field(ui, t, 25, Action::Note, "Travel note", &trip.note, false);
-        self.duration(ui);
-        ui.switch(29, Action::Visited, t, "Visited", trip.visited);
+        self.controls(ui);
         ui.action_button(30, Action::Save, t, Button::Primary, "Save trip");
         if trip.id != 0 { ui.action_button(31, Action::Remove, t, Button::Destructive, "Delete trip"); }
         if self.removing {
@@ -158,14 +188,17 @@ impl App {
     }
     pub fn render(&self, ui: &mut Screen<Action>) {
         let t = palette(ui);
+        let page = if self.draft.is_some() { 20 } else if let Some(i) = self.place { 3 + i as u32 }
+            else { 1 + self.trips as u32 };
+        ui.themed_page(page, t);
+        if self.unsaved {
+            ui.action_button(17, Action::Retry, t, Button::Destructive, "Save failed. Retry");
+        }
         if let Some(trip) = &self.draft {
-            ui.themed_page(20, t);
             self.edit(ui, t, trip);
-        } else if let Some(i) = self.place {
-            ui.themed_page(3 + i as u32, t);
+        } else if self.place.is_some() {
             self.trips(ui, t);
         } else {
-            ui.themed_page(1 + self.trips as u32, t);
             if self.trips { self.trips(ui, t); } else { self.browse(ui, t); }
             ui.navigation(40, t, self.trips as usize,
                 &[(Action::Browse, Symbol::Plane, "Places"), (Action::Trips, Symbol::History, "My trips")]);

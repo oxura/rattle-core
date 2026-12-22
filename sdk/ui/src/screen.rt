@@ -17,8 +17,36 @@ pub(crate) struct Binding<M: Copy> {
     pub limit: u32,
 }
 
+/// An observable value. Slots 0..32 identify independent inputs on one page.
+/// Reading with get subscribes the enclosing region, value is untracked.
+#[derive(Clone, Copy)]
+pub struct Signal<T: Copy> { mask: u32, value: T }
+
+impl<T: Copy> Signal<T> {
+    pub fn new(slot: u32, value: T) -> Self {
+        assert!(slot < 32);
+        Self { mask: 1 << slot, value }
+    }
+    pub fn value(&self) -> T { self.value }
+    pub fn get<M: Copy>(&self, ui: &mut Screen<M>) -> T {
+        if let Some(region) = ui.region {
+            ui.bindings.inputs[region] |= self.mask;
+        } else { ui.out.failed = true; }
+        self.value
+    }
+}
+
+impl<T: Copy + PartialEq> Signal<T> {
+    pub fn set(&mut self, value: T) -> crate::Reply {
+        if self.value == value { return crate::Reply::QUIET; }
+        self.value = value;
+        crate::Reply { flags: crate::Reply::PATCH.flags, dirty: self.mask }
+    }
+}
+
 pub(crate) struct Bindings<M: Copy> {
     slots: [Option<Binding<M>>; 128],
+    inputs: [u32; 32],
     generation: u32,
     count: usize,
     prefix: usize,
@@ -26,7 +54,7 @@ pub(crate) struct Bindings<M: Copy> {
 }
 
 impl<M: Copy> Bindings<M> {
-    pub fn new() -> Self { Self { slots: [None; 128], generation: 0, count: 0, prefix: 0, first: 0 } }
+    pub fn new() -> Self { Self { slots: [None; 128], inputs: [0; 32], generation: 0, count: 0, prefix: 0, first: 0 } }
 
     pub fn lookup(&self, token: u32) -> Option<Binding<M>> {
         let index = (token & 127) as usize;
@@ -43,6 +71,9 @@ pub struct Screen<'a, M: Copy> {
     bindings: &'a mut Bindings<M>,
     pub(crate) viewport: u32,
     patch: Option<Binding<M>>,
+    pub(crate) dirty: u32,
+    region: Option<usize>,
+    seen: u32,
 }
 
 impl<'a, M: Copy> Screen<'a, M> {
@@ -53,7 +84,22 @@ impl<'a, M: Copy> Screen<'a, M> {
             bindings.count = if body_only { bindings.prefix } else { 0 };
             bindings.first = 0;
         }
-        Self { out: Writer::new(bytes), label: 0, bindings, viewport, patch }
+        Self { out: Writer::new(bytes), label: 0, bindings, viewport, patch, dirty: 0, region: None, seen: 0 }
+    }
+
+    /// Stable, disjoint groups of retained rows. Only rerun groups that
+    /// read a changed signal last time. Recompute dependencies on each run.
+    pub fn region<F: FnOnce(&mut Self)>(&mut self, id: usize, render: F) {
+        if id >= 32 || self.seen & (1 << id) != 0 || self.region.is_some() {
+            self.out.failed = true;
+            return;
+        }
+        self.seen |= 1 << id;
+        if self.dirty != 0 && self.bindings.inputs[id] & self.dirty == 0 { return; }
+        self.region = Some(id);
+        self.bindings.inputs[id] = 0;
+        render(self);
+        self.region = None;
     }
 
     /// Some only for Reply::PATCH. Re-emit the initiating key exactly once.
@@ -125,9 +171,9 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.append(label);
     }
 
-    pub(crate) fn editor_data(&mut self, key: u32, message: M, title: &str, value: &str, limit: u32, search: bool) {
+    pub(crate) fn editor_data(&mut self, key: u32, message: M, title: &str, value: &str, limit: u32, mode: u32) {
         self.bind(49, key, "", SUBMIT, message, limit);
-        self.out.word(limit | ((search as u32) << 16));
+        self.out.word(limit | (mode << 16));
         self.out.text(title);
         self.append(value);
     }

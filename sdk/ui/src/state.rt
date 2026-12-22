@@ -40,8 +40,15 @@ impl<const N: usize> Text<N> {
         Some(label)
     }
 
+    pub fn push(&mut self, part: &str) -> bool {
+        if part.len() > N - self.len { return false; }
+        self.bytes[self.len..self.len + part.len()].copy_from_slice(part.as_bytes());
+        self.len += part.len();
+        true
+    }
+
     pub fn as_str(&self) -> &str {
-        // new() and number() copy complete UTF-8 slices and ASCII digits.
+        // All writers copy complete UTF-8 slices and ASCII digits.
         unsafe { core::str::from_utf8_unchecked(&self.bytes[..self.len]) }
     }
 }
@@ -119,7 +126,7 @@ impl Preferences {
 }
 
 pub struct Writer<'a> {
-    bytes: &'a mut [u8],
+    pub(crate) bytes: &'a mut [u8],
     pub(crate) used: usize,
     pub(crate) failed: bool,
 }

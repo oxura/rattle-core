@@ -110,6 +110,7 @@ impl Link {
         result
     }
     fn emit(&mut self, limits: CompilationConfig, command: u8) -> Result<(), String> {
+        let pinned = self.units.len();
         self.append("app.rtb", limits)?;
         self.append("android_entry.rtb", limits)?;
         steps::check_versions(&self.versions)?;
@@ -120,7 +121,7 @@ impl Link {
         }
         let symbol = if command == b'H' { "rattle_startup" } else { "rattle_model" };
         let (program, cache, stats) = arm64_macos::scalar::object(
-            &self.units, "android_entry", limits, symbol, Some(&self.previous))?;
+            &self.units, "android_entry", limits, symbol, Some((self.previous.as_slice(), pinned)))?;
         disk::write("program", &program)?;
         disk::write("codegen.stats", stats.as_bytes())?;
         self.previous = cache;

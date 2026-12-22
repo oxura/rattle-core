@@ -70,10 +70,21 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
                              ('2.1-beta', '@string/title', 'version_name'), ('my-app', '../escape', 'name')]:
         config.write_text(settings.replace(old, bad))
         cli('build', 'apk', reject=reason)
+    for field, reason in [('sqlite = 1', 'boolean'), ('internet = "false"', 'boolean'),
+                          ('cleartext = true', 'requires internet'), ('unknown = true', 'rattle.toml')]:
+        config.write_text(settings + field)
+        cli('build', 'apk', reject=reason)
+    config.write_text(settings + 'internet = true\n')
+    cli('build', 'apk')
+    debug = folder / 'build' / 'my-app-arm64-v8a-debug.apk'
+    def permissions():
+        return subprocess.check_output([apk.TOOLS / 'aapt2', 'dump', 'permissions', debug], text=True)
+    assert 'android.permission.INTERNET' in permissions()
     config.write_text(settings)
     cli('build', 'apk', '--alias', 'signer', reject='requires --release')
     cli('build', 'apk')
     check('debug', 'dev.example.reader.debug', 'Rattle local debug')
+    assert 'android.permission.INTERNET' not in permissions()
     release = ['build', 'apk', '--release']
     cli(*release, '--watch', reject='only for debug builds')
     cli(*release)

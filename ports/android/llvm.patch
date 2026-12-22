@@ -8,34 +8,69 @@
  use std::result::Result;
  use std::collections::{BTreeMap, HashMap, HashSet};
  use std::path::{Path, PathBuf};
-@@ -27,18 +28,21 @@
+@@ -27,18 +28,54 @@
  
  /// Translates the program whose `main` is in that crate. If `output` is a folder, it is split among files there.
  /// Gives what it couldn't translate, which aborts or fails if it runs, or doesn't link.
 -fn ir(crate_name: &str, output: &Path, paths: &[PathBuf]) -> Result<Vec<String>, String> {
+-    let mut crates: Vec<file::Bodies> = Vec::new();
 +// Modified by rattle-lsp contributors: an opt-in Android library entry.
 +fn ir(crate_name: &str, output: &Path, paths: &[PathBuf], target: Target) -> Result<Vec<String>, String> {
-     let mut crates: Vec<file::Bodies> = Vec::new();
++    let mut crates = Vec::with_capacity(paths.len());
++    load(&mut crates, paths)?;
++    translate(crate_name, output, &crates, target)
++}
++
++fn load(crates: &mut Vec<file::Bodies>, paths: &[PathBuf]) -> Result<(), String> {
      for path in paths {
          let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
          crates.push(file::read(&bytes).map_err(|e| format!("{}: {} at byte {}", path.display(), e.0, e.1))?);
      }
-     let program = types::Program::new(&crates);
+-    let program = types::Program::new(&crates);
 -    let main = ItemId::root(crate_name).child("main");
 -    if !program.functions.contains_key(&main) { return Err(format!("the crate {crate_name} has no `main`")); }
++    Ok(())
++}
++
++// One sandbox pins the SDK. Rebuild the reachable program and all its
++// declarations for every edit; never retain references into the old app.
++fn watch(name: &str, output: &Path, paths: &[PathBuf], target: Target) -> Result<(), String> {
++    use std::io::{Read, Write};
++    if paths.len() < 2 || paths[paths.len()-2] != Path::new("app.rtb") || paths[paths.len()-1] != Path::new("android_entry.rtb") {
++        return Err("expected Android model and entry as the last two inputs".into());
++    }
++    let (sdk, model) = paths.split_at(paths.len()-2);
++    let mut crates = Vec::with_capacity(paths.len());
++    load(&mut crates, sdk)?;
++    let mut input = std::io::stdin().lock();
++    let mut output_pipe = std::io::stdout().lock();
++    let mut command = [0];
++    while input.read(&mut command).map_err(|e| e.to_string())? != 0 {
++        if command != [b'I'] { return Err("unknown translation request".into()); }
++        load(&mut crates, model)?;
++        let problems = translate(name, output, &crates, target)?;
++        crates.truncate(sdk.len());
++        if !problems.is_empty() { return Err(problems.join("\n")); }
++        writeln!(output_pipe, "ok").and_then(|_| output_pipe.flush()).map_err(|e| e.to_string())?;
++    }
++    Ok(())
++}
++
++fn translate(crate_name: &str, output: &Path, crates: &[file::Bodies], target: Target) -> Result<Vec<String>, String> {
++    let program = types::Program::new(crates);
 +    let entry = if target == Target::Darwin { "main" } else { "rattle_entry" };
 +    let main = ItemId::root(crate_name).child(entry);
 +    if !program.functions.contains_key(&main) { return Err(format!("the crate {crate_name} has no `{entry}`")); }
      let is_split = output.is_dir();
 -    let unit = emit::Unit::new(&program, is_split);
+-    let modules = unit.compile(main, if is_split { 8 << 20 } else { usize::MAX });
 +    let mut unit = emit::Unit::new(&program, is_split);
 +    unit.target = target;
--    let modules = unit.compile(main, if is_split { 8 << 20 } else { usize::MAX });
 +    let modules = unit.compile(main, if !is_split { usize::MAX } else if target == Target::Darwin { 8 << 20 } else { 384 << 10 });
      for (index, text) in modules.iter().enumerate() {
          let path = if is_split { output.join(format!("{index:03}.ll")) } else { output.into() };
          std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
-@@ -98,7 +102,7 @@
+@@ -98,7 +135,7 @@
      let mut files: Vec<PathBuf> = LIBRARY.split(',').map(|c| lib.join(format!("{c}.bodies"))).collect();
      files.push(bodies);
      let text = if keeps { PathBuf::from(format!("{}.ll", output.display())) } else { temporary.join("program.ll") };
@@ -44,37 +79,44 @@
      run(std::process::Command::new("clang").args([level, "-Wno-override-module", "-mmacosx-version-min=14.4", "-Wl,-dead_strip", "-o"]).arg(&output).arg(&text).arg(lib.join("runtime.o")))?;
      if !runs { return Ok(0); }
      use std::os::unix::process::ExitStatusExt;
-@@ -122,9 +126,15 @@
+@@ -122,9 +159,22 @@
              Err(message) => { if !message.is_empty() { eprintln!("{}", message.trim_end()); } std::process::exit(1) }
          }
      }
 -    if args.get(1).map(String::as_str) == Some("ir") {
 +    let target = match args.get(1).map(String::as_str) {
 +        Some("ir") => Some(Target::Darwin),
-+        Some("android-ir") => Some(Target::AndroidArm64),
-+        Some("android-x86_64-ir") => Some(Target::AndroidX64),
++        Some("android-ir" | "android-ir-watch") => Some(Target::AndroidArm64),
++        Some("android-x86_64-ir" | "android-x86_64-ir-watch") => Some(Target::AndroidX64),
 +        _ => None,
 +    };
 +    if let Some(target) = target.filter(|_| args.len() >= 5) {
          let files: Vec<PathBuf> = args[4..].iter().map(PathBuf::from).collect();
 -        match ir(&args[2], Path::new(&args[3]), &files) {
++        if args[1].ends_with("-watch") {
++            if let Err(message) = watch(&args[2], Path::new(&args[3]), &files, target) {
++                eprintln!("{message}");
++                std::process::exit(1);
++            }
++            return;
++        }
 +        match ir(&args[2], Path::new(&args[3]), &files, target) {
              Ok(problems) => return problems.iter().for_each(|p| eprintln!("{p}")),
              Err(message) => { eprintln!("{message}"); std::process::exit(1) }
          }
 --- a/src/emit.rs
 +++ b/src/emit.rs
-@@ -12,6 +12,10 @@
+@@ -11,6 +11,10 @@
+ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
  use std::fmt::Write;
  use std::rc::Rc;
- 
++
 +// Modified by rattle-lsp contributors: Android library targets are LP64.
 +#[derive(Clone, Copy, PartialEq)]
 +pub enum Target { Darwin, AndroidArm64, AndroidX64 }
-+
+ 
  /// How a type's values are held.
  #[derive(Clone, Copy, PartialEq, Debug)]
- pub enum Kind { Empty, Value(T), Bytes }
 @@ -61,6 +65,7 @@
      openers: RefCell<BTreeMap<Instance, (usize, String)>>,
      /// `internal` for a program in one module, and otherwise `hidden`.
@@ -83,6 +125,23 @@
  }
  
  pub const RUNTIME: &str = include_str!("runtime.c");
+@@ -101,14 +106,14 @@
+     }
+     found
+ }
+-fn defined_in(text: &str) -> Vec<String> {
++fn defined_in(text: &str) -> Vec<&str> {
+     let mut all = Vec::new();
+     for line in text.lines() {
+         let is_definition = line.starts_with("define ") || line.starts_with('@');
+         if !is_definition { continue; }
+         let rest = &line[line.find('@').unwrap()..];
+         let end = if rest[1..].starts_with('"') { 2 + rest[2..].find('"').unwrap() + 1 } else { rest.find(['(', ' ']).unwrap() };
+-        all.push(rest[..end].to_string());
++        all.push(&rest[..end]);
+     }
+     all
+ }
 @@ -151,6 +156,7 @@
      pub fn new(program: &'a Program<'a>, is_split: bool) -> Self {
          Unit {
@@ -104,20 +163,30 @@
          let mut statics_done = 0;
          loop {
              let next = self.pending.borrow_mut().pop();
-@@ -199,7 +209,12 @@
-             let mut wanted = BTreeSet::new();
-             for symbol in symbols_in(text) { if let Some(line) = declared.get(symbol) { wanted.insert((symbol.to_string(), line.clone())); } }
-             for symbol in defined_in(text) { wanted.retain(|w| w.0 != symbol); }
+@@ -196,11 +206,18 @@
+         let mut modules = functions;
+         if self.linkage == "internal" { modules[0].push_str(&data); } else { modules.insert(0, data); }
+         for text in &mut modules {
+-            let mut wanted = BTreeSet::new();
+-            for symbol in symbols_in(text) { if let Some(line) = declared.get(symbol) { wanted.insert((symbol.to_string(), line.clone())); } }
+-            for symbol in defined_in(text) { wanted.retain(|w| w.0 != symbol); }
 -            let mut head = String::from("target triple = \"arm64-apple-macosx14.4.0\"\n\n");
+-            for (_, line) in wanted { head += &line; head.push('\n'); }
++            // A definition cancels one declaration, not a scan over every
++            // cross-module use. Borrow lines until the module header is ready.
++            let mut wanted = BTreeMap::new();
++            for symbol in symbols_in(text) { if let Some(line) = declared.get(symbol) { wanted.insert(symbol, line); } }
++            for symbol in defined_in(text) { wanted.remove(symbol); }
 +            let triple = match self.target {
 +                Target::Darwin => "arm64-apple-macosx14.4.0",
 +                Target::AndroidArm64 => "aarch64-unknown-linux-android26",
 +                Target::AndroidX64 => "x86_64-unknown-linux-android26",
 +            };
 +            let mut head = format!("target triple = \"{triple}\"\n\n");
-             for (_, line) in wanted { head += &line; head.push('\n'); }
++            for line in wanted.values() { head += line; head.push('\n'); }
              text.insert_str(0, &(head + "\n"));
          }
+         modules
 --- a/src/body.rs
 +++ b/src/body.rs
 @@ -39,7 +39,9 @@

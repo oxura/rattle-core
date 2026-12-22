@@ -127,7 +127,7 @@ impl Runtime {
         self.pull = 0;
         Some(())
     }
-    fn apply(&mut self, h: &Host, result: u64, opening: bool) -> Option<()> {
+    fn render_reply(&mut self, h: &Host, result: u64, opening: bool) -> Option<()> {
         let flags = (result >> 32) as u32;
         if result == 0 || opening && flags != 0 { return None; }
         if flags & (1 << 25) == 0 {
@@ -159,11 +159,27 @@ impl Runtime {
             }
             if data != [0] { return None; }
         }
-        if self.persistent && flags & (1 << 26) != 0 { h.save(true, 0)?; }
+        Some(())
+    }
+    fn apply(&mut self, h: &Host, result: u64, opening: bool) -> Option<()> {
+        self.render_reply(h, result, opening)?;
+        let flags = (result >> 32) as u32;
+        if self.persistent && flags & (1 << 26) != 0 && h.save(true, 0).is_none() {
+            // STORE_FAILED can only return a full frame, never another
+            // save request. Don't start side effects after a failed commit.
+            self.render_reply(h, h.model(25, 0, 0), false)?;
+            self.top_mut().scroll = 0;
+            return Some(());
+        }
         if flags & (1 << 29) != 0 {
             let id = flags & 0x00ff_ffff;
-            let bytes = h.model(16, id, 0) as u32;
-            if bytes == 0 || unsafe { rattle_schedule(h, id, bytes - 1) } == 0 { return None; }
+            if id == 0 {
+                unsafe { rattle_schedule(h, 0, 0); }
+            } else {
+                let bytes = h.model(16, id, 0) as u32;
+                let kind = if flags & (1 << 27) != 0 { 1u32 << 31 } else { 0 };
+                if bytes == 0 || unsafe { rattle_schedule(h, id | kind, bytes - 1) } == 0 { return None; }
+            }
         }
         Some(())
     }
@@ -205,6 +221,7 @@ impl Runtime {
             self.apply(h, h.model(0, viewport, n), true)?;
             if self.viewport == 0 {
                 self.page.scroll = (self.initial >> 32) as i32;
+                if self.persistent && unsafe { rattle_snapshot(h, 3, 0, 0) } == 1 { h.save(true, 0)?; }
             }
             self.viewport = viewport;
         }

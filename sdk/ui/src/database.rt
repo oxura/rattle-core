@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One ordered table at the start of a model snapshot. The native SQLite
+//! store indexes the keys, not the application-specific bytes in each row.
+use crate::{Reader, Writer};
+
+const RECORDS: u32 = 0xdb01_0000;
+
+impl Writer<'_> {
+    /// Call first in store() and save(). Follow with `count` records in
+    /// ascending ID order, then any other application state. `last` is the
+    /// highest ID issued, including IDs of rows that have since been deleted.
+    pub fn records(&mut self, last: u32, count: usize) {
+        if count > u16::MAX as usize || count > last as usize { self.failed = true; return; }
+        self.word(last);
+        self.word(RECORDS | count as u32);
+    }
+
+    /// A positive primary key, a secondary key and a length-delimited value.
+    pub fn record(&mut self, id: u32, bucket: u32, write: impl FnOnce(&mut Writer)) {
+        if id == 0 { self.failed = true; return; }
+        self.word(id);
+        self.word(bucket);
+        let start = self.used;
+        self.append(&[0, 0]);
+        write(self);
+        if self.failed { return; }
+        let len = self.used - start - 2;
+        if len > u16::MAX as usize { self.failed = true; return; }
+        self.bytes[start..start + 2].copy_from_slice(&(len as u16).to_le_bytes());
+    }
+}
+
+impl<'a> Reader<'a> {
+    /// Return (last issued ID, row count). A missing tag consumes nothing,
+    /// allowing an application to import its own older snapshot format.
+    pub fn records(&mut self) -> Option<(u32, usize)> {
+        let mut input = Reader { rest: self.rest };
+        let last = input.word()?;
+        let header = input.word()?;
+        let count = header & 0xffff;
+        if header & 0xffff_0000 != RECORDS || count > last || count as usize > input.rest.len() / 10 {
+            return None;
+        }
+        self.rest = input.rest;
+        Some((last, count as usize))
+    }
+
+    /// The decoder must consume exactly this row. It cannot read into the
+    /// next row or the application state that follows the table.
+    pub fn record<T>(&mut self, read: impl FnOnce(u32, u32, &mut Reader<'a>) -> Option<T>) -> Option<T> {
+        let id = self.word()?;
+        let bucket = self.word()?;
+        let len = u16::from_le_bytes([self.byte()?, self.byte()?]) as usize;
+        if id == 0 || len > self.rest.len() { return None; }
+        let (bytes, rest) = self.rest.split_at(len);
+        let mut row = Reader { rest: bytes };
+        let value = read(id, bucket, &mut row)?;
+        if !row.rest.is_empty() { return None; }
+        self.rest = rest;
+        Some(value)
+    }
+}

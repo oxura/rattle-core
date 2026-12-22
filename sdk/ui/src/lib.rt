@@ -3,6 +3,9 @@
 #![dialect(Rust)]
 
 mod state;
+mod database;
+pub mod http;
+pub mod json;
 mod screen;
 mod gesture;
 mod navigation;
@@ -12,7 +15,7 @@ pub mod motion;
 pub mod host;
 
 pub use state::{Preferences, Reader, Text, Writer};
-pub use screen::Screen;
+pub use screen::{Screen, Signal};
 pub use gesture::{Direction, Gesture, GesturePhase, Gestures};
 pub use navigation::{Changes, Navigator};
 pub use text_list::TextList;
@@ -55,6 +58,9 @@ pub trait Application: Drop {
     /// Borrow one label from the current view's fixed-height text list.
     fn list_row(&self, _index: usize) -> Option<&str> { None }
     fn store(&self, out: &mut Writer) { self.save(out); }
+    /// NativeActivity: return true to keep the unsaved model and render
+    /// a recovery UI. Otherwise stop rather than silently losing writes.
+    fn store_failed(&mut self) -> bool { false }
 }
 
 pub enum Event<'a, M: Copy> {
@@ -69,27 +75,39 @@ pub enum Event<'a, M: Copy> {
 /// Only invalidate the body if the header and its bindings are still valid.
 pub struct Reply {
     pub(crate) flags: u32,
+    pub(crate) dirty: u32,
 }
 
 impl Reply {
-    pub const RENDER: Self = Self { flags: 0 };
-    pub const BODY: Self = Self { flags: 1 << 24 };
-    pub const QUIET: Self = Self { flags: 1 << 25 };
+    pub const RENDER: Self = Self { flags: 0, dirty: 0 };
+    pub const BODY: Self = Self { flags: 1 << 24, dirty: 0 };
+    pub const QUIET: Self = Self { flags: 1 << 25, dirty: 0 };
     /// Rebuild the changed scene control and its dependents, preserving other rows and bindings.
-    pub const PATCH: Self = Self { flags: 1 << 28 };
+    pub const PATCH: Self = Self { flags: 1 << 28, dirty: 0 };
 
-    pub fn save(self) -> Self { Self { flags: self.flags | (1 << 26) } }
+    pub fn save(mut self) -> Self { self.flags |= 1 << 26; self }
     /// On GesturePhase::Release, request decelerating Glide samples until
     /// rest or interruption. Reduced motion and slow releases skip the glide.
-    pub fn inertia(self) -> Self { Self { flags: self.flags | (1 << 30) } }
+    pub fn inertia(mut self) -> Self { self.flags |= 1 << 30; self }
     /// Start a native background job. A newer request supersedes the old result.
     pub fn run(self, id: u32) -> Self {
         assert!(id > 0 && id <= 0x00ff_ffff && self.flags & 0x00ff_ffff == 0);
-        Self { flags: self.flags | (1 << 29) | id }
+        Self { flags: self.flags | (1 << 29) | id, dirty: self.dirty }
+    }
+    /// NativeActivity: serialize the request in Application::request. A
+    /// response is delivered to completed only while this job is current.
+    pub fn http(self, id: u32) -> Self {
+        let job = self.run(id);
+        Self { flags: job.flags | (1 << 27), dirty: job.dirty }
+    }
+    /// Invalidate pending work, including any in-flight HTTP response.
+    pub fn cancel_job(self) -> Self {
+        assert!(self.flags & 0x20ff_ffff == 0);
+        Self { flags: self.flags | (1 << 29), dirty: self.dirty }
     }
     pub fn clear(self, key: u32) -> Self {
         assert!(key > 0 && key <= 0x00ff_ffff && self.flags & (1 << 29) == 0);
-        Self { flags: (self.flags & 0xff00_0000) | key }
+        Self { flags: (self.flags & 0xff00_0000) | key, dirty: self.dirty }
     }
 }
 

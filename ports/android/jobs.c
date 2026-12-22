@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // One running request and one replaceable pending request per Activity.
-// No session, JNI reference or window is passed to the worker.
+// No session, activity, local JNI reference or window is passed to the worker.
 #include "activity.h"
 #include "jobs.h"
+#include "http.h"
 #ifdef RATTLE_HOT
 #include "reload.h"
 #endif
@@ -13,22 +14,54 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
-enum { CAP = 32768, WORK = 17 };
+enum { WORK = 17 };
 
 struct jobs {
     pthread_mutex_t lock;
     pthread_cond_t work;
     pthread_t thread;
     int ready;
-    bool stop, running;
+    bool stop;
+#ifdef RATTLE_HTTP
+    struct http_job http;
+#endif
 #ifdef RATTLE_HOT
     model_fn entry;
 #endif
     uint64_t generation;
-    uint32_t pending, size, completed, length;
+    uint32_t running, pending, size, completed, length;
     uint8_t *queued;
-    _Alignas(16) uint8_t scratch[2 * CAP];
+    _Alignas(16) uint8_t scratch[2 * JOB_CAP];
 };
+
+static void dispose(struct jobs *q) {
+    pthread_cond_destroy(&q->work);
+    pthread_mutex_destroy(&q->lock);
+    close(q->ready);
+#ifdef RATTLE_HTTP
+    free(q->http.files);
+#endif
+    free(q->queued);
+    free(q);
+}
+
+static void complete(struct jobs *q, uint32_t n) {
+    q->completed = q->running & ~HTTP_JOB;
+    q->length = n;
+    if (TEMP_FAILURE_RETRY(eventfd_write(q->ready, 1)) < 0 && errno != EAGAIN)
+        ERROR("Cannot notify Android about a completed task");
+}
+
+#ifdef RATTLE_HTTP
+// Called under the queue lock. Do not wait for DNS or a blocked Java call
+// before delivering a timeout. The worker still owns the rest of scratch.
+void jobs_timeout(struct jobs *q) {
+    q->http.cancelled = true;
+    ++q->generation;
+    q->scratch[JOB_CAP] = HTTP_TIMEOUT;
+    complete(q, 1);
+}
+#endif
 
 static void *worker(void *arg) {
     struct jobs *q = arg;
@@ -43,21 +76,38 @@ static void *worker(void *arg) {
             free(q->queued);
             q->queued = NULL;
         }
-        q->running = true;
+        q->running = id;
+#ifdef RATTLE_HTTP
+        if (id & HTTP_JOB) q->http.cancelled = false;
+#endif
 #ifdef RATTLE_HOT
         model_fn entry = q->entry;
 #else
         uint64_t (*entry)(uint8_t *, uint64_t, uint32_t, uint32_t) = rattle_entry;
 #endif
         pthread_mutex_unlock(&q->lock);
-        uint64_t result = entry(q->scratch, WORK, id, n);
+        uint32_t length;
+        if (id & HTTP_JOB) {
+#ifdef RATTLE_HTTP
+            length = http_run(&q->http, q->scratch, n);
+#else
+            q->scratch[JOB_CAP] = HTTP_DISABLED;
+            length = 1;
+#endif
+        } else {
+            uint64_t result = entry(q->scratch, WORK, id, n);
+            length = result && result <= JOB_CAP + 1 ? (uint32_t)result - 1 : UINT32_MAX;
+        }
         pthread_mutex_lock(&q->lock);
-        q->running = false;
-        if (current != q->generation || q->stop) continue;
-        q->completed = id;
-        q->length = result && result <= CAP + 1 ? (uint32_t)result - 1 : UINT32_MAX;
-        if (TEMP_FAILURE_RETRY(eventfd_write(q->ready, 1)) < 0 && errno != EAGAIN)
-            ERROR("Cannot notify Android about a completed task");
+#ifdef RATTLE_HTTP
+        if (q->stop && (id & HTTP_JOB)) {
+            pthread_mutex_unlock(&q->lock);
+            dispose(q);
+            return NULL;
+        }
+#endif
+        if (current == q->generation && !q->stop) complete(q, length);
+        q->running = 0;
     }
     pthread_mutex_unlock(&q->lock);
     return NULL;
@@ -72,7 +122,7 @@ static int deliver(int fd, int events, void *opaque) {
     pthread_mutex_lock(&q->lock);
     uint32_t id = q->completed, n = q->length;
     q->completed = 0;
-    if (id && n <= CAP) memcpy(h->model, q->scratch + CAP, n);
+    if (id && n <= JOB_CAP) memcpy(h->model, q->scratch + JOB_CAP, n);
     pthread_mutex_unlock(&q->lock);
     if (id) job_result(h, id, n);
     return 1;
@@ -84,7 +134,18 @@ static struct jobs *open_jobs(struct host *h) {
     q->ready = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (q->ready < 0) goto failed;
     if (pthread_mutex_init(&q->lock, NULL)) goto close_fd;
+#ifdef RATTLE_HTTP
+    pthread_condattr_t attr;
+    if (pthread_condattr_init(&attr)) goto mutex;
+    int error = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) || pthread_cond_init(&q->work, &attr);
+    pthread_condattr_destroy(&attr);
+    if (error) goto mutex;
+    q->http.queue = q;
+    q->http.lock = &q->lock;
+    q->http.wake = &q->work;
+#else
     if (pthread_cond_init(&q->work, NULL)) goto mutex;
+#endif
     ALooper *looper = ALooper_forThread();
     if (ALooper_addFd(looper, q->ready, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, deliver, h) != 1) goto cond;
     if (!pthread_create(&q->thread, NULL, worker, q)) return q;
@@ -103,7 +164,7 @@ failed:
 // Zero invalidates pending work when the owning page is replaced. A stale
 // eventfd wakeup is harmless: it cannot claim an old result after this lock.
 uint32_t rattle_schedule(struct host *h, uint32_t id, uint32_t n) {
-    if (n > CAP) return 0;
+    if (n > JOB_CAP || id == HTTP_JOB) return 0;
     if (!h->jobs && !id) return 1;
     if (!h->jobs) h->jobs = open_jobs(h);
     struct jobs *q = h->jobs;
@@ -112,24 +173,33 @@ uint32_t rattle_schedule(struct host *h, uint32_t id, uint32_t n) {
     // WORK owns scratch only while the lock is released. The common idle
     // case needs a single copy and no 32 KiB permanent pending buffer.
     if (id && n && q->running && !q->queued) {
-        q->queued = malloc(CAP);
+        q->queued = malloc(JOB_CAP);
         if (!q->queued) { pthread_mutex_unlock(&q->lock); return 0; }
     }
     if (!id || !q->running) {
         free(q->queued);
         q->queued = NULL;
     }
+#ifdef RATTLE_HTTP
+    if (q->running & HTTP_JOB) q->http.cancelled = true;
+    // Publish these once, before the first HTTP request. Even a failed
+    // path allocation must not race the worker with a later assignment.
+    if ((id & HTTP_JOB) && !q->http.vm) {
+        q->http.vm = h->app->activity->vm;
+        q->http.files = strdup(h->app->activity->internalDataPath);
+    }
+#endif
     ++q->generation;
     q->completed = 0;
     q->pending = id;
     q->size = n;
     if (id) {
 #ifdef RATTLE_HOT
-        q->entry = reload_entry(h);
+        q->entry = (id & HTTP_JOB) ? NULL : reload_entry(h);
 #endif
         if (n) memcpy(q->running ? q->queued : q->scratch, h->model, n);
-        pthread_cond_signal(&q->work);
     }
+    if (id || (q->running & HTTP_JOB)) pthread_cond_signal(&q->work);
     pthread_mutex_unlock(&q->lock);
     return 1;
 }
@@ -152,13 +222,20 @@ void jobs_close(struct host *h) {
     ALooper_removeFd(ALooper_forThread(), q->ready);
     pthread_mutex_lock(&q->lock);
     q->stop = true;
+    h->jobs = NULL;
     pthread_cond_signal(&q->work);
+#ifdef RATTLE_HTTP
+    // Android waits for this looper on destruction. A resolver or Java I/O
+    // call may outlive cancellation. Only the HTTP path is self-contained:
+    // it owns a copy of the files path and never executes a hot module.
+    if (q->running & HTTP_JOB) {
+        q->http.cancelled = true;
+        pthread_detach(q->thread);
+        pthread_mutex_unlock(&q->lock);
+        return;
+    }
+#endif
     pthread_mutex_unlock(&q->lock);
     pthread_join(q->thread, NULL);
-    pthread_cond_destroy(&q->work);
-    pthread_mutex_destroy(&q->lock);
-    close(q->ready);
-    free(q->queued);
-    free(q);
-    h->jobs = NULL;
+    dispose(q);
 }
