@@ -160,7 +160,7 @@ static int complete(struct host *h, unsigned op, int status, bool leading) {
         ANativeActivity_finish(h->app->activity);
     } else {
         h->dirty |= (status & REDRAW) != 0;
-        if (!h->pending && (h->dirty || leading || op == FRAME)) {
+        if (!h->pending && (h->dirty || leading)) {
             h->pending = true;
 #if __ANDROID_API__ >= 29
             AChoreographer_postFrameCallback64(h->clock, frame, h);
@@ -177,10 +177,14 @@ static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
     // Even after finish(), release EGL before the framework takes the window back.
     if (h->failed && op != TERM) return 0;
     int status = (int)rattle_entry((uint8_t *)h, op, a, b);
-    // A move after idle should not pay an extra vsync. Keep a one-tick
-    // gate afterwards so bursts coalesce and the looper can service input.
-    bool leading = op == MOVE && (status & REDRAW) && !h->pending;
-    if (leading) status = (int)rattle_entry((uint8_t *)h, FRAME, 0, 0);
+    // Complete a tap or key immediately, including a DOWN/UP pair that
+    // arrived before its first tick. Keep continuous moves gated to vsync.
+    bool leading = (status & REDRAW) &&
+                   ((op == MOVE && !h->pending) || op == UP || op == KEY);
+    if (leading) {
+        h->dirty = false;
+        status = (int)rattle_entry((uint8_t *)h, FRAME, 0, 0);
+    }
     return complete(h, op, status, leading);
 }
 

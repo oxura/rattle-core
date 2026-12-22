@@ -231,19 +231,28 @@ def measure(component):
         raise RuntimeError(f'{pkg}: no slider response before release')
     if native:
         slider(high=True)
-        shell(f'input tap {reset_x} {reset_y}')
-        controls()
-        slider()
     else:
         if not any(re.fullmatch(r'7\d%', s) for s in controls()):
             raise RuntimeError(f'{pkg}: unexpected slider value')
-        if '25%' not in tap(nodes, 'Reset'):
-            raise RuntimeError(f'{pkg}: reset failed')
+        left, top, right, bottom = nodes['Reset']
+        reset_x, reset_y = (left + right) // 2, (top + bottom) // 2
+    reset = int(shell('CLASSPATH=/data/local/tmp/pulse.jar app_process /system/bin Pulse '
+                      f'tap {reset_x} {reset_y}'))
+    result = controls()
+    if native:
+        slider()
+    elif '25%' not in result:
+        raise RuntimeError(f'{pkg}: reset failed')
+    refresh, after = timings(layer)
+    response = next((t for t in after if t >= reset), None)
+    if response is None or refresh != period:
+        raise RuntimeError(f'{pkg}: no comparable Reset presentation')
     if args.power:
         print(json.dumps({'activity': component, 'power': sweep(component, down, move_to, y)}), flush=True)
     return dict(period_ns=period, activity_ms=int(re.search(r'TotalTime: (\d+)', out)[1]),
                 first_surface_ms=round(initial[0] / 1e6 - start * 1000), pss_kib=pss,
-                move_present_ms=round((frames[0] - move) / 1e6, 2))
+                move_present_ms=round((frames[0] - move) / 1e6, 2),
+                reset_present_ms=round((response - reset) / 1e6, 2))
 
 
 if __name__ == '__main__':

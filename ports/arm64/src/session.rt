@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from compiler/cli/src/steps.rt and compiler/cli/rattle/src/bodies.rt.
 //! One sandbox per watch command. The SDK inputs are immutable for its lifetime;
-//! only the standalone source and the generated entry bodies can be replaced.
+//! only the application source tree and the generated entry bodies can change.
 use cli::arguments::Arguments;
 use cli::{disk, exports, header::Kind, messages, render, steps};
 use codegen::Unit;
@@ -44,12 +44,19 @@ fn open(args: &Arguments) -> Result<(Session, Versions), String> {
 }
 
 fn compile(session: &mut Session, args: &Arguments, mut versions: Versions, pool: &Pool) -> Result<(), String> {
-    let root = "/standalone.rt";
-    if !session.has_every_file() || session.modules().len() != 1
-        || session.read_again(&Disk, root, 0) == Change::Structure {
-        session.load(&Disk, root, pool).and_then(|()| session.load_asked(&Disk, root, pool))
-            .map_err(|(path, error)| messages::load_error(&path, &error))?;
+    let root = "/app/main.rt";
+    // A new sibling can change resolution even if the module itself did
+    // not change. Ask the driver's resolver before reusing the old graph.
+    let mut reload = !session.has_every_file() || session.modules().is_empty();
+    for position in 0..session.modules().len() {
+        if reload { break; }
+        reload = !session.is_in_place(&Disk, position)
+            || session.read_again(&Disk, root, position) == Change::Structure;
     }
+    if reload {
+        session.load(&Disk, root, pool).map_err(|(path, error)| messages::load_error(&path, &error))?;
+    }
+    session.load_asked(&Disk, root, pool).map_err(|(path, error)| messages::load_error(&path, &error))?;
     session.take_news();
     let result = session.bodies_and_interfaces(pool);
     steps::check_layouts(args, session)?;
@@ -82,24 +89,26 @@ impl Link {
         self.versions.push(version);
         Ok(())
     }
-    fn build(&mut self, libraries: &[String], limits: CompilationConfig, llvm: bool) -> Result<(), String> {
+    fn build(&mut self, libraries: &[String], limits: CompilationConfig, command: u8) -> Result<(), String> {
         for path in &libraries[self.units.len()..] { self.append(path, limits)?; }
-        let result = self.emit(limits, llvm);
+        let result = self.emit(limits, command);
         self.units.truncate(libraries.len());
         self.versions.truncate(libraries.len());
         result
     }
-    fn emit(&mut self, limits: CompilationConfig, llvm: bool) -> Result<(), String> {
+    fn emit(&mut self, limits: CompilationConfig, command: u8) -> Result<(), String> {
         self.append("app.rtb", limits)?;
         self.append("android_entry.rtb", limits)?;
         steps::check_versions(&self.versions)?;
         steps::check_ids(&self.units, "android_entry")?;
-        if llvm {
+        if command == b'I' {
             let imports = arm64_macos::scalar::link(&self.units, "android_entry", limits, true)?;
             return disk::write("program", imports.as_bytes());
         }
-        let (program, cache, stats) = arm64_macos::scalar::incremental(&self.units, "android_entry", limits, &self.previous)?;
-        disk::write("program", program.as_bytes())?;
+        let symbol = if command == b'H' { "rattle_startup" } else { "rattle_model" };
+        let (program, cache, stats) = arm64_macos::scalar::object(
+            &self.units, "android_entry", limits, symbol, Some(&self.previous))?;
+        disk::write("program", &program)?;
         disk::write("codegen.stats", stats.as_bytes())?;
         self.previous = cache;
         Ok(())
@@ -109,7 +118,7 @@ impl Link {
 pub fn serve(words: &[String]) -> Result<(), String> {
     let at = words.iter().position(|s| s == "bodies").ok_or_else(|| String::from("missing frontend arguments"))?;
     let args = Arguments::parse(&words[at..])?;
-    if args.crate_name != "app" || args.inputs.as_slice() != ["/standalone.rt"] {
+    if args.crate_name != "app" || args.inputs.as_slice() != ["/app/main.rt"] {
         return Err(String::from("expected a standalone Android application"));
     }
     let pool = Pool::new(args.threads.unwrap_or(1));
@@ -124,7 +133,7 @@ pub fn serve(words: &[String]) -> Result<(), String> {
                 checked = result.is_ok();
                 result
             }
-            b'L' | b'I' if checked => linker.build(&words[..at], args.limits, command[0] == b'I'),
+            b'L' | b'I' | b'H' if checked => linker.build(&words[..at], args.limits, command[0]),
             _ => return Err(String::from("invalid compiler session request")),
         };
         let answer = match result {

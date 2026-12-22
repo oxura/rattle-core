@@ -104,6 +104,11 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
     source.write_bytes(before)
     debug = folder / 'build/my-app-arm64-v8a-debug.apk'
     initial = debug.read_bytes()
+    # The root stays unchanged across edits to a nested, imported constant.
+    child = folder / 'goals' / 'limits.rt'
+    child.parent.mkdir()
+    child.write_text('pub const GOAL: u32 = 45;\n')
+    (folder / 'goals.rt').write_text('pub mod limits;\n')
     with subprocess.Popen([apk.ROOT / 'rattle', 'build', 'apk', '--watch'], cwd=folder,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as watcher:
         def rebuilt():
@@ -136,12 +141,45 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
             rebuilt()
             if label_edit == debug.read_bytes():
                 raise AssertionError('the resident compiler missed a changed constant')
+            source.write_bytes(before.replace(b'const GOAL: u32 = 30;', b'mod goals;\nuse goals::limits::GOAL;'))
+            attached = rebuilt()
+            if b'rattle: ' in attached:
+                raise AssertionError(('failed to attach a module tree', attached))
+            nested = debug.read_bytes()
+            child.unlink()
+            missing = rebuilt()
+            if b'limits.rt' not in missing or nested != debug.read_bytes():
+                raise AssertionError(('deleted module returned a stale program', missing))
+            child.write_text('pub const GOAL: u32 = false;\n')
+            broken = rebuilt()
+            if b'bool' not in broken or nested != debug.read_bytes():
+                raise AssertionError(('error in a child was lost', broken))
+            temp.write_text('pub const GOAL: u32 = 60;\n')
+            temp.replace(child)
+            if b'rattle: ' in rebuilt() or nested == debug.read_bytes():
+                raise AssertionError('an atomic edit to a child did not update main')
+            valid = debug.read_bytes()
+            rival = child.with_suffix('.rs')
+            rival.write_text('pub const GOAL: u32 = 70;\n')
+            conflict = rebuilt()
+            if b'rattle: ' not in conflict or valid != debug.read_bytes():
+                raise AssertionError(('ambiguous module resolution', conflict))
+            rival.unlink()
+            if b'rattle: ' in rebuilt() or valid != debug.read_bytes():
+                raise AssertionError('module resolution did not recover')
         finally:
             watcher.send_signal(signal.SIGINT)
     incremental_debug = debug.read_bytes()
     cli('build', 'apk', '--no-cache')
     if incremental_debug != debug.read_bytes():
         raise AssertionError('clean and incremental debug APKs differ')
+    cli(*release, '--no-cache')
+    external = folder.parent / 'outside.rt'
+    external.write_text('pub const GOAL: u32 = 10;\n')
+    child.unlink()
+    child.symlink_to(external)
+    cli('build', 'apk', reject='regular source file')
+    child.unlink()
     source.write_bytes(before)
     cli(*release, '--keystore', apk.OUT / 'debug.p12', '--alias', 'debug', reject='debug keystore')
     key = folder.parent / 'release.p12'

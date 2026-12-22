@@ -12,11 +12,12 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+import app_files
 import incremental
 
 PORT = Path(__file__).resolve().parent
@@ -79,6 +80,9 @@ def llvm_object(tool, abi, graph, folder, imports, obj, optimize, session):
     mode = 'android-ir' if abi == ARM else 'android-x86_64-ir'
     dest = folder / ('app.ll' if optimize else 'ir')
     if not optimize:
+        # A shorter program may emit fewer modules than the previous edit.
+        if dest.exists():
+            shutil.rmtree(dest)
         dest.mkdir()
     result = subprocess.run(box + ['/translate', mode, graph[-1][0].name, dest.name, *bodies],
                             stderr=subprocess.PIPE, text=True, timeout=60)
@@ -115,14 +119,20 @@ def llvm_object(tool, abi, graph, folder, imports, obj, optimize, session):
 
 
 def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None, native_text=False, abi=ARM,
-           vulkan=False, cache=False, split=False, session=None, hot=None):
+           vulkan=False, cache=False, split=False, session=None, hot=None, app_tree=False):
     dev = arm64.dev
     # A low-level probe must always exercise both emitters, never a saved object.
     cached = cache and activity and not probe and not c_sources and project.is_file()
     variant = abi + apk_suffix(ARM, activity, llvm, native_text, vulkan)
     if hot:
         variant += '-hot'
-    objects_dir = OUT / 'objects' / variant if cached else None
+    if hot and hot.device:
+        # Updates have no reason to queue behind unrelated APK builds. All
+        # mutable inputs (including the entry crate cache) must be private.
+        cached = cached and session is not None
+        objects_dir = session.platform / 'updates' if cached else None
+    else:
+        objects_dir = OUT / 'objects' / variant if cached else None
     scripts = (Path(__file__), Path(incremental.__file__), Path(arm64.__file__))
     cache_files = incremental.Objects(objects_dir, scripts)
     ui = dev._label('//sdk/ui:ui')
@@ -130,7 +140,9 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
     if standalone:
         app = dev.Target('', 'app')
         units = list(arm64.sources(ROOT, str(ui), False, scalar=True))
-        units.append((app, '/standalone.rt', [dev.CORE, dev.STD, ui]))
+        if app_tree:
+            standalone = project.parent
+        units.append((app, '/app/main.rt' if app_tree else '/standalone.rt', [dev.CORE, dev.STD, ui]))
     else:
         app = dev.Target(project.relative_to(ROOT).as_posix(), 'app')
         units = list(arm64.sources(ROOT, str(app), False, scalar=True))
@@ -140,31 +152,33 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
     units.append((entry, '/src/ports/android/src/entry.rt', [dev.CORE, dev.STD, ui, app]))
     backend = 'vulkan' if vulkan else 'gpu'
     renderer = (gpu, f'/src/ports/android/src/{backend}.rt', [dev.CORE])
-    target = 'aarch64-scalar-opt' if optimize else 'aarch64-scalar'
+    target = 'aarch64-obj-opt' if optimize else 'aarch64-obj'
     cc = clang(abi)
     flags = ['-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden']
 
     def compile_units(graph, folder, source=None, backend=llvm, *, model_only=False):
-        # Always re-resolve the application. The SDK cache is restricted to
-        # the fixed graph surrounding the standalone source.
-        mode = 'aarch64-llvm-imports' if backend else ('aarch64-scalar' if model_only else target)
+        mode = target
+        if backend:
+            mode = 'aarch64-llvm-imports'
+        elif model_only:
+            mode = 'aarch64-startup' if hot else 'aarch64-model'
         # The two programs use different android_entry roots and must not
         # evict or race each other's frontend records.
         sdk_cache = None
         if cached:
             sdk_cache = incremental.Objects(objects_dir / graph[-1][0].name, scripts)
         compiler = session if model_only else None
+        if compiler:
+            folder = compiler.work
         command, bodies = arm64.prepare_link(ROOT, graph, mode, folder, source_file=source,
                                              sdk_cache=sdk_cache, session=compiler)
         paths = [dev.SDK / path.removeprefix('/sdk/') if path.startswith('/sdk/') else folder / path
                  for path in bodies]
-        tools = [arm64.OUT / 'arm64-link', cc, NDK / 'clang']
+        tools = [arm64.OUT / 'arm64-link']
         if backend:
-            tools.extend([backend, NDK / 'llvm-nm', NDK / 'llvm-objcopy'])
+            tools.extend([backend, cc, NDK / 'clang', NDK / 'llvm-nm', NDK / 'llvm-objcopy'])
             if model_only:
                 tools.append(NDK / 'ld.lld')
-        elif model_only:
-            tools.append(NDK / 'llvm-objcopy')
         obj = folder / ('model.o' if model_only else 'renderer.o' if split else 'app.o')
         flags = [abi, mode, graph[-1][0].name, obj.name, *bodies]
 
@@ -176,25 +190,27 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         with cache_files.compiling(obj, tools=tools, flags=flags, inputs=paths, fingerprint=fingerprint) as needed:
             if needed:
                 if compiler:
-                    compiler.link(folder, bool(backend))
+                    compiler.link(bool(backend), bool(hot))
                 else:
                     run(*command, *bodies)
                 program = folder / 'program'
                 if backend:
                     llvm_object(backend, abi, graph, folder, program, obj, not model_only, compiler)
+                    if model_only:
+                        entry_name = 'rattle_startup' if hot else 'rattle_model'
+                        run(NDK / 'llvm-objcopy', '--redefine-sym', f'rattle_entry={entry_name}', obj)
                 else:
-                    run(NDK / 'clang', '--target=aarch64-linux-android26', '-c',
-                        program.rename(folder / 'app.s'), '-o', obj)
-                if model_only:
-                    entry_name = 'rattle_startup' if hot else 'rattle_model'
-                    run(NDK / 'llvm-objcopy', '--redefine-sym', f'rattle_entry={entry_name}', obj)
+                    program.replace(obj)
         return obj
 
     def shared(name, *inputs):
         lib = work / name
         linker = clang(abi, 29) if native_text else cc
         graphics = ['-lvulkan'] if vulkan else ['-lGLESv3', '-lEGL']
-        run(NDK / 'clang', '--target=' + linker.name.removesuffix('-clang'), '-shared',
+        # For small split builds, starting LLD's worker pool costs more than
+        # the link itself. Leave larger (including native text) links alone.
+        scheduling = ['-Wl,--threads=1'] if split and not native_text else []
+        run(NDK / 'clang', '--target=' + linker.name.removesuffix('-clang'), '-shared', *scheduling,
             f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
             '-Wl,--build-id=sha1,--icf=safe,--pack-dyn-relocs=android', '-s', *flags, *inputs, '-Wl,--as-needed',
             *graphics, '-landroid', '-llog', '-o', lib)
@@ -478,16 +494,20 @@ def debug_session(cache, *, watch=False):
     OUT.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=OUT) as folder, ExitStack() as session:
         def start():
-            classes = incremental.Objects(OUT / 'objects' if cache else None, [Path(__file__)])
-            with classes.compiling(Path(folder) / 'DebugSigner.class', tools=[Path(javac), jar],
-                                   flags=['17'], inputs=[source]) as needed:
-                if needed:
-                    run(javac, '-J-XX:TieredStopAtLevel=1', '-proc:none', '--release', '17',
-                        '-cp', jar, '-d', folder, source)
+            # The portable SDK ships the host tool, not a per-project class.
+            classpath = str(PORT)
+            if not (PORT / 'DebugSigner.class').is_file():
+                classpath = folder
+                classes = incremental.Objects(OUT / 'objects' if cache else None, [Path(__file__)])
+                with classes.compiling(Path(folder) / 'DebugSigner.class', tools=[Path(javac), jar],
+                                       flags=['17'], inputs=[source]) as needed:
+                    if needed:
+                        run(javac, '-J-XX:TieredStopAtLevel=1', '-proc:none', '--release', '17',
+                            '-cp', jar, '-d', folder, source)
             # C1 shortens a single invocation, but leaves signature checks
             # several times slower when the same process signs many APKs.
             vm = [] if watch else ['-XX:TieredStopAtLevel=1']
-            command = ['java', *vm, '-cp', os.pathsep.join((folder, str(jar))),
+            command = ['java', *vm, '-cp', os.pathsep.join((classpath, str(jar))),
                        'DebugSigner', OUT / 'debug.p12']
             return session.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
 
@@ -503,6 +523,17 @@ def debug_session(cache, *, watch=False):
         with ThreadPoolExecutor(max_workers=1) as starter:
             ready = starter.submit(start)
             yield sign
+
+
+def create_debug_key():
+    # The SDK lock serializes first use. Generate beside the destination:
+    # the app may be on another filesystem and must never see a private key.
+    with TemporaryDirectory(dir=OUT) as tmp:
+        key = Path(tmp) / 'debug.p12'
+        run('keytool', '-genkeypair', '-keystore', key, '-storetype', 'PKCS12',
+            '-alias', 'debug', '-storepass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
+            '-dname', 'CN=Rattle local debug', '-validity', '3650')
+        key.replace(OUT / key.name)
 
 
 def package(work, libs, name, package_id, *, activity=False, llvm=False, native_text=False, abi=ARM,
@@ -530,11 +561,6 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
     if not release:
         # Always use the SDK's disposable identity, never a project-supplied key.
         key = OUT / 'debug.p12'
-        if not key.exists():
-            run('keytool', '-genkeypair', '-keystore', work / key.name, '-storetype', 'PKCS12',
-                '-alias', 'debug', '-storepass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
-                '-dname', 'CN=Rattle local debug', '-validity', '3650')
-            (work / key.name).replace(key)
         if debug_signer:
             debug_signer(work)
             aligned = work / 'signed.apk'
@@ -566,7 +592,7 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
     split = activity and not release and output is not None and not probe and not c_sources
     if hot and not split:
         raise ValueError('hot reload needs a standalone debug build')
-    for path in (ANDROID, TOOLS / 'aapt2', clang(abi), NDK / 'llvm-objcopy'):
+    for path in (ANDROID, TOOLS / 'aapt2', clang(abi), NDK / 'clang'):
         if not path.is_file():
             raise ValueError(f'missing {path}; check ANDROID_HOME and the Android SDK packages')
     if not (arm64.OUT / 'arm64-link').is_file():
@@ -580,23 +606,30 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
     OUT.mkdir(parents=True, exist_ok=True)
     # Stage beside the destination: publish by rename even for projects on another filesystem.
     dest = output.parent if output else OUT
-    with (OUT / '.lock').open('a') as lock, TemporaryDirectory(dir=dest) as folder:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    guard = nullcontext() if updating else (OUT / '.lock').open('a')
+    with guard as lock, TemporaryDirectory(dir=dest) as folder:
+        if lock is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         stage = Path(folder)
-        # A save between the interface and bodies passes must not mix two
-        # versions. Both compiler invocations see this one standalone file.
-        if project.is_file() and output is not None:
-            project = Path(shutil.copyfile(project, stage / 'input.rt'))
-        # aapt2 and shader compilation have no dependency on the model.
-        with ThreadPoolExecutor(max_workers=1) as worker:
+        # All passes see the same read-only tree, even on editor renames.
+        app_tree = output is not None
+        if app_tree:
+            sources = session.sources if session else app_files.Sources(stage / 'app')
+            project = sources.capture(project.parent)
+        # Neither resources nor first-use key generation depend on the model.
+        with ThreadPoolExecutor(max_workers=2) as worker:
+            key = None
             if not updating:
+                if not release and not (OUT / 'debug.p12').exists():
+                    key = worker.submit(create_debug_key)
                 resources = worker.submit(resources_apk, stage, name, package_id, activity, native_text, vulkan,
                                           version, cache and activity, bool(hot))
             libs = native(stage, project, probe, optimize, c_sources, activity=activity, llvm=llvm,
                           native_text=native_text, abi=abi, vulkan=vulkan, cache=cache, split=split,
-                          session=session, hot=hot)
+                          session=session, hot=hot, app_tree=app_tree)
+            if key:
+                key.result()
         if updating:
-            fcntl.flock(lock, fcntl.LOCK_UN)
             hot.send(libs[0])
             return
         package(stage, libs, name, package_id, activity=activity, llvm=bool(llvm), native_text=native_text,

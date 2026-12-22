@@ -68,7 +68,11 @@ cd my-app
 rattle run android
 ```
 
-`new` creates a directory, never overwriting an existing one. Edit `main.rt` to change the [reading log](../examples/reading.rt). The builder supplies `core`, `std` and `ui` to this single Rattle file. Use the [lower-level APK builder](platforms.md#android-apps-experimental) for multi-crate targets, C extensions or the mixed widget host.
+`new` creates a directory, never overwriting an existing one. `main.rt` is the root of the `app` library with `core`, `std` and `ui`. Use the [lower-level APK builder](platforms.md#android-apps-experimental) for multi-crate targets, C extensions or the mixed widget host.
+
+To split the [reading log](../examples/reading.rt) into modules, replace `const GOAL: u32 = 30;` in `main.rt` with `mod goals;` and `use goals::limits::GOAL;`. Add `pub mod limits;` to `goals.rt` and `pub const GOAL: u32 = 30;` to `goals/limits.rt`. Changes to the nested constant now reach the app without touching `main.rt`.
+
+The builder takes a private snapshot of regular `.rt` and `.rs` files under the project root. It skips hidden directories and the top-level `build/`, does not traverse directory symlinks and rejects symlinked source files. The compiler, not a scanner of `mod` statements, resolves the crate. Files of other types are not available to source includes. Package images separately with `--images`.
 
 From your app directory, use the checkout's `lsp/dev.py diagnostics --workspace .` (with the full path to the script) or configure your editor to start it with `--stdio --workspace /path/to/my-app`. The [project loader](architecture.md#project-selection) recognizes the app as a library with UI dependencies. This checks Rattle source, not Android packaging, the device or a formal proof. The standalone language server archive does not include the UI SDK.
 
@@ -97,7 +101,7 @@ The builder verifies signed APKs, checks 16 KiB alignment and prints a SHA-256 d
 
 ### Rebuilding an app
 
-Run `rattle build apk --watch` for a signed debug APK after each save, or `rattle run android --watch` to install and relaunch it as well. Save `main.rt`, `rattle.toml` or a file in the `--images` directory. A compilation error leaves the last good APK in place. Stop with Ctrl-C. Restart the command after changing the SDK, toolchain or external inputs. Watch uses Linux inotify, not a polling loop or a background service.
+Run `rattle build apk --watch` for a signed debug APK after each save, or `rattle run android --watch` to install and relaunch it as well. Save a source file in the project tree, `rattle.toml` or a file in the `--images` directory. A compilation error leaves the last good APK in place. Stop with Ctrl-C. Restart the command after changing the SDK, toolchain or external inputs. Watch uses Linux inotify, not a polling loop or a background service.
 
 `--watch` replaces the APK and starts a new process when installing. Only state your app persists survives. A foreground JDK 17+ helper uses Android Build Tools' `apksig` to sign and verify debug APKs. It reads the local debug key, never the release key. It runs on the build machine, not in the app. Release signing still uses `apksigner` directly.
 
@@ -113,7 +117,7 @@ From a source checkout, rebuild the cross tools once with `./ports/arm64/setup.s
 rattle run android --hot
 ```
 
-This installs a **separate, debuggable** `<package>.debug.hot` APK. Keep the app in the foreground, change the view or an event handler in `main.rt` and save. The builder sends a native model library over authorized ADB using `run-as`, not a new APK. A successful update replaces the model in the same process; the renderer and GPU resources stay alive. The terminal reports acceptance by the app, not presentation of a frame. Ctrl-C ends the build session. The update is in memory: a new process loads the model from the installed APK. Restart the command after a device or process restart, or to change the manifest, assets, toolchain or SDK.
+This installs a **separate, debuggable** `<package>.debug.hot` APK. Keep the app in the foreground, change the view or an event handler in any application module and save. The builder sends a native model library over authorized ADB using `run-as`, not a new APK. A successful update replaces the model in the same process; the renderer and GPU resources stay alive. The terminal reports acceptance by the app, not presentation of a frame. Ctrl-C ends the build session. The update is in memory: a new process loads the model from the installed APK. Restart the command after a device or process restart, or to change the manifest, assets, toolchain or SDK.
 
 The old model calls `Application::save`; the replacement must accept the same `VERSION` and consume the entire snapshot in `restore`. Save everything you want to keep. In-memory layout may change; pointers and queued jobs do not migrate. A compiler error, incompatible snapshot or rejected initial view leaves the old model active. The app can reject a reload during input, background work or an inactive window. Finish the interaction and save again. A lost ADB acknowledgement means the outcome is unknown.
 
@@ -123,7 +127,7 @@ Both `--watch` and `--hot` keep an incremental compiler session and native platf
 
 ### Move the Android SDK to another machine
 
-After the [source setup](#build-from-source) and `./ports/arm64/setup.sh`, run the following in a trusted checkout. Packaging does not fetch dependencies or rebuild the compiler. It uses the local bootstrap notices or the pinned SDK archive already downloaded by setup.
+After the [source setup](#build-from-source) and `./ports/arm64/setup.sh`, run the following in a trusted checkout with JDK 17+ and Android Build Tools 36.0.0 installed. Packaging compiles the host-side debug signer once so the first project build does not have to run `javac`. It does not fetch dependencies or rebuild the compiler. It uses the local bootstrap notices or the pinned SDK archive already downloaded by setup.
 
 ```sh
 ./ports/android/package.sh

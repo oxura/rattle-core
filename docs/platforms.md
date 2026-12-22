@@ -96,7 +96,9 @@ The package ID is `org.oxura.rattle.<name>` using the directory basename without
 
 To write another app, copy `examples/counter.rt` to `demo.rt` and run `./ports/android/apk.py demo.rt`. Single files get `core`, `std` and `ui` automatically. For more dependencies use an `app` library in the checkout as in the [warehouse project](../examples/warehouse-android/BUILD.bazel). The low-level `apk.py` builder caches only the shared Android runtime DEX. For [incremental native builds](installation.md#rebuilding-an-app), use `rattle build apk` in a project created with `rattle new`.
 
-The APK builder runs the original compiler's MIR optimizer and checks that its rewrites match the input bodies before generating ARM64 code. This does not use the x86-only optimizing machine-code backend. Compare with `./ports/android/apk.py examples/tasks.rt --no-optimize` when investigating size or code generation; both commands replace the same output APK. Rebuild the cross-linker with `./ports/arm64/setup.sh` if coming from an older checkout.
+The direct Android backend writes relocatable AArch64 ELF objects from the emitter's machine words. It does not invoke an assembler for Rattle code. Watch mode reuses matching function bodies and rebinds their references to the current program. The NDK still compiles the C host and performs the final shared-library link. The standalone `aarch64-scalar` target remains available for assembly inspection.
+
+For optimized builds the APK builder runs the original compiler's MIR optimizer and checks its rewrites against the input bodies. This does not use the x86-only optimizing machine-code backend. Compare with `./ports/android/apk.py examples/tasks.rt --no-optimize` when investigating size or code generation; both commands replace the same output APK. Rebuild the cross-linker with `./ports/arm64/setup.sh` if coming from an older checkout.
 
 ### NativeActivity without application DEX
 
@@ -367,7 +369,7 @@ python3 "$bench/measure.py" "$ANDROID_SERIAL" --catalog --runs 3
 python3 "$bench/journey.py" "$ANDROID_SERIAL" --runs 3
 ```
 
-The runner rotates launch order, force-stops only these apps, checks slider and Reset results, and prints JSON samples and medians. `activity_ms` is `am start -W` TotalTime. `first_surface_ms` estimates time from a shell uptime sample to the first presented app buffer (10 ms clock granularity, includes launch overhead). PSS is a point-in-time sample after UI discovery. `move_present_ms` measures from a synthetic MOVE to the next SurfaceFlinger presentation of the app layer, not the first changed pixel or physical touch-to-photon latency.
+The runner rotates launch order, force-stops only these apps, checks slider and Reset results, and prints JSON samples and medians. `activity_ms` is `am start -W` TotalTime. `first_surface_ms` estimates time from a shell uptime sample to the first presented app buffer (10 ms clock granularity, includes launch overhead). PSS is a point-in-time sample after UI discovery. `move_present_ms` and `reset_present_ms` measure from a synthetic MOVE or Reset tap to the next SurfaceFlinger presentation of the app layer. This may be press feedback, not the first changed content pixel or physical touch-to-photon latency.
 
 The `rattle_abis` field reports the installed ABI selected by Android. The runner rejects mixed Rattle architectures. An x86-64 emulator can advertise an ARM bridge even when running a native x86-64 APK. Use `--abi x86_64 --llvm "$translator"` for **all** Rattle apps in that comparison. This avoids instruction translation, not virtualization or host GPU forwarding. Repeat on hardware before drawing conclusions about device performance.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env -S python3 -E -s -S -B
 # SPDX-License-Identifier: Apache-2.0
-"""Compare edited scalar links byte-for-byte with fresh, uncached assembly."""
+"""Compare edited ARM64 assembly and ELF objects byte-for-byte with clean links."""
 
 import argparse
 import subprocess
@@ -31,23 +31,23 @@ pub fn rattle_entry(_p: *mut u8, n: u64, a: u32, _b: u32) -> u64 {
 '''
 
 
-def exercise(work, linker):
+def exercise(work, linker, target):
     source = work / 'edit.rt'
     graph = [(dev.Target('', 'edit'), '/standalone.rt', [dev.CORE])]
     previous = work / 'previous.codegen'
 
     def link(text):
         source.write_text(text)
-        command, bodies = prepare_link(ROOT, graph, 'aarch64-scalar', work, source_file=source)
+        command, bodies = prepare_link(ROOT, graph, target, work, source_file=source)
         if linker:
             command[command.index('/link') - 1] = linker
         subprocess.run(command + bodies, check=True)
         program = work / 'program'
         clean = program.read_bytes()
         program.unlink()
-        command[command.index('aarch64-scalar')] = 'aarch64-scalar-incremental'
+        command[command.index(target)] = target + '-incremental'
         subprocess.run(command + bodies, check=True)
-        assert clean == program.read_bytes(), 'cached assembly diverged from a clean link'
+        assert clean == program.read_bytes(), f'cached {target} diverged from a clean link'
         (work / 'next.codegen').replace(previous)
         counts = dict(line.split() for line in (work / 'codegen.stats').read_text().splitlines())
         return clean, int(counts['reused']), int(counts['emitted'])
@@ -66,18 +66,24 @@ def exercise(work, linker):
     data = constant.replace('OFFSET: u64 = 11', 'OFFSET: u64 = 13')
     refreshed, hits, _ = link(data)
     assert refreshed != updated and hits
-    layout = data.replace('small: u8, wide: u64', 'wide: u64, small: u8')
+    # Keep the MIR call target, but redirect its C symbol. Cached calls
+    # must use a newly emitted adapter, not the previous symbol table.
+    alias = data.replace('fn second', '#[link_name = "replacement"] fn second')
+    redirected, hits, _ = link(alias)
+    assert redirected != refreshed and hits and b'replacement' in redirected
+    layout = alias.replace('small: u8, wide: u64', 'wide: u64, small: u8')
     reordered, hits, emitted = link(layout)
-    assert reordered != refreshed and hits == 0 and emitted
+    assert reordered != redirected and hits == 0 and emitted
     # An interrupted record is a cold start, not a source of partial code.
     previous.write_bytes(previous.read_bytes()[:-1])
     assert link(layout) == (reordered, 0, emitted)
-    print('ARM64 scalar: edited functions, generic calls, imports, constants, statics and layout match clean links')
+    print(f'{target}: edited functions, generic calls, imports, constants, statics and layout match clean links')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--linker', type=Path, help='private test build of arm64-link')
     args = parser.parse_args()
-    with TemporaryDirectory() as folder:
-        exercise(Path(folder), args.linker)
+    for target in ('aarch64-scalar', 'aarch64-obj'):
+        with TemporaryDirectory() as folder:
+            exercise(Path(folder), args.linker, target)

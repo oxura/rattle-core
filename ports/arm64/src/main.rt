@@ -53,67 +53,81 @@ fn optimized(crates: Vec<Bodies>, name: &str, limits: CompilationConfig) -> Resu
     apply::apply(&original, &[run], limits).map_err(|error| format!("incompatible MIR rewrite: {error:?}"))
 }
 
-// Use the regular object reader (including version, checksum and limit checks).
-// The two largest inputs, core and std, need not wait on each other.
-fn incremental(args: &[String], limits: CompilationConfig) -> Result<(), String> {
+// Use the regular object reader, including version, checksum and limit checks.
+fn load(args: &[String], limits: CompilationConfig, executable: bool, optimize: bool) -> Result<Vec<Unit>, String> {
     let mut versions = Vec::new();
     let mut units = Vec::new();
-    let pool = Pool::new(3);
-    for result in pool.map(&args[4..], |path: &String| -> Result<(link_versions::Versions, Unit), String> {
-        let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
-        Ok((version, unit(bodies)?))
-    }) {
-        let (version, items) = result?;
-        versions.push(version);
-        units.push(items);
+    let mut inputs = Vec::new();
+    if executable || optimize {
+        for path in &args[4..] {
+            let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
+            versions.push(version);
+            if executable && let Some(name) = bodies.foreign().first() {
+                return Err(format!("foreign function `{}` requires the scalar target", name.as_str()));
+            }
+            if optimize { inputs.push(bodies); } else { units.push(unit(bodies)?); }
+        }
+    } else {
+        // On clean as well as incremental links, decode core and std in
+        // parallel. The pool preserves the order used for cache keys.
+        let pool = Pool::new(3);
+        for result in pool.map(&args[4..], |path: &String| -> Result<(link_versions::Versions, Unit), String> {
+            let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
+            Ok((version, unit(bodies)?))
+        }) {
+            let (version, items) = result?;
+            versions.push(version);
+            units.push(items);
+        }
     }
     steps::check_versions(&versions)?;
+    if optimize { units = optimized(inputs, &args[2], limits)?; }
     steps::check_ids(&units, &args[2])?;
-    let previous = if std::fs::metadata("previous.codegen").is_ok_and(|m|
-        m.is_file() && m.len() <= arm64_macos::scalar::MAX_CACHE_BYTES as u64) {
-        disk::read("previous.codegen")?
-    } else { Vec::new() };
-    let (output, next, stats) = arm64_macos::scalar::incremental(&units, &args[2], limits, &previous)?;
-    disk::write(&args[3], output.as_bytes())?;
-    disk::write("next.codegen", &next)?;
-    disk::write("codegen.stats", stats.as_bytes())
+    Ok(units)
 }
 
 fn link(args: &[String]) -> Result<(), String> {
     if args.get(1).map(|s| s.as_str()) == Some("android-session") { return session::serve(&args[2..]); }
     if args.len() < 5 {
-        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar[-opt|-incremental]|aarch64-llvm-imports CRATE OUTPUT BODIES...".to_string());
+        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar[-opt|-incremental]|aarch64-obj[-opt|-incremental]|aarch64-model|aarch64-startup|aarch64-llvm-imports CRATE OUTPUT BODIES...".to_string());
     }
-    let os = match args[1].as_str() {
-        "aarch64-linux" => Some(Arm64Os::Linux),
-        "arm64-macos" => Some(Arm64Os::Macos),
-        "aarch64-scalar-incremental" => return incremental(args, CompilationConfig::default()),
-        "aarch64-scalar" | "aarch64-scalar-opt" | "aarch64-llvm-imports" => None,
+    let target = args[1].as_str();
+    let (os, export) = match target {
+        "aarch64-linux" => (Some(Arm64Os::Linux), None),
+        "arm64-macos" => (Some(Arm64Os::Macos), None),
+        "aarch64-obj" | "aarch64-obj-opt" | "aarch64-obj-incremental" => (None, Some("rattle_entry")),
+        "aarch64-model" => (None, Some("rattle_model")),
+        "aarch64-startup" => (None, Some("rattle_startup")),
+        "aarch64-scalar" | "aarch64-scalar-opt" | "aarch64-scalar-incremental" | "aarch64-llvm-imports" => (None, None),
         other => return Err(format!("unsupported target `{other}`")),
     };
     let limits = CompilationConfig::default();
-    let mut versions = Vec::new();
-    let optimize = args[1] == "aarch64-scalar-opt";
-    let mut units = Vec::new();
-    let mut inputs = Vec::new();
-    for path in &args[4..] {
-        let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
-        versions.push(version);
-        // Only the freestanding object path has a system linker to resolve C imports.
-        if os.is_some() && let Some(name) = bodies.foreign().first() {
-            return Err(format!("foreign function `{}` requires the scalar target", name.as_str()));
-        }
-        if optimize { inputs.push(bodies); } else { units.push(unit(bodies)?); }
+    let optimize = matches!(target, "aarch64-scalar-opt" | "aarch64-obj-opt");
+    let units = load(args, limits, os.is_some(), optimize)?;
+    if let Some(os) = os {
+        let bytes = compile_program_for(os, &units, &args[2], None, limits)?;
+        return disk::write_executable(&args[3], &Rope::from_vec(bytes));
     }
-    steps::check_versions(&versions)?;
-    if optimize { units = optimized(inputs, &args[2], limits)?; }
-    steps::check_ids(&units, &args[2])?;
-    let Some(os) = os else {
-        let output = arm64_macos::scalar::link(&units, &args[2], limits, args[1] == "aarch64-llvm-imports")?;
-        return disk::write(&args[3], output.as_bytes());
+    let incremental = matches!(target, "aarch64-scalar-incremental" | "aarch64-obj-incremental");
+    let previous = if incremental && std::fs::metadata("previous.codegen").is_ok_and(|m|
+        m.is_file() && m.len() <= arm64_macos::scalar::MAX_CACHE_BYTES as u64) {
+        disk::read("previous.codegen")?
+    } else { Vec::new() };
+    let (output, next, stats) = if let Some(symbol) = export {
+        arm64_macos::scalar::object(&units, &args[2], limits, symbol, incremental.then_some(previous.as_slice()))?
+    } else if incremental {
+        let (text, cache, stats) = arm64_macos::scalar::incremental(&units, &args[2], limits, &previous)?;
+        (text.into_bytes(), cache, stats)
+    } else {
+        let text = arm64_macos::scalar::link(&units, &args[2], limits, target == "aarch64-llvm-imports")?;
+        return disk::write(&args[3], text.as_bytes());
     };
-    let bytes = compile_program_for(os, &units, &args[2], None, limits)?;
-    disk::write_executable(&args[3], &Rope::from_vec(bytes))
+    disk::write(&args[3], &output)?;
+    if incremental {
+        disk::write("next.codegen", &next)?;
+        disk::write("codegen.stats", stats.as_bytes())?;
+    }
+    Ok(())
 }
 
 fn main() -> std::process::ExitCode {

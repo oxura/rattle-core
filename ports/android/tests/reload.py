@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise run android --hot on the disposable API 30 AVD used by native.py."""
 import argparse
+import fcntl
 import os
 from pathlib import Path
 import re
@@ -57,10 +58,11 @@ def response(expected):
     print(log.decode().split('Watching')[0].strip().splitlines()[-1])
 
 
-def change(code, expected='Hot reload accepted'):
-    tmp = source.with_suffix('.tmp')
+def change(code, expected='Hot reload accepted', *, file=None):
+    target = file or source
+    tmp = target.with_suffix('.tmp')
     tmp.write_text(code)
-    tmp.replace(source)
+    tmp.replace(target)
     response(expected)
     if apk.read_bytes() != installed or shell(f'pidof {package}') != pid:
         raise AssertionError('replaced the APK or restarted Android')
@@ -71,6 +73,12 @@ with TemporaryDirectory() as tmp:
     subprocess.run([cli, 'new', project], check=True)
     source = project / 'main.rt'
     original = (port / 'bench/level.rt').read_text()
+    (project / 'logic.rt').write_text('pub mod slider;\n')
+    slider = project / 'logic' / 'slider.rt'
+    slider.parent.mkdir()
+    slider.write_text('pub fn reset() -> u32 { 25 }\n')
+    original = original.replace('pub struct App', 'mod logic;\npub struct App').replace(
+        'Press(2) => 25', 'Press(2) => logic::slider::reset()')
     source.write_text(original)
     cmd = [cli, 'run', 'android', '--hot', '--serial', args.serial]
     if args.llvm:
@@ -88,8 +96,11 @@ with TemporaryDirectory() as tmp:
             start = screen(False, False)
             shell('input swipe 225 364 591 364 300')
             dragged = screen(True, True)
-            new = original.replace('"Reset"', '"Move to 70%"').replace('Press(2) => 25', 'Press(2) => 70')
+            new = original.replace('"Reset"', '"Move to 70%"')
             change(new + '\npub fn broken() -> bool { 7u32 }\n', 'bool')
+            change(original)
+            change('pub fn reset() -> u32 { false }\n', 'bool', file=slider)
+            change('pub fn reset() -> u32 { 25 }\n', file=slider)
             change(new.replace('VERSION: u32 = 1', 'VERSION: u32 = 2'), 'incompatible snapshot')
             change(new.replace('level <= 100', 'level <= 10'), 'incompatible snapshot')
             change(new.replace('scene_only() -> bool { true }', 'scene_only() -> bool { false }'),
@@ -105,20 +116,26 @@ with TemporaryDirectory() as tmp:
             extended = (new.replace('App { level:', 'App { extra: u64, level:')
                         .replace('Self { level: 25 }', 'Self { extra: 1, level: 25 }')
                         .replace('Some(Self { level })', 'Some(Self { extra: 1, level })')
-                        .replace('Press(2) => 70', 'Press(2) => 69 + self.extra as u32'))
+                        .replace('logic::slider::reset()', 'logic::slider::reset() + self.extra as u32'))
             change(extended)
             current, updated = screen(True, True)
             if previous != current or updated == button:
                 raise AssertionError('expected preserved percentage and new button')
+            # A second app can be packaging or signing against the same
+            # installed SDK. Its lock must not block an in-process update.
+            with (cli.parent / 'build/android/.lock').open('a') as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                change('pub fn reset() -> u32 { 69 }\n', file=slider)
             shell('input tap 375 478')
             changed, _ = screen(True, False)
             change(original)
+            change('pub fn reset() -> u32 { 25 }\n', file=slider)
             if screen(True, False) != (changed, button):
                 raise AssertionError('second generation failed to restore')
             shell('input tap 375 478')
             if screen(False, False) != start or shell(f'pidof {package}') != pid:
                 raise AssertionError('original handler not restored in the same process')
-            print(f'Passed: failed builds, incompatible versions and restore, two swaps, PID {pid}, input and pixels')
+            print(f'Passed: failed builds, incompatible versions and restore, nested edits, PID {pid}, input and pixels')
         finally:
             if watcher.poll() is None:
                 os.killpg(watcher.pid, signal.SIGINT)

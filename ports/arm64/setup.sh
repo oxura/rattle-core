@@ -37,6 +37,7 @@ backend=$work/src/rattle/compiler/backend/arm64/src
 cp ports/arm64/src/scalar.rt "$backend/"
 mkdir -p "$backend/scalar"
 cp ports/arm64/src/scalar_cache.rt "$backend/scalar/cache.rt"
+cp ports/arm64/src/scalar_elf.rt "$backend/scalar/elf.rt"
 # Serialize the same checked MIR as the compiler, without a second wire format.
 sed -i '/^    deps = \[$/a\        "//compiler/encoding",' "$backend/../BUILD.bazel"
 printf '\n// Modified by rattle-lsp contributors: freestanding C entry.\npub mod scalar;\n' >> "$backend/lib.rt"

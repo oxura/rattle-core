@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Little-endian AArch64 ET_REL. Resolve local branches directly; the system
+//! linker owns section placement, imported calls (PLT/GOT) and RELRO pointers.
+
+use crate::arm64::*;
+use crate::buf::{CodeBuf, Fixup, FixupKind, ItemKey, KIND_FOREIGN_ADAPTER, KIND_FUNCTION,
+    KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
+use crate::data::EncodedData;
+use std::collections::HashMap;
+
+const HEADER: usize = 64;
+const TEXT: u32 = 1;
+// Slots in Writer::data. Only referenced sections get an ELF index.
+const RODATA: usize = 0;
+const DATA: usize = 1;
+const RELRO: usize = 2;
+
+const ABS64: u32 = 257;
+const ADR_PREL_PG_HI21: u32 = 275;
+const ADD_ABS_LO12_NC: u32 = 277;
+const JUMP26: u32 = 282;
+const CALL26: u32 = 283;
+
+fn pad(out: &mut Vec<u8>, alignment: usize) {
+    let mask = alignment - 1;
+    out.resize((out.len() + mask) & !mask, 0);
+}
+
+fn patch(out: &mut [u8], at: usize, value: u32) {
+    out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn string(names: &mut Vec<u8>, name: &str) -> u32 {
+    let offset = names.len() as u32;
+    names.extend_from_slice(name.as_bytes());
+    names.push(0);
+    offset
+}
+
+// All our symbols are either undefined or based at the start of a section.
+fn symbol(table: &mut Vec<u8>, name: u32, info: u8, visibility: u8, section: u32, size: u64) -> u32 {
+    let index = (table.len() / 24) as u32;
+    table.extend_from_slice(&name.to_le_bytes());
+    table.push(info);
+    table.push(visibility);
+    table.extend_from_slice(&(section as u16).to_le_bytes());
+    table.extend_from_slice(&0u64.to_le_bytes());
+    table.extend_from_slice(&size.to_le_bytes());
+    index
+}
+
+fn section(headers: &mut Vec<u8>, name: u32, kind: u32, flags: u64, start: usize, size: usize,
+           link: u32, info: u32, align: usize, stride: u64) {
+    headers.extend_from_slice(&name.to_le_bytes());
+    headers.extend_from_slice(&kind.to_le_bytes());
+    headers.extend_from_slice(&flags.to_le_bytes());
+    headers.extend_from_slice(&0u64.to_le_bytes());
+    headers.extend_from_slice(&(start as u64).to_le_bytes());
+    headers.extend_from_slice(&(size as u64).to_le_bytes());
+    headers.extend_from_slice(&link.to_le_bytes());
+    headers.extend_from_slice(&info.to_le_bytes());
+    headers.extend_from_slice(&(align as u64).to_le_bytes());
+    headers.extend_from_slice(&stride.to_le_bytes());
+}
+
+// Check indirect calls while serializing. Cached words have already passed
+// this check and can be copied in one operation on each subsequent link.
+#[partial]
+pub(super) fn words(out: &mut Vec<u8>, code: &[u32]) -> Result<(), String> {
+    out.reserve(code.len() * 4);
+    for &word in code {
+        if word & 0xffff_fc1f == 0xd63f_0000 {
+            return Err(String::from("scalar: indirect call is unsupported"));
+        }
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Relocation {
+    at: usize,
+    kind: u32,
+    // A section-relative reference uses a static's stable ID; a branch
+    // to an imported C function uses its index among global symbols.
+    target: u64,
+    addend: u64,
+}
+
+#[derive(Drop)]
+struct Data {
+    bytes: Vec<u8>,
+    relocs: Vec<Relocation>,
+    alignment: usize,
+}
+
+impl Data {
+    fn new() -> Self {
+        Data { bytes: Vec::new(), relocs: Vec::new(), alignment: 0 }
+    }
+}
+
+#[derive(Drop)]
+pub(super) struct Writer {
+    // The text section starts immediately after the ELF header and grows
+    // in place. All instruction positions below are relative to .text.
+    image: Vec<u8>,
+    labels: HashMap<ItemKey, usize>,
+    branches: Vec<(usize, ItemKey, bool)>,
+    text_relocs: Vec<Relocation>,
+    statics: HashMap<u64, (usize, u64)>,
+    data: [Data; 3],
+    names: Vec<u8>,
+    globals: Vec<u8>,
+    imports: HashMap<String, u32>,
+}
+
+impl Writer {
+    pub(super) fn new(export: &str) -> Self {
+        let mut names = vec![0u8];
+        let mut globals = Vec::new();
+        let mut image = vec![0u8; HEADER];
+        // Same frame, stack guard, BTI c and zero image base as the scalar
+        // assembly entry. Function zero starts immediately after the trap.
+        let entry = [0xd503_245f, stp_pre(FP, LR, SP, -4), mov_sp(FP, SP), stp_off(X27, X28, SP, 2),
+            mov_reg(BASE_REG, XZR), sub_imm12(LIMIT_REG, SP, 16), bl_rel(5),
+            ldp_off(X27, X28, SP, 2), ldp_post(FP, LR, SP, 4), RET];
+        for word in entry { image.extend_from_slice(&word.to_le_bytes()); }
+        let trap = image.len() - HEADER;
+        symbol(&mut globals, string(&mut names, export), 0x12, 2, TEXT, trap as u64);
+        let mut labels = HashMap::new();
+        for id in [RT_OVERFLOW, RT_PANIC] {
+            labels.insert(ItemKey { kind: KIND_RUNTIME, id, extra: 0 }, trap);
+        }
+        image.extend_from_slice(&brk(1).to_le_bytes());
+        Writer { image, labels, branches: Vec::new(), text_relocs: Vec::new(), statics: HashMap::new(),
+            data: [Data::new(), Data::new(), Data::new()], names, globals, imports: HashMap::new() }
+    }
+
+    pub(super) fn instruction(&mut self, word: u32) {
+        self.image.extend_from_slice(&word.to_le_bytes());
+    }
+
+    pub(super) fn external(&mut self, name: &str, link: bool) {
+        let index = if let Some(&index) = self.imports.get(name) {
+            index
+        } else {
+            let index = symbol(&mut self.globals, string(&mut self.names, name), 0x10, 0, 0, 0);
+            self.imports.insert(name.to_string(), index);
+            index
+        };
+        let kind = if link { CALL26 } else { JUMP26 };
+        self.text_relocs.push(Relocation { at: self.image.len() - HEADER, kind, target: index as u64, addend: 0 });
+        self.instruction(if link { bl_rel(0) } else { b_rel(0) });
+    }
+
+    pub(super) fn label(&mut self, key: ItemKey) {
+        self.labels.insert(key, self.image.len() - HEADER);
+    }
+
+    pub(super) fn function(&mut self, code: &CodeBuf) -> Result<(), String> {
+        let start = self.image.len() - HEADER;
+        words(&mut self.image, &code.words)?;
+        self.fixups(start, &code.fixups)
+    }
+
+    pub(super) fn cached(&mut self, bytes: &[u8], fixups: &[Fixup]) -> Result<(), String> {
+        let start = self.image.len() - HEADER;
+        self.image.extend_from_slice(bytes);
+        self.fixups(start, fixups)
+    }
+
+    #[partial]
+    fn fixups(&mut self, start: usize, fixups: &[Fixup]) -> Result<(), String> {
+        let mut end = start;
+        for fix in fixups {
+            let at = start + fix.word_idx * 4;
+            let size = if matches!(fix.kind, FixupKind::Branch { .. }) { 4 } else { 8 };
+            if at < end || at + size > self.image.len() - HEADER {
+                return Err(String::from("scalar: unresolved branch"));
+            }
+            end = at + size;
+            let target = fix.target;
+            match fix.kind {
+                FixupKind::Branch { link } => {
+                    if !(target.kind == KIND_FUNCTION || link && matches!(target.kind, KIND_FOREIGN_ADAPTER | KIND_SYSCALL)
+                        || !link && target.kind == KIND_RUNTIME && matches!(target.id, RT_OVERFLOW | RT_PANIC)) {
+                        return Err(String::from("scalar: runtime or system call is unsupported"));
+                    }
+                    self.branches.push((at, target, link));
+                }
+                FixupKind::U32Offset { rd, addend } => {
+                    if target.kind != KIND_STATIC { return Err(String::from("scalar: expected immutable data")); }
+                    // Replace MOVZ/MOVK without changing the position of any local label.
+                    patch(&mut self.image, HEADER + at, 0x9000_0000 | rd);
+                    patch(&mut self.image, HEADER + at + 4, add_imm(rd, rd, 0));
+                    self.text_relocs.push(Relocation { at, kind: ADR_PREL_PG_HI21, target: target.id, addend });
+                    self.text_relocs.push(Relocation { at: at + 4, kind: ADD_ABS_LO12_NC, target: target.id, addend });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[partial]
+    pub(super) fn data(&mut self, id: u64, data: EncodedData) {
+        // Immutable tables with pointers are writable only until the
+        // dynamic loader has applied R_AARCH64_RELATIVE relocations.
+        let section = if data.writable { DATA } else if data.relocs.is_empty() { RODATA } else { RELRO };
+        let dest = &mut self.data[section];
+        dest.alignment = dest.alignment.max(data.align as usize);
+        pad(&mut dest.bytes, data.align as usize);
+        let base = dest.bytes.len();
+        self.statics.insert(id, (section, base as u64));
+        dest.bytes.extend_from_slice(&data.bytes);
+        for r in data.relocs {
+            dest.relocs.push(Relocation { at: base + r.offset as usize, kind: ABS64, target: r.target.id, addend: r.addend });
+        }
+    }
+
+    #[partial]
+    pub(super) fn finish(mut self) -> Result<Vec<u8>, String> {
+        for (at, target, link) in self.branches {
+            let Some(&address) = self.labels.get(&target) else { return Err(String::from("scalar: unresolved branch")); };
+            let delta = (address as i64 - at as i64) / 4;
+            if delta < -(1 << 25) || delta >= 1 << 25 {
+                return Err(String::from("scalar: branch outside signed 26-bit range"));
+            }
+            patch(&mut self.image, HEADER + at, if link { bl_rel(delta) } else { b_rel(delta) });
+        }
+        let mut headers = vec![0u8; 64]; // SHT_NULL
+        let file = &mut self.image;
+        let names = &mut self.names;
+        section(&mut headers, string(names, ".text"), 1, 6, HEADER, file.len() - HEADER, 0, 0, 4, 0);
+        let mut indices = [0u32; 3];
+        for (i, name) in [".rodata", ".data", ".data.rel.ro"].iter().enumerate() {
+            let data = &self.data[i];
+            // A referenced zero-sized static still needs a section symbol.
+            if data.alignment == 0 { continue; }
+            indices[i] = (headers.len() / 64) as u32;
+            pad(file, data.alignment);
+            section(&mut headers, string(names, name), 1, if i == RODATA { 2 } else { 3 }, file.len(),
+                    data.bytes.len(), 0, 0, data.alignment, 0);
+            file.extend_from_slice(&data.bytes);
+        }
+        let symtab = (headers.len() / 64) as u32;
+        pad(file, 8);
+        let start = file.len();
+        // The mandatory null symbol and the AAELF64 code marker occupy
+        // slots 0 and 1. Each STT_SECTION then has its own section's index.
+        symbol(file, 0, 0, 0, 0, 0);
+        symbol(file, string(names, "$x"), 0, 0, TEXT, 0);
+        for i in 2..symtab { symbol(file, 0, 3, 0, i, 0); }
+        let marker = string(names, "$d");
+        for i in 2..symtab { symbol(file, marker, 0, 0, i, 0); }
+        let first_global = ((file.len() - start) / 24) as u32;
+        file.extend_from_slice(&self.globals);
+        section(&mut headers, string(names, ".symtab"), 2, 0, start, file.len() - start, symtab + 1, first_global, 8, 24);
+        // Use one string table for symbol names and section names.
+        let strtab = string(names, ".strtab");
+        let stack = string(names, ".note.GNU-stack");
+        let text_rela = string(names, ".rela.text");
+        let data_rela = string(names, ".rela.data");
+        let relro_rela = string(names, ".rela.data.rel.ro");
+        section(&mut headers, strtab, 3, 0, file.len(), names.len(), 0, 0, 1, 0);
+        file.extend_from_slice(names);
+        section(&mut headers, stack, 1, 0, file.len(), 0, 0, 0, 1, 0);
+        pad(file, 8);
+        for (name, index, relocs) in [(text_rela, TEXT, &self.text_relocs),
+            (data_rela, indices[DATA], &self.data[DATA].relocs), (relro_rela, indices[RELRO], &self.data[RELRO].relocs)] {
+            if relocs.is_empty() { continue; }
+            section(&mut headers, name, 4, 0x40, file.len(), relocs.len() * 24, symtab, index, 8, 24);
+            for r in relocs {
+                let (target, base) = if matches!(r.kind, CALL26 | JUMP26) {
+                    (first_global + r.target as u32, 0u64)
+                } else {
+                    let &(slot, offset) = self.statics.get(&r.target).ok_or_else(|| String::from("scalar: missing static"))?;
+                    (indices[slot], offset)
+                };
+                file.extend_from_slice(&(r.at as u64).to_le_bytes());
+                file.extend_from_slice(&r.kind.to_le_bytes());
+                file.extend_from_slice(&target.to_le_bytes());
+                file.extend_from_slice(&base.wrapping_add(r.addend).to_le_bytes());
+            }
+        }
+        file[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        file[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        file[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
+        file[20] = 1; // EV_CURRENT
+        let shoff = file.len() as u64;
+        file[40..48].copy_from_slice(&shoff.to_le_bytes());
+        file[52] = HEADER as u8;
+        file[58] = 64;
+        file[60] = (headers.len() / 64) as u8;
+        file[62] = (symtab + 1) as u8;
+        file.extend_from_slice(&headers);
+        Ok(self.image)
+    }
+}

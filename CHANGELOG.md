@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Split an [Android app into modules](docs/installation.md#rebuilding-an-app). Builds, watch mode and hot reload resolve nested files with Rattle's own module loader. Missing or conflicting modules leave the previous APK intact.
+- Emit relocatable ARM64 ELF objects directly, reuse function code and relocations between edits, and improve register allocation across branches and loops. Rebuild with `./ports/arm64/setup.sh`.
+- Reduce input latency for native button releases, avoid redundant worker frames and [measure Reset latency](docs/platforms.md#compare-android-runtimes). The portable Android SDK now includes a precompiled debug signing helper, without keys.
 - [Reload a running Android model](docs/installation.md#hot-reload-on-android) with `rattle run android --hot`. Compatible edits preserve serialized state without reinstalling the APK. Rebuild the cross tools with `./ports/arm64/setup.sh` before using the resident compiler.
 - Reuse ARM64 function code across edits, reduce array and record copy instructions, and reuse unchanged LLVM debug modules. Rebuild the [optional LLVM translator](docs/platforms.md#optional-android-llvm-experiment) for smaller compilation units.
 - Reduce memory use for large lists, reuse native scrolling batches and [compare a multi-screen catalog](docs/platforms.md#compare-android-runtimes) against Java Views, Kotlin Views and Compose.

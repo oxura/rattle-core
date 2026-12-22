@@ -42,7 +42,7 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
     box = dev.SANDBOX + ['--ro-bind', workspace, '/src', '--ro-bind', dev.SDK / 'lib', '/sdk/lib',
                          '--ro-bind', OUT / 'listings.rt', '/listings.rt', '--bind', folder, '/work', '--chdir', '/work']
     if source_file is not None:
-        box.extend(['--ro-bind', source_file, '/standalone.rt'])
+        box.extend(['--ro-bind', source_file, '/app' if source_file.is_dir() else '/standalone.rt'])
     frontend, linker = dev.SDK / 'bin/rattle', OUT / 'arm64-link'
     emulator = []
     if hosted:
@@ -69,11 +69,16 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
         for dep in deps:
             stem = dev.SDK_LIBS.get(dep, dep.name)
             flags.extend(['--interface', stem + '.rti', '--codegen-interface', stem + '.rtc'])
-        if session is not None and path == '/standalone.rt':
-            session.frontend(dev, workspace, OUT, source_file, folder, flags, bodies)
+        application = path in ('/standalone.rt', '/app/main.rt')
+        if session is not None and application:
+            session.frontend(dev, workspace, OUT, flags, bodies)
             bodies.append(name + '.rtb')
             continue
         bodies.append(name + '.rtb')
+        # The session pins the SDK graph and keeps its outputs in this
+        # sandbox. The final crate depends on app's interface, so recheck it.
+        if session is not None and session.process and label != main:
+            continue
 
         def compile_crate():
             if label != main:
@@ -81,7 +86,7 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
                                       '--codegen-output', name + '.rtc', path], check=True)
             subprocess.run(box + ['/front', 'bodies', *flags, '--output', bodies[-1], path], check=True)
 
-        if sdk_cache is None or path == '/standalone.rt':
+        if sdk_cache is None or application:
             compile_crate()
             continue
         # Only the single-file Android driver opts in. Its other roots are

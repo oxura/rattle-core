@@ -118,7 +118,10 @@ final class SceneList extends SurfaceView {
             coast.forceFinished(true);
             tracking = false;
             down = press = 0;
-            publish();
+            // A quick tap can finish before the spring has published a
+            // single pressed frame. Don't submit the unchanged page ahead
+            // of the worker result. A visible held press still needs release.
+            if (active != 0) publish();
         }
     }
 

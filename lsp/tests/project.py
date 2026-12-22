@@ -191,6 +191,18 @@ async def android(root):
     assert (error['unit'], error['file'], error['category']) == ('app', 'main.rt', 'type'), error
     assert 'bool' in error['message'] and 'Reply' in error['message'], error
 
+    # Use the same nested module layout as the project CLI, with the SDK
+    # interface available in the child rather than only in main.rt.
+    main.write_text(source + 'mod logic;\n')
+    (workspace / 'logic.rt').write_text('pub mod slider;\n')
+    (workspace / 'logic').mkdir()
+    slider = workspace / 'logic/slider.rt'
+    slider.write_text('pub fn response() -> bool { ui::Reply::QUIET }\n')
+    error, = query('diagnostics')['results']
+    assert (error['unit'], error['file'], error['category']) == ('app', 'logic/slider.rt', 'type'), error
+    slider.write_text('pub fn response() -> ui::Reply { ui::Reply::QUIET }\n')
+    assert query('diagnostics')['total'] == 0
+
 
 async def main():
     with tempfile.TemporaryDirectory(prefix='rattle project λ ') as directory:

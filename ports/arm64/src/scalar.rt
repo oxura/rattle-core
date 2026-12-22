@@ -3,9 +3,11 @@
 //! Direct calls and static data. No process entry, TLS or OS.
 
 mod cache;
+mod elf;
 
 pub use cache::MAX_CACHE_BYTES;
-use crate::buf::{CodeBuf, FixupKind, ItemKey, KIND_FOREIGN_ADAPTER, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
+use crate::arm64::*;
+use crate::buf::{Fixup, FixupKind, KIND_FOREIGN_ADAPTER, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
 use crate::data::{Interner, encode_static};
 use crate::emit;
 use base::ItemId;
@@ -43,16 +45,16 @@ rattle_entry:
 ";
 
 #[partial]
-fn append(out: &mut String, code: &CodeBuf, mut slots: Option<&mut Vec<(usize, ItemKey)>>) -> Result<(), String> {
+fn append<I: Iterator<Item = u32> + Drop>(out: &mut String, words: I, fixups: &[Fixup]) -> Result<(), String> {
     let mut next = 0usize;
     let mut skip = false;
     let mut run = 0u8;
-    for (index, &word) in code.words.iter().enumerate() {
+    for (index, word) in words.enumerate() {
         if skip {
             skip = false;
             continue;
         }
-        if let Some(fix) = code.fixups.get(next) && fix.word_idx == index {
+        if let Some(fix) = fixups.get(next) && fix.word_idx == index {
             if run != 0 { out.push('\n'); run = 0; }
             next = next.wrapping_add(1);
             let link = match fix.kind {
@@ -79,12 +81,7 @@ fn append(out: &mut String, code: &CodeBuf, mut slots: Option<&mut Vec<(usize, I
                 }
                 _ => return Err(String::from("scalar: runtime or system call is unsupported")),
             }
-            if let Some(slots) = &mut slots {
-                // Compact numeric labels belong to this link, not to the function.
-                slots.push((out.len(), fix.target));
-            } else {
-                write!(out, "{}", fix.target.id).map_err(|_| String::from("scalar: cannot write branch"))?;
-            }
+            write!(out, "{}", fix.target.id).map_err(|_| String::from("scalar: cannot write branch"))?;
             out.push('\n');
         } else {
             // Indirect calls have no symbolic fixup and would escape the closed call graph.
@@ -100,7 +97,7 @@ fn append(out: &mut String, code: &CodeBuf, mut slots: Option<&mut Vec<(usize, I
         }
     }
     if run != 0 { out.push('\n'); }
-    if skip || next != code.fixups.len() {
+    if skip || next != fixups.len() {
         return Err(String::from("scalar: unresolved branch"));
     }
     Ok(())
@@ -112,11 +109,38 @@ fn word(ty: Ty) -> bool {
                 IntTy::I32 | IntTy::U32 | IntTy::I64 | IntTy::U64))
 }
 
-fn float(ty: Ty) -> Option<(&'static str, &'static str)> {
+fn float(ty: Ty) -> Option<bool> {
     match ty {
-        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => Some(("s", "w")),
-        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => Some(("d", "x")),
+        Ty::Float(Format::Binary32) | Ty::MaybeNan(Format::Binary32) => Some(false),
+        Ty::Float(Format::Binary64) | Ty::MaybeNan(Format::Binary64) => Some(true),
         _ => None,
+    }
+}
+
+#[derive(Drop)]
+enum Output<'a> {
+    Assembly(&'a mut String),
+    Imports(&'a mut String),
+    Object(&'a mut elf::Writer),
+}
+
+impl Output<'_> {
+    fn instruction(&mut self, word: u32) -> Result<(), String> {
+        match self {
+            Output::Assembly(text) => writeln!(text, "    .inst {word}")
+                .map_err(|_| String::from("scalar: cannot write C adapter")),
+            Output::Object(file) => { file.instruction(word); Ok(()) }
+            Output::Imports(_) => unreachable!(),
+        }
+    }
+
+    fn external(&mut self, symbol: &str, link: bool) -> Result<(), String> {
+        match self {
+            Output::Assembly(text) => writeln!(text, "    {} {symbol}", if link { "bl" } else { "b" })
+                .map_err(|_| String::from("scalar: cannot write C import")),
+            Output::Object(file) => { file.external(symbol, link); Ok(()) }
+            Output::Imports(_) => unreachable!(),
+        }
     }
 }
 
@@ -124,13 +148,13 @@ fn float(ty: Ty) -> Option<(&'static str, &'static str)> {
 // FP registers independently. Consume sources left to right: a destination
 // register or outgoing stack slot can only overwrite an already-read input.
 #[partial]
-fn import(out: &mut String, id: u64, crossing: &Crossing, llvm: bool) -> Result<(), String> {
+fn import(out: &mut Output<'_>, id: u64, crossing: &Crossing, export: &str) -> Result<(), String> {
     let name = crossing.name().as_str();
     let Some(symbol) = crossing.symbol() else {
         return Err(format!("scalar: no C symbol for `{name}`"));
     };
     let symbol = symbol.as_str();
-    if symbol.is_empty() || symbol == "rattle_entry" || !symbol.bytes().enumerate().all(|(i, c)|
+    if symbol.is_empty() || symbol == "rattle_entry" || symbol == export || !symbol.bytes().enumerate().all(|(i, c)|
         c == b'_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())) {
         return Err(format!("scalar: invalid C symbol for `{name}`"));
     }
@@ -143,7 +167,7 @@ fn import(out: &mut String, id: u64, crossing: &Crossing, llvm: bool) -> Result<
         return Err(format!("scalar: unsupported C ABI for `{name}`; expected up to 16 scalar arguments and a scalar or unit result"));
     }
     let error = |_| String::from("scalar: cannot write C adapter");
-    if llvm {
+    if let Output::Imports(out) = out {
         // Match the translator's byte-wise escape scheme. The actual ABI
         // symbol comes from Crossing, not the final path component.
         out.push_str("rattle_shim_");
@@ -154,55 +178,83 @@ fn import(out: &mut String, id: u64, crossing: &Crossing, llvm: bool) -> Result<
         writeln!(out, " {symbol}").map_err(error)?;
         return Ok(());
     }
-    write!(out, ".Lc{id}:\n").map_err(error)?;
+    if let Output::Assembly(out) = out { writeln!(out, ".Lc{id}:").map_err(error)?; }
     let result = float(header.result);
-    let mut frame = 0usize;
+    let mut frame = 0u32;
     if result.is_some() {
         // A floating result needs a return trampoline. Leave room for
         // up to eight spilled arguments below the saved FP/LR pair.
-        frame = 16 + ((count.saturating_sub(8) + 1) / 2) * 16;
-        write!(out, "    sub sp, sp, #{frame}\n    stp x29, x30, [sp, #{}]\n", frame - 16).map_err(error)?;
+        frame = 16 + ((count.saturating_sub(8) as u32 + 1) / 2) * 16;
+        out.instruction(sub_imm(SP, SP, frame))?;
+        out.instruction(stp_off(FP, LR, SP, (frame / 8 - 2) as i64))?;
     }
-    let (mut gp, mut fp, mut spill) = (0usize, 0usize, 0usize);
+    let (mut gp, mut fp, mut spill) = (0u32, 0u32, 0u32);
     for (i, ty) in header.parameters.clone().enumerate() {
         let format = float(ty);
-        let offset = frame + i.saturating_sub(6) * 8;
+        let i = i as u32;
+        let slot = frame / 8 + i.saturating_sub(6);
         let reg = if format.is_some() { fp } else { gp };
         if reg >= 8 {
-            write!(out, "    ldr x9, [sp, #{offset}]\n    str x9, [sp, #{spill}]\n").map_err(error)?;
-            spill += 8;
-        } else if let Some((v, x)) = format {
-            if i < 6 { write!(out, "    fmov {v}{fp}, {x}{i}\n").map_err(error)?; }
-            else { write!(out, "    ldr {v}{fp}, [sp, #{offset}]\n").map_err(error)?; }
+            out.instruction(ldr_uoff(Width::B64, X9, SP, slot))?;
+            out.instruction(str_uoff(Width::B64, X9, SP, spill))?;
+            spill += 1;
+        } else if let Some(double) = format {
+            if i < 6 {
+                out.instruction(fmov_from_gpr(double, fp, i))?;
+            } else {
+                // Scalar SIMD&FP loads use the GPR encoding with V=1.
+                let (width, offset) = if double { (Width::B64, slot) } else { (Width::B32, slot * 2) };
+                out.instruction(ldr_uoff(width, fp, SP, offset) | (1 << 26))?;
+            }
             fp += 1;
         } else {
-            if i >= 6 { write!(out, "    ldr x{gp}, [sp, #{offset}]\n").map_err(error)?; }
-            else if i != gp { write!(out, "    mov x{gp}, x{i}\n").map_err(error)?; }
+            if i >= 6 { out.instruction(ldr_uoff(Width::B64, gp, SP, slot))?; }
+            else if i != gp { out.instruction(mov_reg(gp, i))?; }
             gp += 1;
         }
     }
-    if let Some((v, x)) = result {
-        write!(out, "    bl {symbol}\n    fmov {x}0, {v}0\n    ldp x29, x30, [sp, #{}]\n    add sp, sp, #{frame}\n    ret\n", frame - 16).map_err(error)?;
-    } else {
-        write!(out, "    b {symbol}\n").map_err(error)?;
+    out.external(symbol, result.is_some())?;
+    if let Some(double) = result {
+        out.instruction(fmov_to_gpr(double, X0, 0))?;
+        out.instruction(ldp_off(FP, LR, SP, (frame / 8 - 2) as i64))?;
+        out.instruction(add_imm(SP, SP, frame))?;
+        out.instruction(RET)?;
     }
     Ok(())
 }
 
 #[partial]
 pub fn link(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool) -> Result<String, String> {
-    Ok(render(crates, name, limits, llvm, None)?.0)
+    let mut text = if llvm { String::new() } else { String::from(ENTRY) };
+    let out = if llvm { Output::Imports(&mut text) } else { Output::Assembly(&mut text) };
+    render(crates, name, limits, out, "rattle_entry", None)?;
+    Ok(text)
 }
 
 #[partial]
 pub fn incremental(crates: &[Unit], name: &str, limits: CompilationConfig, previous: &[u8])
     -> Result<(String, Vec<u8>, String), String> {
-    render(crates, name, limits, false, Some(previous))
+    let mut text = String::from(ENTRY);
+    let (next, stats) = render(crates, name, limits, Output::Assembly(&mut text), "rattle_entry", Some(previous))?;
+    Ok((text, next, stats))
+}
+
+// The MIR root is always rattle_entry. Only its ELF name changes when the
+// model is linked separately from the reloadable entry point.
+#[partial]
+pub fn object(crates: &[Unit], name: &str, limits: CompilationConfig, symbol: &str, previous: Option<&[u8]>)
+    -> Result<(Vec<u8>, Vec<u8>, String), String> {
+    if !matches!(symbol, "rattle_entry" | "rattle_model" | "rattle_startup") {
+        return Err(String::from("scalar: unsupported entry symbol"));
+    }
+    let mut file = elf::Writer::new(symbol);
+    let (next, stats) = render(crates, name, limits, Output::Object(&mut file), symbol, previous)?;
+    Ok((file.finish()?, next, stats))
 }
 
 #[partial]
-fn render(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool, previous: Option<&[u8]>)
-    -> Result<(String, Vec<u8>, String), String> {
+fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Output<'_>,
+          export: &str, previous: Option<&[u8]>) -> Result<(Vec<u8>, String), String> {
     let mut items = ItemMap::new(limits);
     let mut functions: HashMap<u64, &PackedFunction> = HashMap::new();
     let mut statics = HashMap::new();
@@ -244,7 +296,6 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool, pr
     let mut types = Types::new(&items);
     let mut interner = Interner::new();
     interner.intern_callee(id, Vec::new());
-    let mut out = if llvm { String::new() } else { String::from(ENTRY) };
     for (adapter, crossing) in &foreign {
         if functions.contains_key(adapter) {
             return Err(format!("scalar: conflicting import `{}`", crossing.name().as_str()));
@@ -254,6 +305,7 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool, pr
     let mut index = 0usize;
     while let Some(key) = interner.worklist.get(index).copied() {
         index = index.wrapping_add(1);
+        if let Output::Object(file) = &mut out && key.kind != KIND_STATIC { file.label(key); }
         if key.kind == KIND_SYSCALL {
             let Some(call) = interner.syscalls.get(key.id as usize) else {
                 return Err(String::from("scalar: missing system call"));
@@ -263,9 +315,14 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool, pr
             if call.as_str() != "report" {
                 return Err(format!("scalar: unsupported system call `{call}`"));
             }
-            if llvm { continue; }
-            write!(out, ".Lsys{}:\n    mov x2, x1\n    mov x1, x0\n    mov w0, #2\n    b write\n", key.id)
-                .map_err(|_| String::from("scalar: cannot write report adapter"))?;
+            if matches!(&out, Output::Imports(_)) { continue; }
+            if let Output::Assembly(text) = &mut out {
+                writeln!(text, ".Lsys{}:", key.id).map_err(|_| String::from("scalar: cannot write report adapter"))?;
+            }
+            out.instruction(mov_reg(X2, X1))?;
+            out.instruction(mov_reg(X1, X0))?;
+            out.instruction(movz(X0, 2, 0) & 0x7fff_ffff)?;
+            out.external("write", false)?;
             continue;
         }
         if key.kind == KIND_STATIC {
@@ -276,7 +333,7 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool, pr
                 return Err(String::from("scalar: not a static"));
             };
             let mut data = encode_static(&mut types, &st, &mut interner)?;
-            let section = if data.writable {
+            if data.writable {
                 // The SDK allocator's ledger and allocator handle have stable addresses.
                 // User state stays session-local, not in process-global writable statics.
                 let path = item.name().as_str();
@@ -284,23 +341,34 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool, pr
                     || !(path.starts_with("alloc::") || path.starts_with("android_entry::")) {
                     return Err(format!("scalar: writable static `{path}` is unsupported"));
                 }
-                ".data"
-            } else if data.relocs.is_empty() {
-                ".rodata"
-            } else {
-                // The loader fixes up pointers between immutable tables before applying RELRO.
-                ".data.rel.ro,\"aw\",%progbits"
-            };
-            if llvm { continue; }
-            write!(out, ".pushsection {section}\n.balign {}\n.Ld{}:\n", data.align, key.id)
-                .map_err(|_| String::from("scalar: cannot write data label"))?;
+            }
+            if matches!(&out, Output::Imports(_)) { continue; }
             data.relocs.sort_unstable_by_key(|r| r.offset);
             let mut cursor = 0usize;
-            for r in data.relocs {
+            for r in &data.relocs {
                 let at = r.offset as usize;
                 if r.target.kind != KIND_STATIC || at < cursor || at > data.bytes.len() || data.bytes.len() - at < 8 {
                     return Err(String::from("scalar: unsupported static pointer relocation"));
                 }
+                cursor = at + 8;
+            }
+            if let Output::Object(file) = &mut out {
+                file.data(key.id, data);
+                continue;
+            }
+            let Output::Assembly(out) = &mut out else { unreachable!() };
+            let section = if data.writable {
+                ".data"
+            } else if data.relocs.is_empty() {
+                ".rodata"
+            } else {
+                ".data.rel.ro,\"aw\",%progbits"
+            };
+            write!(out, ".pushsection {section}\n.balign {}\n.Ld{}:\n", data.align, key.id)
+                .map_err(|_| String::from("scalar: cannot write data label"))?;
+            cursor = 0;
+            for r in data.relocs {
+                let at = r.offset as usize;
                 for byte in &data.bytes[cursor..at] {
                     write!(out, ".byte {byte}\n").map_err(|_| String::from("scalar: cannot write data"))?;
                 }
@@ -319,7 +387,7 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool, pr
                 .and_then(|id| foreign.get(&id.to_bits())) else {
                 return Err(String::from("scalar: unresolved foreign crossing"));
             };
-            import(&mut out, key.id, crossing, llvm)?;
+            import(&mut out, key.id, crossing, export)?;
             continue;
         }
         if key.kind != KIND_FUNCTION {
@@ -331,8 +399,8 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool, pr
         let Some(&packed) = functions.get(&callee.id.to_bits()) else {
             return Err(String::from("scalar: missing function body"));
         };
-        if !llvm {
-            write!(out, ".Lfn{}:\n", key.id).map_err(|_| String::from("scalar: cannot write label"))?;
+        if let Output::Assembly(text) = &mut out {
+            writeln!(text, ".Lfn{}:", key.id).map_err(|_| String::from("scalar: cannot write label"))?;
         }
         if let Some(cache) = &mut cache {
             cache.emit(&mut out, &mut types, &callee, packed, &mut interner, &foreign)?;
@@ -340,12 +408,15 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool, pr
             // LLVM still walks and checks the same reachable graph.
             let code = emit::compile_function(&mut types, &packed.get(), &callee.args,
                                               &mut interner, &foreign, true, true)?;
-            if !llvm { append(&mut out, &code, None)?; }
+            match &mut out {
+                Output::Object(file) => file.function(&code)?,
+                Output::Assembly(text) => append(text, code.words.iter().copied(), &code.fixups)?,
+                Output::Imports(_) => {}
+            }
         }
     }
-    let (next, stats) = match cache {
+    Ok(match cache {
         Some(cache) => cache.finish(),
         None => (Vec::new(), String::new()),
-    };
-    Ok((out, next, stats))
+    })
 }
