@@ -150,7 +150,7 @@ def runtime_digest(obj):
     digest = hashlib.sha256()
     dev = arm64.dev
     for path in [obj, Path(__file__), Path(arm64.__file__), arm64.OUT / 'arm64-link',
-                 arm64.OUT / 'listings.rt', dev.SDK / 'bin/rattle', *sorted((dev.SDK / 'lib').glob('*.rt?')),
+                 arm64.OUT / 'listings.rt', *sorted((dev.SDK / 'lib').glob('*.rt?')),
                  *sorted((PORT / 'src').rglob('*.rt'))]:
         digest.update(os.fsencode(path.name) + b'\0')
         digest.update(incremental.digest(path))
@@ -682,6 +682,15 @@ def debug_session(cache, *, watch=False):
                     vm.extend(['-Xshare:auto', f'-XX:SharedArchiveFile={archive}'])
                 else:
                     generated = Path(folder) / 'signer.jsa'
+
+                    # Like CDS, prepare these host-only imports once in the
+                    # installed SDK. Validate source hashes, not mtimes: two
+                    # same-size edits in one second must not run stale code.
+                    import py_compile
+                    for module in (__file__, incremental.__file__, app_files.__file__, relink.__file__,
+                                   arm64.__file__, arm64.dev.__file__):
+                        py_compile.compile(module, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+
                     def publish():
                         if generated.is_file() and generated.stat().st_size:
                             generated.replace(archive)

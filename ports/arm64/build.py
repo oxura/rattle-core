@@ -94,7 +94,7 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
                     continue
 
         def compile_crate():
-            if combined and label != main:
+            if combined:
                 subprocess.run(box + ['/link', 'android-crate', 'bodies', *flags, '--output', bodies[-1], path],
                                check=True)
                 return
@@ -119,7 +119,7 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
         key = [path, *flags, *(p.relative_to(workspace) for p in sources)]
         if session is not None and label == main:
             session.entry = None
-        tool = linker if combined and label != main else frontend
+        tool = linker if combined else frontend
         with sdk_cache.compiling(folder / bodies[-1], companions=outputs, tools=[tool],
                                  flags=key, inputs=inputs) as needed:
             if needed:
