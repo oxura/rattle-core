@@ -6,6 +6,8 @@ The current release and `main` are the review targets. There is no long-term sup
 
 ## Android kits
 
+The Windows Android kit runs native compiler and language-server executables with your account's permissions. Its virtual directory mappings are **not a sandbox**. Use trusted projects only. No Windows proof host or equivalent of the Linux namespace isolation is provided. Keep private SDK caches separate between users and trust domains: they can contain source-derived compiler outputs, layouts and diagnostics.
+
 Authenticate the installer as well as the archive. Keep the installation private: it contains a disposable debug identity and may cache the last signed debug APK. Never distribute the installation directory; distribute only artifacts produced by `ports/android/package.sh`. Use a separate protected release keystore. Hot reload gives an authorized ADB host permission to replace native code in a debug process; use only trusted hosts and devices. No Android binary or renderer is covered by an AnTT proof.
 
 ## Use with trusted inputs only

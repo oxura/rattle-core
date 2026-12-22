@@ -22,7 +22,7 @@ jobs:
       - name: Install bubblewrap
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap gcc-mingw-w64-x86-64-posix qemu-user-static
           # Ubuntu 24.04 can restrict user namespaces even inside this disposable
           # runner. Leave the system-wide switch alone; allow only packaged bwrap.
           if ! bwrap --unshare-all --ro-bind / / -- /bin/true &&
@@ -74,13 +74,26 @@ jobs:
         run: |
           export JAVA_HOME="$JAVA_HOME_17_X64"
           export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
-          ./ports/arm64/setup.sh
+          ./ports/arm64/setup.sh --windows
+          python3 -ISB ports/windows/link.py
           ./rattle doctor --install-android
-          ./ports/android/package.sh
+          python3 -B ports/android/tests/animation.py
+          ./ports/android/apk.py --native --probe ports/android/tests/pulse.c examples/pulse.rt
+          ./ports/android/package.sh --windows
           cp build/android/package/SHA256SUMS "$RUNNER_TEMP/android.sha256"
-          ./ports/android/package.sh
+          ./ports/android/package.sh --windows
           cmp "$RUNNER_TEMP/android.sha256" build/android/package/SHA256SUMS
           ./ports/android/tests/release.sh
+      - name: Pass the Windows SDK to the native runner
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-test-kit
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            build/android/package/*-windows-x86_64.zip
+            build/android/package/install-android.py
+            ports/windows/test_sdk.py
       - name: Rebuild the standard library from the checkout
         run: |
           sdk="$PWD/lsp/.toolchain/rattle"
@@ -95,3 +108,20 @@ jobs:
           python3 lsp/tests/verification.py ./lsp/dev.py
           python3 lsp/tests/edit.py ./lsp/dev.py
           python3 examples/warehouse/demo.py --verify
+
+  windows:
+    runs-on: windows-2025
+    needs: test
+    timeout-minutes: 20
+    steps:
+      # No checkout: upstream contains file names that NTFS cannot represent.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-test-kit
+      - name: Install and build on Windows x64
+        run: |
+          $env:JAVA_HOME = $env:JAVA_HOME_17_X64
+          $env:Path = "$env:JAVA_HOME\bin;$env:Path"
+          & "$env:ANDROID_HOME\cmdline-tools\latest\bin\sdkmanager.bat" 'platforms;android-36' 'build-tools;36.0.0' 'platform-tools' 'ndk;28.2.13676358'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -ISB ports/windows/test_sdk.py build/android/package

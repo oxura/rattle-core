@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: Apache-2.0
+// Host build adapted from Anthropic PBC's compiler/cli/rattle/src/build/whole.rt.
+#![dialect(Rust)]
+use base::ItemId;
+use cli::{disk, header::Kind, steps};
+use codegen::{Named, Unit};
+use limits::CompilationConfig;
+use mir_library::Bodies;
+
+fn link(args: &[String]) -> Result<(), String> {
+    let limits = CompilationConfig::default();
+    let mut versions = Vec::new();
+    let mut inputs = Vec::new();
+    let mut crates = Vec::new();
+    for path in &args[3..] {
+        let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
+        versions.push(version);
+        let mut functions = Vec::new();
+        for it in bodies.functions() {
+            let Some(source) = &it.source else { return Err(format!("missing body: {}", it.name.as_str())); };
+            functions.push(Named::new(it.id, it.name.clone(), source.function.clone()));
+        }
+        let declarations = bodies.declarations().iter().map(|it|
+            Named::new(it.id, it.name.clone(), it.declaration.clone())).collect();
+        crates.push(Unit::new(functions, declarations));
+        inputs.push(bodies);
+    }
+    steps::check_versions(&versions)?;
+    steps::check_ids(&crates, &args[1])?;
+    let program = backend::Program {
+        crates: &crates, hints: &inputs, assembly: &[], limits,
+        main: ItemId::root(&args[1]).child("main"), runtime: codegen::runtime_config(),
+    };
+    let config = backend::Config::dev(backend::DEFAULT_FUEL);
+    let result = backend::build(program, config, &mut Vec::new(), &pool::Pool::new(6))
+        .map_err(|e| format!("cannot emit Windows sections: {e:?}"))?;
+    disk::write_executable(&args[2], &result.bytes)
+}
+
+fn main() -> std::process::ExitCode {
+    cli::finish(link(&std::env::args().collect::<Vec<_>>()))
+}

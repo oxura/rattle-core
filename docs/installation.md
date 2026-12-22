@@ -83,7 +83,7 @@ The builder takes a private snapshot of regular `.rt` and `.rs` files under the 
 
 From your app directory, use the checkout's `lsp/dev.py diagnostics --workspace .` (with the full path to the script) or configure your editor to start it with `--stdio --workspace /path/to/my-app`. The [project loader](architecture.md#project-selection) recognizes the app as a library with UI dependencies. This checks Rattle source, not Android packaging, the device or a formal proof. The standalone language server archive does not include the UI SDK.
 
-`run` chooses the device's primary ABI, builds a debug APK, installs it with `adb install -r` and starts `android.app.NativeActivity` or its [opt-in system callback subclass](platforms.md#android-system-requests). Give `--serial emulator-5554` if several devices are attached. An x86-64 emulator needs the [patched translator](platforms.md#optional-android-llvm-experiment): pass `--llvm /path/to/rattle-arm64` or install it as `build/arm64/llvm/rattle-arm64` in the SDK checkout. This is native x86-64 code, not a test of ARM64 execution.
+`run` builds a debug APK, installs it with `adb install -r` and starts `android.app.NativeActivity` or its [opt-in system callback subclass](platforms.md#android-system-requests). Give `--serial emulator-5554` if several devices are attached. Linux targets the device's primary ABI. Native execution on an x86-64 emulator needs the Linux [patched translator](platforms.md#optional-android-llvm-experiment): pass `--llvm /path/to/rattle-arm64` or install it as `build/arm64/llvm/rattle-arm64` in the SDK checkout. The Windows kit builds only ARM64 APKs. An x86-64 emulator must explicitly advertise `arm64-v8a`; `run` labels this as translated execution.
 
 For an offline build without a device:
 
@@ -108,11 +108,11 @@ The builder verifies signed APKs, checks 16 KiB alignment and prints a SHA-256 d
 
 ### Rebuilding an app
 
-Run `rattle build apk --watch` for a signed debug APK after each save, or `rattle run android --watch` to install and relaunch it as well. Save a source file in the project tree, `rattle.toml` or a file in the `--images` directory. A compilation error leaves the last good APK in place. Stop with Ctrl-C. Restart the command after changing the SDK, toolchain or external inputs. Watch uses Linux inotify, not a polling loop or a background service.
+Run `rattle build apk --watch` for a signed debug APK after each save, or `rattle run android --watch` to install and relaunch it as well. Save a source file in the project tree, `rattle.toml` or a file in the `--images` directory. A compilation error leaves the last good APK in place. Stop with Ctrl-C. Restart the command after changing the SDK, toolchain or external inputs. Watch uses Linux inotify or Windows directory change notifications; it does not install a service.
 
 `--watch` replaces the APK and starts a new process when installing. Only state your app persists survives. A foreground JDK 17+ helper uses Android Build Tools' `apksig` to sign and verify debug APKs with APK Signature Scheme v2 and v3 (no legacy v1 JAR signature). It reads the local debug key, never the release key. It runs on the build machine, not in the app. The portable SDK prepares hash-checked Python bytecode for its own build tools alongside the signer setup. Release signing still uses `apksigner` directly.
 
-`run android` and `build apk` always type-check the application. SDK crates reuse checked interfaces, layouts and bodies when their sources, dependency interfaces and compiler match. In debug builds the model and renderer are separate objects in the same library. The builder caches Clang objects by preprocessed input and reuses unchanged GLES or Vulkan resources. A one-shot debug build can reuse the last verified signed APK when the full unsigned ZIP, key, signer and tool identities match and the cached bytes pass their digest check. It never takes a signature from the project directory. Alignment is checked on every build. Use `--no-cache` to force a fresh signature; release signatures are never reused.
+`run android` and `build apk` can reuse a successful frontend result when the entire private source snapshot (including paths), compiler identity, options, dependency interfaces and layouts match. Adding or removing a module invalidates the entry even if `main.rt` did not change. A missing or damaged output forces recompilation. A watch session instead retains compiler state across edits. In debug builds the model and renderer are separate objects in the same library. The builder caches Clang objects by preprocessed input and reuses unchanged GLES or Vulkan resources. A one-shot debug build can reuse the last verified signed APK when the full unsigned ZIP, key, signer and tool identities match and the cached bytes pass their digest check. It never takes a signature from the project directory. Alignment is checked on every build. Use `--no-cache` to force a fresh signature; release signatures are never reused.
 
 Use `--no-cache` to bypass the mutable native object cache. The portable SDK includes the app-independent ARM64 debug renderer for GLES and Vulkan and the UI library's checked interfaces, layouts and bodies. A mismatch in checksums, compilers or Rattle inputs forces recompilation from source. Source checkouts build these components locally. The SDK's private `build/android/objects/` directory contains compiled code from the last build of each configuration. Remove it between builds to clear the cache. The packaged debug signer also shares HotSpot class metadata between invocations (`signer.jsa` and `signer.key` in `build/android/`), not application objects. Keep the SDK user-writable and private: the checksums detect accidental corruption, not tampering by someone with write access to your tools.
 
@@ -150,7 +150,7 @@ Transfer the archive, `install-android.sh` and `SHA256SUMS` to a compatible Linu
 
 ```sh
 sha256sum -c SHA256SUMS
-bash install-android.sh rattle-android-sdk-0.2.0-rc.1-linux-x86_64.tar.gz
+bash install-android.sh rattle-android-sdk-0.2.0-rc.2-linux-x86_64.tar.gz
 export PATH="$HOME/.local/bin:$PATH"
 rattle --version
 rattle doctor
@@ -158,7 +158,38 @@ rattle doctor
 
 The installer checks the archive against its embedded digest, type-checks a starter without Android tools, then selects the kit via `~/.local/lib/rattle/current`. Set `RATTLE_PREFIX` to an absolute prefix to install elsewhere. A repeat install preserves the same kit's key and caches. New versions use a separate directory and debug identity. Android will not update an APK signed with a different key; back up app data before uninstalling. To remove the kit, remove the managed `bin/rattle` link and its `lib/rattle` directory only after preserving any needed keys. The installer never modifies shell profiles, `rattle-lsp` or an unrelated command.
 
-The candidate includes the combined Rattle frontend and ARM64 cross-linker, UI sources and checked library, Android host, two templates and the semantic server. It does not bundle Android Studio, Google's SDK/NDK, a JDK, signing keys, the optional native text libraries, the x86-64 LLVM translator or proof inputs. For installation and `check`, use the [base host prerequisites](#install-a-release) plus `flock` and `find`. This is a local candidate, not a published release. Maintainers can run `ports/android/tests/release.sh` after packaging to exercise a clean install, signed builds and failure paths.
+The candidate includes the combined Rattle frontend and ARM64 cross-linker, UI sources and checked library, Android host, three templates and the semantic server. It does not bundle Android Studio, Google's SDK/NDK, a JDK, signing keys, the optional native text libraries, the x86-64 LLVM translator or proof inputs. On Linux, use the [base host prerequisites](#install-a-release) plus `flock` and `find`. This is a local candidate, not a published release. Maintainers can run `ports/android/tests/release.sh` after packaging to exercise a clean install, signed builds and failure paths.
+
+### Windows x64 Android kit
+
+Use 64-bit Python 3.11+ on x64 Windows with AVX2. No WSL, administrator privileges or source checkout are required. Obtain the matching `install-android.py`, `rattle-android-sdk-0.2.0-rc.2-windows-x86_64.zip` and authenticated `SHA256SUMS`. Compare both hashes before executing the installer. In PowerShell:
+
+```powershell
+Get-FileHash -Algorithm SHA256 install-android.py, rattle-android-sdk-0.2.0-rc.2-windows-x86_64.zip
+py -3 -ISB install-android.py
+$env:Path = "$env:LOCALAPPDATA\Rattle\bin;$env:Path"
+rattle new trail --template pulse
+cd trail
+rattle check
+rattle doctor --install-android
+rattle build apk
+rattle run android --hot
+```
+
+The installer verifies the ZIP, checks a starter and selects a versioned installation via `rattle.cmd`. It does not edit the system PATH. Use `python` instead of `py -3` if Python is on PATH without the launcher. Set `RATTLE_PREFIX` before installation to choose a different absolute location; add its `bin` directory to PATH. Prefer short ASCII paths for the kit, JDK and Google tools: some Android tools still use narrow paths. The app directory can contain spaces and Unicode. Set `JAVA_HOME` to a JDK 17+ and `ANDROID_HOME` to the Android SDK (default `%LOCALAPPDATA%\Android\Sdk`). Install the Android command-line tools before using `--install-android`. Use an authorized ARM64 Android device, API 26 or newer.
+
+**Trusted projects only.** The [native Windows host](platforms.md#windows-android-host) does not isolate the compiler or provide the Linux proof host. `rattle lsp` runs on stdio in the project directory. If an editor cannot execute `.cmd` files directly, use `cmd.exe /d /c rattle lsp`. The optional Linux LLVM and native text paths are not in this kit.
+
+Maintainers build both archives from a Linux checkout. Install `gcc-mingw-w64-x86-64-posix` (Ubuntu) or another x64 MinGW-w64 GCC with GNU ld, then use the source prerequisites above:
+
+```sh
+./ports/arm64/setup.sh --windows
+python3 -ISB ports/windows/link.py
+./ports/android/package.sh --windows
+(cd build/android/package && sha256sum -c SHA256SUMS)
+```
+
+Run `python -ISB ports/windows/test_sdk.py build/android/package` on Windows with the Android packages installed. The CI job transfers only the matching installer, ZIP and test script to a Windows runner; the upstream source tree need not be representable on NTFS.
 
 ## Build the SDK locally
 

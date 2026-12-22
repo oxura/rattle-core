@@ -10,13 +10,23 @@ EXTENSIONS = ('.rt', '.rs')
 
 
 def directory(name, top):
-    return not name.startswith('.') and not (top and name == 'build')
+    # On Windows a pre-existing Build/ can be the staging directory itself.
+    return not name.startswith('.') and not (top and os.path.normcase(name) == 'build')
 
 
 def walk(root):
     def failed(error):
         raise error
 
+    if os.name == 'nt':
+        # Windows has no fwalk. Skip both directory symlinks and junctions,
+        # including on Python 3.11 where Path.is_junction is unavailable.
+        for path, children, names in os.walk(root, onerror=failed):
+            parent = Path(path)
+            children[:] = [d for d in children if directory(d, parent == root)
+                           and not (parent / d).lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT]
+            yield parent, None, names
+        return
     # File-descriptor-relative opens keep symlink swaps out of the snapshot.
     for path, children, names, fd in os.fwalk(root, onerror=failed):
         children[:] = [d for d in children if directory(d, path == str(root))]
@@ -35,24 +45,29 @@ class Sources:
         for parent, fd, names in walk(root):
             sub = parent.relative_to(root)
             for name in names:
-                if not name.endswith(EXTENSIONS):
+                if not os.path.normcase(name).endswith(EXTENSIONS):
                     continue
                 relative = sub / name
-                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                path = parent / name if fd is None else name
+                info = os.stat(path, dir_fd=fd, follow_symlinks=False)
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError(f'expected a regular source file: {relative}')
                 seen.add(relative)
                 stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                if self.files.get(relative) == stamp:
+                # Windows ctime is creation time. A same-size edit can restore
+                # mtime, so don't reuse a snapshot based on those fields.
+                if fd is not None and self.files.get(relative) == stamp:
                     continue
                 target = self.folder / relative
                 target.parent.mkdir(exist_ok=True, parents=True)
-                source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                flags = os.O_BINARY if fd is None else os.O_NOFOLLOW | os.O_NONBLOCK
+                source = os.open(path, os.O_RDONLY | flags, dir_fd=fd)
                 with os.fdopen(source, 'rb') as stream:
                     if not os.path.samestat(os.fstat(source), info):
                         raise ValueError(f'source replaced while reading: {relative}')
                     content = stream.read()
-                    if os.fstat(source).st_ctime_ns != info.st_ctime_ns:
+                    after = os.fstat(source)
+                    if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != stamp[2:]:
                         raise ValueError(f'source changed while reading: {relative}')
                 self.files.pop(relative, None)
                 target.write_bytes(content)

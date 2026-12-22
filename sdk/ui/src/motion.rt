@@ -13,16 +13,76 @@ pub struct Motion {
     pub scale: u16, pub opacity: u8,
 }
 
+/// Time-based interpolation. EaseInOut is the smooth step used by animated_panel.
+#[derive(Clone, Copy)]
+pub enum Easing { EaseInOut, Linear, EaseIn, EaseOut }
+
+/// A native, one-shot response to a changed target. No per-frame model calls.
+#[derive(Clone, Copy)]
+pub struct Animation { curve: u32, parameters: u32, wait: u16 }
+
+impl Animation {
+    pub const SNAP: Self = Self { curve: 0, parameters: 0, wait: 0 };
+
+    /// Zero duration snaps, even with a delay.
+    pub fn tween(millis: u16, easing: Easing) -> Self {
+        Self { curve: easing as u32, parameters: millis as u32, wait: 0 }
+    }
+
+    /// Unit mass; stiffness in 1/s² (1..10000), damping in 1/s (1..200).
+    /// Values are clamped; zero stiffness snaps. For example (400, 40)
+    /// is critically damped, (400, 24) overshoots. Settles within four seconds.
+    pub fn spring(stiffness: u16, damping: u16) -> Self {
+        let parameters = stiffness.min(10000) as u32 | ((damping.clamp(1, 200) as u32) << 16);
+        Self { curve: 4, parameters, wait: 0 }
+    }
+
+    /// Hold the current pose before starting. Replaces any previous delay.
+    pub fn delay(mut self, millis: u16) -> Self {
+        self.wait = millis;
+        self
+    }
+
+    // The middle byte selects the page transition; panel records leave it zero.
+    fn spec(self) -> u32 { self.curve | ((self.wait as u32) << 16) }
+}
+
+/// Direction of the incoming page. FadeThrough uses its canvas color.
+#[derive(Clone, Copy)]
+pub enum Transition { SlideLeft, SlideRight, WipeUp, FadeThrough }
+
 impl<'a, M: Copy> Screen<'a, M> {
     /// Reserve a full-width passive slot and transform its entire Element tree.
     /// Lay out the tree at the slot size; the destination is in dp, not pixels.
     /// Keep the key stable. First mount, disabled motion and zero duration snap
     /// to the target. Retargeting starts from the current interpolated pose.
     pub fn animated_panel(&mut self, key: u32, slot_height: u32, target: Motion, millis: u16, root: &Element) {
+        self.motion_panel(key, slot_height, target, Animation::tween(millis, Easing::EaseInOut), root);
+    }
+
+    /// Like animated_panel, with explicit timing. A spring retargeted without
+    /// a delay keeps its current velocity. Paint may overshoot; alpha saturates.
+    pub fn motion_panel(&mut self, key: u32, slot_height: u32, target: Motion, animation: Animation, root: &Element) {
         let xy = target.x as u16 as u32 | ((target.y as u16 as u32) << 16);
         let size = target.width.min(65535) | (target.height.min(65535) << 16);
         self.widget(53, xy, size, "");
-        self.widget(54, target.scale as u32 | ((target.opacity as u32) << 16), millis as u32, "");
+        // Preserve the original two-record encoding for smooth steps.
+        let spec = animation.spec();
+        let millis = if spec == 0 { animation.parameters } else { 0 };
+        self.widget(54, target.scale as u32 | ((target.opacity as u32) << 16), millis, "");
+        if spec != 0 { self.widget(57, spec, animation.parameters, ""); }
         self.panel(key, slot_height, root);
+    }
+
+    /// Start a scene page and choose how it enters on an ID change.
+    pub fn transition_page(&mut self, id: u32, style: Transition, animation: Animation) {
+        self.scene_page(id);
+        self.transition(style, animation);
+    }
+
+    /// Call once immediately after scene_page or themed_page in a full frame.
+    /// First mount, reduced motion and Animation::SNAP skip the transition.
+    pub fn transition(&mut self, style: Transition, animation: Animation) {
+        self.widget(58, animation.spec() | ((style as u32) << 8), animation.parameters, "");
     }
 }

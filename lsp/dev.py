@@ -1,9 +1,8 @@
 #!/usr/bin/env -S python3 -E -s -S -B
-"""Rattle language server and semantic toolkit for x86-64 Linux."""
+"""Rattle language server and semantic toolkit."""
 
 import argparse
 import ast
-import fcntl
 import hashlib
 import json
 import os
@@ -22,7 +21,8 @@ OUT = ROOT / 'build'
 # Experimental packages carry only the cross-built engine. Never select it over a source build.
 ARM_ENGINE = OUT / 'rattle-lsp-aarch64'
 ARM_PACKAGE = ARM_ENGINE.is_file() and not (ROOT / 'src/main.rt').is_file()
-ENGINE = ARM_ENGINE if ARM_PACKAGE else OUT / 'rattle-lsp'
+WIN = os.name == 'nt'
+ENGINE = ARM_ENGINE if ARM_PACKAGE else OUT / ('rattle-lsp.exe' if WIN else 'rattle-lsp')
 ANDROID_PACKAGE = (ROOT.parent / 'ports/android/VERSION').is_file() and not (ROOT / 'src/main.rt').is_file()
 INTERFACES = ROOT.parent / 'sdk/android' if ANDROID_PACKAGE else OUT / 'interfaces'
 LIBS = 'core,os,access,heap,global,alloc,std'
@@ -217,7 +217,7 @@ def crates(repo, targets, package='', manifests=None):
 def _digest(paths):
     result = hashlib.sha256()
     for path in paths:
-        result.update(os.fsencode(path.relative_to(ROOT.parent)) + b'\0')
+        result.update(path.relative_to(ROOT.parent).as_posix().encode('utf-8') + b'\0')
         with path.open('rb') as source:
             result.update(hashlib.file_digest(source, 'sha256').digest())
     return result.digest()
@@ -312,19 +312,21 @@ def _plain(workspace):
             raise ValueError(f'ambiguous {file}: specify the roots in BUILD.bazel')
         if not (workspace / roots[0]).resolve().is_relative_to(workspace):
             raise ValueError(f'{roots[0]} escapes workspace')
-        units.append(dict(name=name + ('_main' if units else ''), root=str(roots[0]), package='',
+        units.append(dict(name=name + ('_main' if units else ''), root=Path(roots[0]).as_posix(), package='',
                           binary=file == 'main.rt', deps=[0] if units else [], interfaces=[], std=True))
     if not units:
         raise ValueError('no lib.rt or main.rt in workspace or src/; specify --target //package:name')
     return units
 
 
-def android_ui_digest():
+def android_ui_digest(linker=None):
     # One identity for the editor and the Android compiler. The kit contains
     # the combined frontend, not another copy of the bootstrap compiler.
     repo = ROOT.parent
     dest = repo / 'sdk/android'
-    inputs = [repo / 'ports/android/apk.py', repo / 'ports/arm64/build.py', repo / 'build/arm64/arm64-link',
+    if linker is None:
+        linker = repo / 'build/arm64' / ('arm64-link.exe' if WIN else 'arm64-link')
+    inputs = [repo / 'ports/android/apk.py', repo / 'ports/arm64/build.py', linker,
               repo / UI.package / 'BUILD.bazel', *sorted((SDK / 'lib').glob('*.rt[ic]')),
               *sorted((repo / UI.package).rglob('*.rt'))]
     for label in crates(repo, [UI]):
@@ -357,6 +359,7 @@ def _android(workspace, box):
         if (INTERFACES / 'ui.sha256').read_text().strip() != android_ui_digest():
             raise ValueError('Android SDK interfaces have changed; reinstall the SDK or rebuild from source')
     else:
+        import fcntl
         compiler = SANDBOX + ['--ro-bind', SDK, '/sdk', '--ro-bind', repo / 'sdk', '/src/sdk']
         lock = os.open(OUT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
@@ -406,7 +409,7 @@ def _project(workspace, targets, box):
     units = []
     for target, crate in graph.items():
         indices[target] = len(units)
-        units.append(dict(name=target.name, package=target.package, root=str(crate.root), binary=crate.binary,
+        units.append(dict(name=target.name, package=target.package, root=crate.root.as_posix(), binary=crate.binary,
                           std=STD in crate.deps, const_eval=crate.const_eval, proof_unsupported=crate.proof_unsupported,
                           deps=[indices[dep] for dep in crate.deps if dep not in SDK_LIBS],
                           interfaces=[SDK_LIBS[dep] + '.rti' for dep in crate.deps
@@ -445,12 +448,12 @@ def _fingerprint(plan):
 
 
 def _launch(workspace, targets, mode=None, params=None):
-    box = SANDBOX + [
-        '--ro-bind', SDK / 'lib', '/sdk/lib', '--ro-bind', ENGINE, '/rattle-lsp',
-    ]
-    server = ['/rattle-lsp', '/sdk/lib']
+    box = []
     if workspace is None:
-        os.execvp('bwrap', box + server)
+        if WIN:
+            sys.exit(subprocess.call([ENGINE, '--mount', '/sdk/lib', SDK / 'lib', '--', '/sdk/lib']))
+        os.execvp('bwrap', SANDBOX + ['--ro-bind', SDK / 'lib', '/sdk/lib', '--ro-bind', ENGINE,
+                                     '/rattle-lsp', '/rattle-lsp', '/sdk/lib'])
 
     repo, units, manifests, plain = _project(workspace.resolve(), targets, box)
     plan = dict(root=repo.as_uri() + '/', crates=units)
@@ -458,6 +461,20 @@ def _launch(workspace, targets, mode=None, params=None):
         plan['manifests'] = [{'path': path, 'text': text} for path, text in sorted(manifests.items())]
         plan['plain'] = plain
         plan['fingerprint'] = _fingerprint(plan)
+    if WIN:
+        # Keep the launcher alive until the PE has consumed the plan. These
+        # path mappings do not provide Linux namespace or proof isolation.
+        with TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'project.json'
+            src.write_bytes(json.dumps(plan, separators=(',', ':')).encode())
+            cmd = [ENGINE, '--mount', '/sdk/lib', SDK / 'lib', '--mount', '/workspace', repo,
+                   '--mount', '/project.json', src]
+            for i in range(0, len(box), 3):
+                cmd.extend(['--mount', box[i+2], box[i+1]])
+            cmd.extend(['--cwd', '/workspace', '--', '/sdk/lib', '/project.json'])
+            cmd.extend(arg for arg in (mode, params) if arg is not None)
+            sys.exit(subprocess.call(cmd))
+    box = SANDBOX + ['--ro-bind', SDK / 'lib', '/sdk/lib', '--ro-bind', ENGINE, '/rattle-lsp'] + box
     if mode in ('verify', 'proof', 'edit', 'mcp'):
         sys.dont_write_bytecode = True
         import proof_host
@@ -479,11 +496,13 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     operations = ('search', 'inspect', 'context', 'diagnostics', 'impact', 'preview', 'verify', 'proof', 'edit')
     actions = ['mcp', *operations]
-    if not ARM_PACKAGE:
+    if not ARM_PACKAGE and not WIN:
         actions.insert(0, 'setup-proof')
-    if (ROOT / 'src/main.rt').is_file():
+    if not WIN and (ROOT / 'src/main.rt').is_file():
         actions.insert(0, 'build')
     platform = 'aarch64-linux experimental' if ARM_PACKAGE else 'x86_64-linux'
+    if WIN:
+        platform = 'x86_64-windows'
     parser.add_argument('--version', action='version', version=f'rattle-lsp 0.1.0 (Rattle 3237c14, {platform})')
     parser.add_argument('action', nargs='?', choices=actions)
     parser.add_argument('--stdio', action='store_true', help='serve LSP on standard input/output (default)')

@@ -1,0 +1,67 @@
+--- a/runtime/src/linux.rt
++++ b/runtime/src/linux.rt
+@@ -7,7 +7,10 @@
+ ghost { from Rattle.assembler.specs.Labels use IsMade, SettlesWithin };
+ ghost { use Rattle.runtime.specs.Routines as spec };
+ 
+-use assembler::Instruction::{Alu, Mov, Syscall};
++// Windows host: resolve the platform call through the COFF image's first word.
++use assembler::Instruction::{Alu, CallIndirect, Lea, Mov};
++use assembler::Register::{R11, Rsp};
++use object::{Marker, Symbol};
+ use assembler::Register::Rax;
+ use assembler::Source::Imm;
+ use assembler::{AluOp, Assembler, Condition, Label, RelativeOp};
+@@ -51,7 +54,12 @@
+     ensures settles { SettlesWithin asm.old asm.new 32 }
+ {
+     asm.emit(Mov(Rax, Imm(number as i32)));
+-    asm.emit(Syscall);
++    // Preserve the two scratch words below rsp used by spawn and panic reporting.
++    asm.emit(Lea(Rsp, crate::at(Rsp, -32)));
++    asm.refer(RelativeOp::LoadAddress(R11), Symbol::Marker(Marker::LoadAddress));
++    asm.emit(Mov(R11, assembler::Source::Mem(crate::at(R11, 0))));
++    asm.emit(CallIndirect(R11));
++    asm.emit(Lea(Rsp, crate::at(Rsp, 32)));
+ }
+ 
+ /// An error is a negative result.
+--- a/runtime/src/thread.rt
++++ b/runtime/src/thread.rt
+@@ -308,7 +308,10 @@
+     asm.emit(Mov(R10, Reg(R9)));
+     asm.emit(Mov(Rax, Mem(at(R10, -8))));
+     asm.emit(CallIndirect(Rax));
+-    end_child(asm, reserve);
++    // The Windows gate retires this stack from the OS-owned thread stack.
++    // Never publish the stack to a reuse slot while still running on it.
++    asm.emit(Mov(Rdi, Reg(Rbx)));
++    linux::call(asm, SYS_EXIT);
+ }
+ 
+ /// The thread gives up its own stack, and doesn't touch it again before it exits. No signal has a
+--- a/link/src/elf.rt
++++ b/link/src/elf.rt
+@@ -92,16 +92,13 @@
+     ensures size { FitsIn (padded_total sizes.now) result }
+     ensures loads { WhenLoaded result (spec.MapsBody sizes.now entry body) }
+ {
+-    let build_id = build_id::compute(sizes, entry, &body, &symbols, pool);
+-    let sections = SectionTable::new(sizes, &symbols);
+-
+-    let mut file = Rope::new();
+-    file.push(first_page(sizes, entry, sections.offset(), build_id));
++    // Windows target: emit a section plan, not ELF headers or symbols.
++    // The PE linker supplies the first page and resolves the Win32 gate.
++    let mut header = Vec::new();
++    put_u64s(&mut header, &[entry, sizes.start(Section::Text), sizes.start(Section::Data),
++                            sizes.start(Section::Bss), sizes.locals_end(), sizes.align()]);
++    let mut file = Rope::from_vec(header);
+     file.append(body);
+-
+-    file.append(symbols.entries);
+-    file.append(symbols.names);
+-    file.push(sections.into_bytes());
+     file
+ }
+ 

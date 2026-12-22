@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A pocket activity log. No network, generated events or simulated sensor data.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Text, Writer};
+use ui::controls::{solid, Button, Theme};
+use ui::motion::{Animation, Easing, Motion, Transition};
+use ui::scene::{Align::*, Brush, Cell, Element::*, Segment::*, Symbol, Vector as Path, Weight::*};
+
+const LIME: u32 = 0xffd7fa72;
+const INK: u32 = 0xff131816;
+const SPORT: [&str; 3] = ["Walk", "Run", "Ride"];
+const GOAL: u32 = 150;
+
+pub struct App {
+    history: bool,
+    sport: u8,
+    minutes: u32,
+    log: [(u8, u8); 24],
+    count: usize,
+}
+
+#[derive(Clone, Copy)]
+pub enum Action { Pick(u8), Duration, Log, History, Back, Undo, NewWeek }
+
+fn landscape(ui: &mut Screen<Action>, total: u32) {
+    // A moving sun, haze, two ridges and the trail share a 320 x 140 view box.
+    let y = 91 - (total.min(GOAL) * 50 / GOAL) as i16;
+    let sun = [Move(192,y), Cubic(192,y-26,213,y-47,239,y-47), Cubic(265,y-47,286,y-26,286,y),
+        Cubic(286,y+26,265,y+47,239,y+47), Cubic(213,y+47,192,y+26,192,y), Close];
+    let clip = [Move(0,0), Line(320,0), Line(320,140), Line(0,140), Close];
+    let haze = Path { width: 320, height: 140, path: &sun, mask: &clip, stroke: 0,
+        brush: Brush::Solid(0xaaff814c), blur: 24 };
+    let disc = Path { path: &sun, brush: Brush::Vertical(0xfffff5ba, 0xffff9a6b), blur: 0, ..haze };
+    let far = [Move(0,44), Quad(38,37,88,71), Cubic(133,99,154,44,202,71),
+        Cubic(260,85,265,27,320,31), Line(320,140), Line(0,140), Close];
+    let ridge = Path { path: &far, brush: Brush::Linear(0xffb8bf96, 0xff9dac9b), ..disc };
+    let mid = [Move(0,80), Cubic(81,32,116,106,193,84), Quad(275,42,320,78), Line(320,140), Line(0,140), Close];
+    let hill = Path { path: &mid, brush: Brush::Vertical(0xff587867, 0xff253830), ..disc };
+    let near = [Move(0,79), Cubic(46,78,71,123,172,103), Quad(263,66,320,94), Line(320,140), Line(0,140), Close];
+    let ground = Path { path: &near, brush: Brush::Linear(INK, 0xff263e32), ..disc };
+    let river = [Move(207,78), Cubic(294,91,101,92,158,114), Quad(199,130,96,147),
+        Line(33,147), Cubic(261,111,6,120,207,91), Quad(252,86,207,78), Close];
+    let trail = Path { path: &river, brush: Brush::Vertical(0xffe4dda1, LIME), ..disc };
+    let birds = [Move(59,28), Quad(68,28,71,34), Quad(74,27,85,26), Move(89,41),
+        Quad(95,41,98,45), Quad(102,40,107,40)];
+    let flock = Path { path: &birds, brush: Brush::Solid(INK), stroke: 2, ..disc };
+    let art = [Surface(solid(0xffebbb94, 0), &Space), Vector(&haze), Vector(&disc),
+        Vector(&ridge), Vector(&hill), Vector(&ground), Vector(&trail), Vector(&flock)];
+    let width = ui.width().min(520);
+    let height = width * 140 / 320;
+    let target = Motion { x: ((ui.width() - width) / 2) as i16, y: 0, width, height,
+        scale: if total >= GOAL { 96 } else { 100 }, opacity: 255 };
+    ui.motion_panel(2, height, target, Animation::spring(400, 24), &Stack(&art));
+}
+
+impl App {
+    fn dashboard(&self, ui: &mut Screen<Action>, t: Theme) {
+        let mark = [Move(1,15), Line(8,15), Line(13,4), Line(18,26), Line(23,15), Line(31,15)];
+        let logo = Path { path: &mark, width: 32, height: 30, stroke: 3, mask: &[], blur: 0, brush: Brush::Solid(LIME) };
+        let header = [Cell(32, Pin(32, 30, Center, Center, &Vector(&logo))),
+            Cell(0, Type(26, Bold, Start, t.ink, "Pulse")),
+            Cell(ui.scaled(60), Type(15, Medium, End, t.muted, "History")), Cell(24, Icon(Symbol::History, t.muted))];
+        ui.scene_action(1, Action::History, false, ui.scaled(38) + 30, &Row(8, &header));
+        let total = self.log[..self.count].iter().fold(0, |n, &(_, value)| n + value as u32);
+        landscape(ui, total);
+        let amount = Text::<12>::number("", total, " min").unwrap();
+        let summary = [Cell(0, Type(34, Bold, Start, t.ink, amount.as_str())),
+            Cell(ui.scaled(84), Type(14, Medium, End, t.muted, "This week"))];
+        ui.measured_panel(3, &Inset(0, 6, &Row(6, &summary)));
+        let remaining = Text::<18>::number("", GOAL.saturating_sub(total), " min left").unwrap();
+        ui.goal_meter(4, t, "150 min goal", if total >= GOAL { "Goal met" } else { remaining.as_str() }, total, GOAL);
+        if self.count == self.log.len() {
+            ui.section(5, t, "Log full", "Start another week in History, or undo your last session.", 3);
+            ui.action_button(10, Action::History, t, Button::Primary, "Open history");
+            return;
+        }
+        ui.measured_panel(5, &Inset(0, 6, &Type(19, Bold, Start, t.ink, "Add activity")));
+        let choices = [(Action::Pick(0), SPORT[0]), (Action::Pick(1), SPORT[1]), (Action::Pick(2), SPORT[2])];
+        if ui.width() >= 144 { ui.tabs(6, t, self.sport as usize, &choices); }
+        else {
+            for (i, &(action, name)) in choices.iter().enumerate() {
+                ui.action_button(6 + i as u32, action, t, Button::Secondary, name);
+            }
+        }
+        let minutes = Text::<12>::number("", self.minutes, " min").unwrap();
+        let row = [Cell(0, Type(16, Regular, Start, t.muted, "Duration")),
+            Cell(0, Type(19, Bold, End, t.ink, minutes.as_str()))];
+        ui.measured_panel(9, &Inset(0, 5, &Row(8, &row)));
+        ui.slider(10, Action::Duration, t, "Duration in five-minute steps", self.minutes / 5 - 1, 23);
+        let title = Text::<30>::number("Log ", self.minutes, match self.sport {
+            0 => " min walk", 1 => " min run", _ => " min ride",
+        }).unwrap();
+        ui.scene_action(11, Action::Log, false, ui.scaled(28) + 28,
+            &Surface(solid(LIME, 16), &Type(18, Bold, Center, INK, title.as_str())));
+    }
+
+    fn history(&self, ui: &mut Screen<Action>, t: Theme) {
+        let heading = [Cell(28, Icon(Symbol::Back, LIME)), Cell(0, Type(22, Bold, Start, t.ink, "This week"))];
+        ui.scene_action(20, Action::Back, true, 24 + ui.scaled(36), &Row(8, &heading));
+        if self.count == 0 {
+            ui.section(21, t, "No sessions yet", "Log a walk, run or ride. Your activity stays on this device.", 3);
+            return;
+        }
+        for i in (0..self.count).rev() {
+            let (kind, duration) = self.log[i];
+            let amount = Text::<12>::number("", duration as u32, " min").unwrap();
+            let row = [Cell(0, Type(18, Medium, Start, t.ink, SPORT[kind as usize])),
+                Cell(0, Type(18, Bold, End, LIME, amount.as_str()))];
+            ui.measured_panel(30 + i as u32, &Inset(0, 4, &Surface(solid(t.surface, 14), &Inset(16, 12, &Row(8, &row)))));
+        }
+        ui.action_button(22, Action::Undo, t, Button::Secondary, "Undo last session");
+        ui.section(23, t, "Next week", "Starting a new week permanently clears every session in this log.", 3);
+        ui.action_button(24, Action::NewWeek, t, Button::Destructive, "Clear log and start over");
+    }
+}
+
+impl Application for App {
+    type Message = Action;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn persistent() -> bool { true }
+    fn init() -> Self { Self { history: false, sport: 0, minutes: 30, log: [(0, 0); 24], count: 0 } }
+    fn update(&mut self, event: Event<Action>) -> Reply {
+        match event {
+            Event::Press(Action::History) => self.history = true,
+            Event::Press(Action::Back) => self.history = false,
+            Event::Press(Action::Pick(sport)) if sport != self.sport => self.sport = sport,
+            Event::Slide(Action::Duration, ticks) if ticks <= 23 => self.minutes = (ticks + 1) * 5,
+            Event::Press(Action::Log) if self.count < self.log.len() => {
+                self.log[self.count] = (self.sport, self.minutes as u8);
+                self.count += 1;
+                return Reply::RENDER.save();
+            }
+            Event::Press(Action::Undo) if self.count > 0 => {
+                self.count -= 1;
+                return Reply::RENDER.save();
+            }
+            Event::Press(Action::NewWeek) => {
+                *self = Self::init();
+                return Reply::RENDER.save();
+            }
+            _ => return Reply::QUIET,
+        }
+        Reply::RENDER
+    }
+    fn view(&self, ui: &mut Screen<Action>) {
+        let t = Theme { canvas: INK, surface: 0xff2e3934, ink: 0xfff8f9ed, muted: 0xffb6c2b8,
+            accent: LIME, on_accent: INK, track: 0xff202925, radius: 16, gap: 8, ..ui.theme() };
+        ui.themed_page(if self.history { 2 } else { 1 }, t);
+        ui.transition(if self.history { Transition::SlideLeft } else { Transition::SlideRight },
+            Animation::tween(260, Easing::EaseInOut));
+        if self.history { self.history(ui, t); } else { self.dashboard(ui, t); }
+    }
+    fn save(&self, out: &mut Writer) {
+        out.byte(self.count as u8);
+        for &(sport, minutes) in &self.log[..self.count] { out.byte(sport); out.byte(minutes); }
+    }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let mut app = Self::init();
+        app.count = input.byte()? as usize;
+        if app.count > app.log.len() { return None; }
+        for slot in &mut app.log[..app.count] {
+            let sport = input.byte()?;
+            let minutes = input.byte()?;
+            if sport >= 3 || minutes == 0 || minutes > 120 || minutes % 5 != 0 { return None; }
+            *slot = (sport, minutes);
+        }
+        Some(app)
+    }
+}

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Build Android apps on Windows x64 without WSL using the [experimental Windows kit](docs/installation.md#windows-x64-android-kit). The compiler and language server are native PE executables. Use trusted inputs only.
+- Try `rattle new trail --template pulse` for [vector paths, masks, blur, wrapped type, spring motion and page transitions](docs/platforms.md#designing-a-scene).
+- Reuse checked application bodies on exact snapshot matches, including module paths and dependencies. A failed build does not replace the last good APK.
+
 - Prepare the [Android SDK release candidate](docs/installation.md#move-the-android-sdk-to-another-machine) with an offline installer, `rattle doctor`, `check` and `lsp`. Ship the combined ARM64 frontend, checked UI library and optional callback DEX instead of a second bootstrap compiler.
 - Design [responsive scenes](docs/platforms.md#designing-a-scene) with custom type, anchored elements and layered canvases. Try `rattle new poster --template studio`.
 - Group background tasks and cancel computation cooperatively. Reuse resident textures and batch compatible draws. Compare [sustained input](docs/platforms.md#sustained-input) with Kotlin Compose.

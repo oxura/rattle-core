@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native scene recorder. Pack the same instances for GLES and Vulkan;
 //! the build selects the scene_gpu implementation.
-use crate::{Host, Spring};
-use crate::frame::{Page, Row, Transform, record, word};
+use crate::Host;
+use crate::frame::{Animation, Page, Row, Transform, Transition, Travel, record, word};
 
 unsafe extern "C" {
     fn rattle_assets(h: *const Host) -> *mut u8;
@@ -22,6 +22,7 @@ struct Mask {
 // fragments keep their direct slots; other buckets compare the full key.
 const DIGITS: usize = 60;
 const HEADS: usize = DIGITS + 256;
+const VECTOR: u32 = 1 << 31; // low word is raster height, not a text style
 
 const HEADER: usize = 7;
 const BATCH: usize = 512;
@@ -42,7 +43,7 @@ pub struct Display {
     commands: Vec<u32>, start: usize, source: Option<u32>, basis: [u32; 11], need_basis: bool,
     masks: Vec<Mask>, keys: Vec<u8>, heads: [u16; HEADS],
     generation: u32, skyline: [u16; 64], width: i32, height: i32,
-    transition: Option<Spring>, retained: [Option<Retained>; 9],
+    transition: Option<(Transition, Travel)>, retained: [Option<Retained>; 9],
     images: *mut u8, pending: bool,
 }
 
@@ -203,7 +204,14 @@ impl Display {
         let (x, y) = if let Some(at) = self.place(w, rows) { at } else {
             // Submit every user of the old pixels before replacing them.
             self.flush()?;
-            let limit = h.px(256).clamp(512, 2048).max(rows);
+            let mut limit = h.px(256).clamp(512, 2048).max(rows);
+            // Several full-width paths can exhaust the normal text budget.
+            // Grow only under pressure, before evicting the same layers on
+            // every frame. The shared R8 atlas still tops out at 4 MiB.
+            if self.height >= limit && self.height < 2048 &&
+                (style & VECTOR != 0 || self.masks.iter().any(|m| m.style & VECTOR != 0)) {
+                limit = 2048;
+            }
             if self.height < limit {
                 self.height = (self.height * 2).min(limit).max(rows);
                 self.allocate()?;
@@ -332,7 +340,7 @@ impl Display {
         let zy = m.height / r.height as f32 * m.scale;
         let zoom = if zx < zy { zx } else { zy };
         self.basis = [scene_gpu::geometry::MOTION, x.to_bits(), top.to_bits(), (sx * zx).to_bits(),
-            (sy * zy).to_bits(), zoom.to_bits(), (m.opacity + 0.5) as u32, 0, 0, 0, 0];
+            (sy * zy).to_bits(), zoom.to_bits(), ((m.opacity + 0.5) as u32).min(255), 0, 0, 0, 0];
         self.need_basis = true;
         Some(sx)
     }
@@ -353,7 +361,16 @@ impl Display {
         while !data.is_empty() {
             let (op, xy, size, p) = record(&mut data)?;
             let rect = [(xy & 65535) as f32, (xy >> 16) as f32, (size & 65535) as f32, (size >> 16) as f32];
-            if op == 51 {
+            if op == 55 {
+                if p.len() < 21 || p[8] > 3 { return None; }
+                // Cache at layout size: moving, resizing or recoloring a
+                // retained vector needs no new path raster during a tween.
+                let width = (rect[2] * scale + 0.5) as i32;
+                let height = ((rect[3] * h.dp() + 0.5) as u32).clamp(1, 2046);
+                let i = self.mask(h, &p[9..], VECTOR | height, width)?;
+                let mask = &self.masks[i];
+                self.draw(2, rect, word(p), word(&p[4..]), p[8] as f32, 0.0, Sample::Mask(mask.xy, mask.size))?;
+            } else if op == 51 {
                 let (amount, color, running) = page.meter(r, h);
                 self.pending |= running;
                 let bg = if inverse { 0x52ffffff } else { (h.ink() & 0xffffff) | 0x26000000 };
@@ -402,7 +419,11 @@ impl Display {
                         self.draw(5, rect, word(p), word(p), 0.0, 0.0, Sample::Mask(mask.xy, mask.size))?;
                         continue;
                     }
-                    (spec & 255, spec >> 8, word(p), &p[8..])
+                    // Alignment is baked into wrapped masks, not single-line runs.
+                    let align = (spec >> 8) & 3;
+                    let lines = (spec >> 17) & 7;
+                    let layout = if lines == 0 { 0 } else { (lines | (align << 3)) << 16 };
+                    (spec & 255 | layout, align, word(p), &p[8..])
                 } else {
                     let style = if op >= 40 { op - 33 } else if inverse { op - 32 } else { op - 26 };
                     let color = if inverse { 0xffffffff } else if style == 2 { h.muted() }
@@ -464,10 +485,14 @@ impl Display {
         Some(())
     }
 
+    fn scene(&mut self, h: &Host, shift: f32) {
+        self.command(2, 0, &[0, h.width as u32, h.height as u32, 0, shift.to_bits()]);
+    }
+
     fn page(&mut self, h: &Host, p: &Page, selected: u32, shift: f32, pull: i32) -> Option<()> {
         let w = h.width as f32;
         let height = h.height as f32;
-        self.command(2, 0, &[0, h.width as u32, h.height as u32, 0, shift.to_bits()]);
+        self.scene(h, shift);
         let origin = p.origin(h) + pull;
         let view = p.view(h);
         let cache = p.layer == 35 && p.bar == 0 && selected == 0 && p.images == 0 && p.groups.is_empty();
@@ -518,15 +543,25 @@ impl Display {
         if p.layer != 35 { self.command(8, 0, &[]); }
         Some(())
     }
-    pub fn capture(&mut self, h: &Host, previous: &Page, drag: i32) -> Option<()> {
+    pub fn capture(&mut self, h: &Host, previous: &Page, drag: i32,
+                   entry: Option<(Transition, Animation)>) -> Option<()> {
+        let (style, animation) = entry.unwrap_or((
+            if previous.back.is_some() { Transition::SlideRight } else { Transition::SlideLeft },
+            Animation::NAVIGATION));
+        let from = match style {
+            Transition::SlideLeft => h.width,
+            Transition::SlideRight => drag - h.width,
+            Transition::WipeUp => h.height,
+            Transition::FadeThrough => 510,
+        };
+        if from == 0 || animation.snap() { return Some(()); }
         let size = [h.width as u32, h.height as u32];
         self.command(5, 1, &size);
         self.command(6, 0, &[]);
         self.page(h, previous, 0, 0.0, 0)?;
         self.command(5, 2, &size);
         self.command(3, 0, &[0, 0]);
-        let from = if previous.back.is_some() { drag - h.width } else { h.width };
-        self.transition = Some(Spring::new(h.now, from, 0));
+        self.transition = Some((style, Travel::new(h.now, from, animation)));
         Some(())
     }
     pub fn present(&mut self, h: &Host, page: &Page, modal: Option<&Page>, selected: u32, pull: i32, drag: i32) -> Option<u64> {
@@ -534,15 +569,40 @@ impl Display {
         self.command(5, 0, &[h.width as u32, h.height as u32, h.left, h.bottom]);
         if modal.is_some() || h.animate == 0 || drag > 0 { self.transition = None; }
         let mut shift = drag as f32;
-        if let Some(ref mut motion) = self.transition {
-            if let Some(next) = motion.step(h.now) {
-                shift = next as f32;
+        let mut clip = false;
+        let mut incoming = true;
+        let mut fade = 0;
+        if let Some((style, ref motion)) = self.transition {
+            if let Some(next) = motion.sample(h.now) {
                 self.command(6, 0, &[]);
-                self.command(3, 0, &[0, 1]);
+                // A fade switches scenes behind a fully opaque canvas.
+                // Never blend individual glyphs or retain a tinted page.
+                if !matches!(style, Transition::FadeThrough) || next > 255.0 {
+                    self.command(3, 0, &[0, 1]);
+                }
+                match style {
+                    Transition::SlideLeft | Transition::SlideRight => shift = next,
+                    Transition::WipeUp => {
+                        let top = (next as i32).clamp(0, h.height);
+                        self.command(7, h.width as u32, &[h.height as u32 + h.bottom, top as u32,
+                            (h.height - top) as u32, 0, h.left]);
+                        clip = true;
+                    }
+                    Transition::FadeThrough => {
+                        incoming = next <= 255.0;
+                        let alpha = if incoming { next } else { 510.0 - next };
+                        fade = (alpha as i32).clamp(0, 255) as u32;
+                    }
+                }
             } else { self.transition = None; }
         }
         if self.transition.is_none() { self.command(6, 1, &[]); }
-        self.page(h, page, if modal.is_some() { 0 } else { selected }, shift, 0)?;
+        if incoming { self.page(h, page, if modal.is_some() { 0 } else { selected }, shift, 0)?; }
+        else { self.scene(h, 0.0); }
+        if clip { self.command(8, 0, &[]); }
+        if fade != 0 {
+            self.solid([0.0, 0.0, h.width as f32, h.height as f32], (page.color & 0xffffff) | (fade << 24), 0.0)?;
+        }
         if let Some(top) = modal { self.page(h, top, selected, 0.0, pull)?; }
         self.flush()?;
         if !self.images.is_null() { unsafe { rattle_images_presented(self.images); } }

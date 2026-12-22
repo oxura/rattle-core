@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -215,7 +216,16 @@ static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
     return complete(h, op, status, leading && op == MOVE);
 }
 
+// Results can arrive after a long idle interval. A newly retargeted track
+// must start at delivery, not at the last touch or Choreographer frame.
+static void result_time(struct host *h) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    h->now = t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
 void job_result(struct host *h, uint32_t token, uint32_t n) {
+    result_time(h);
     dispatch(h, 16, token, n);
 }
 
@@ -354,8 +364,10 @@ void android_main(struct android_app *app) {
         int events;
         int id = ALooper_pollOnce(-1, NULL, &events, (void **)&source);
         // A wake can coincide with another source, including a save request.
-        if (h.editor.submitted && !h.failed)
+        if (h.editor.submitted && !h.failed) {
+            result_time(&h);
             complete(&h, EDIT, editor_deliver(&h), false);
+        }
 #ifdef RATTLE_HOT
         if (id == LOOPER_ID_USER && initialized && reload_receive(&h, reload))
             complete(&h, FRAME, OK | REDRAW, false);

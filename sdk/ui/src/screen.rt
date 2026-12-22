@@ -116,7 +116,7 @@ impl<'a, M: Copy> Screen<'a, M> {
         if self.label != 0 { self.out.close_label(self.label); }
     }
 
-    // [kind:u8, key:u32, argument:u32, UTF-8 length:u16, label...], little endian.
+    // [kind:u8, key:u32, argument:u32, byte length:u16, payload...], little endian.
     pub(crate) fn widget(&mut self, kind: u8, key: u32, arg: u32, label: &str) {
         self.close();
         let [k0, k1, k2, k3] = key.to_le_bytes();
@@ -124,6 +124,11 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.label = self.out.used + 9;
         self.out.append(&[kind, k0, k1, k2, k3, a0, a1, a2, a3, 0, 0]);
         self.out.append(label.as_bytes());
+    }
+
+    pub(crate) fn part(&mut self, kind: u8, xy: u32, size: u32) -> &mut Writer<'a> {
+        self.widget(kind, xy, size, "");
+        &mut self.out
     }
 
     pub(crate) fn material(&mut self, xy: u32, size: u32, from: u32, to: u32, effect: u32) {

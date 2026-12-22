@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Foreground Android build sessions. Only --hot uses the private device channel."""
+import base64
 from contextlib import ExitStack, closing, nullcontext
 import ctypes
 import os
@@ -19,7 +20,7 @@ import incremental
 
 
 class Compiler:
-    """Own one sandbox and one compiler for a fixed graph of SDK inputs."""
+    """Own one workspace and one compiler for a fixed graph of SDK inputs."""
     def __init__(self):
         self.temp = TemporaryDirectory(prefix='rattle-front-')
         self.sources = app_files.Sources(Path(self.temp.name) / 'app')
@@ -83,21 +84,17 @@ class Compiler:
         self.process.stdin.write(command)
         self.process.stdin.flush()
         answer = self.process.stdout.readline()
-        if answer == b'failed\n':
+        if answer in (b'failed\n', b'failed\r\n'):
             raise ValueError('compilation failed')
-        if answer != b'ok\n':
+        if answer not in (b'ok\n', b'ok\r\n'):
             raise RuntimeError('compiler session terminated; rebuild the ARM64 tools and restart')
         if command != b'I' and os.getenv('RATTLE_BUILD_STATS'):
             name = 'front.stats' if command == b'F' else 'codegen.stats'
             print((self.work / name).read_text().strip(), file=sys.stderr, flush=True)
 
-    def frontend(self, dev, workspace, out, flags, bodies):
+    def frontend(self, link, flags, bodies):
         if not self.process:
-            command = [*dev.SANDBOX, '--ro-bind', workspace, '/src', '--ro-bind', dev.SDK / 'lib', '/sdk/lib',
-                       '--ro-bind', out / 'listings.rt', '/listings.rt', '--bind', self.work, '/work',
-                       '--ro-bind', self.sources.folder, '/app', '--ro-bind', out / 'arm64-link', '/link',
-                       '--chdir', '/work', '/link', 'android-session', *bodies, 'bodies', *flags,
-                       '--output', 'app.rtb', '/app/main.rt']
+            command = [*link, 'android-session', *bodies, 'bodies', *flags, '--output', 'app.rtb', '/app/main.rt']
             self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.request(b'F')
 
@@ -114,6 +111,10 @@ class Hot:
 
     def open(self):
         adb, package, _ = self.device
+        # adb.exe can interpret Ctrl-Z as EOF even with `shell -T`. Only
+        # Windows transports encoded bytes; the loader always verifies the
+        # original decoded size and ownership before loading the module.
+        receive = ('head -c "$(((size + 2) / 3 * 4))" | base64 -d' if apk.WINDOWS else 'head -c "$size"')
         # One shell and reply FIFO per connection. Each generation gets a
         # fresh inode, created read-only before streaming through its open
         # descriptor. Android checks the announced length before dlopen.
@@ -127,7 +128,7 @@ exec 3<>"$id.ack"
 umask 377
 while read -r nonce size; do
     p=$id-$nonce-$size.so
-    head -c "$size" >"$p.tmp"
+    {receive} >"$p.tmp"
     mv "$p.tmp" "$p"
     read -r -t 8 result <&3
     printf '%s\\n' "$result"
@@ -135,9 +136,12 @@ done'''
         command = shlex.join(['run-as', package, 'sh', '-c', script])
         # Ctrl-C belongs to the watcher. Let close() deliver EOF so the
         # device shell can remove its FIFO before adb disconnects.
+        options = ({'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if apk.WINDOWS
+                   else {'bufsize': 0, 'start_new_session': True})
         self.transport = subprocess.Popen([*adb, 'shell', '-T', command], stdin=subprocess.PIPE,
-                                          stdout=subprocess.PIPE, bufsize=0, start_new_session=True)
-        os.set_blocking(self.transport.stdin.fileno(), False)
+                                          stdout=subprocess.PIPE, **options)
+        if not apk.WINDOWS:
+            os.set_blocking(self.transport.stdin.fileno(), False)
 
     def close(self):
         if self.transport:
@@ -149,13 +153,34 @@ done'''
                 except subprocess.TimeoutExpired:
                     process.kill()
 
-    def transfer(self, stream, size, nonce):
-        if not self.transport:
-            self.open()
+    def windows_transfer(self, stream, header):
+        # Windows select() accepts sockets, not anonymous pipes. Closing adb
+        # unblocks both a backpressured write and a missing acknowledgement.
+        from concurrent.futures import ThreadPoolExecutor
+        child = self.transport
+
+        def exchange():
+            child.stdin.write(header)
+            # A multiple of three keeps padding on the final block only.
+            while block := stream.read(48 * 1024):
+                child.stdin.write(base64.b64encode(block))
+            child.stdin.flush()
+            return child.stdout.readline(257)
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            reply = worker.submit(exchange)
+            try:
+                return reply.result(timeout=12)
+            except TimeoutError:
+                return None
+            finally:
+                if not reply.done():
+                    child.kill()
+
+    def splice(self, stream, header, size):
         pipe = self.transport.stdin.fileno()
         reply = self.transport.stdout.fileno()
         deadline = time.monotonic() + 12
-        header = nonce + b' ' + str(size).encode() + b'\n'
         if os.write(pipe, header) != len(header):
             return None
         # Splice from the staging file without materializing a second DSO
@@ -175,6 +200,15 @@ done'''
             if not part or len(ack) + len(part) > 256:
                 return None
             ack.extend(part)
+        return ack
+
+    def transfer(self, stream, size, nonce):
+        if not self.transport:
+            self.open()
+        header = nonce + b' ' + str(size).encode() + b'\n'
+        ack = self.windows_transfer(stream, header) if apk.WINDOWS else self.splice(stream, header, size)
+        if not ack or len(ack) > 256 or not ack.endswith(b'\n'):
+            return None
         token, _, result = ack.rstrip().partition(b' ')
         if token == nonce:
             return result.decode('ascii')
@@ -198,7 +232,71 @@ done'''
             raise ValueError('hot reload rejected: ' + result)
 
 
+def windows_changes(images):
+    """Wake on native directory notifications, including atomic editor saves."""
+    from ctypes import wintypes as win
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    first = kernel.FindFirstChangeNotificationW
+    first.argtypes = (win.LPCWSTR, win.BOOL, win.DWORD)
+    first.restype = win.HANDLE
+    next_change = kernel.FindNextChangeNotification
+    close = kernel.FindCloseChangeNotification
+    next_change.argtypes = close.argtypes = (win.HANDLE,)
+    wait = kernel.WaitForMultipleObjects
+    wait.argtypes = (win.DWORD, ctypes.POINTER(win.HANDLE), win.BOOL, win.DWORD)
+    wait.restype = win.DWORD
+
+    def fingerprint(path):
+        try:
+            if not path.is_symlink() and path.is_file():
+                return incremental.digest(path)
+        except FileNotFoundError:
+            pass  # Renamed during the snapshot; notifications are already armed.
+
+    def sources():
+        # The root subscription also sees build/. Compare only source bytes
+        # and names, not timestamps: editors may preserve the last write time.
+        return {str(parent / name): fingerprint(parent / name)
+                for parent, _, names in app_files.walk(Path('.'))
+                for name in names if os.path.normcase(name).endswith(app_files.EXTENSIONS)}
+
+    with ExitStack() as stack:
+        def subscribe(path, recursive):
+            # File names, directory names, sizes and last writes.
+            handle = first(str(path), recursive, 0x01 | 0x02 | 0x08 | 0x10)
+            if handle == win.HANDLE(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            stack.callback(close, handle)
+            return handle
+
+        watches = [subscribe(Path.cwd(), True)]
+        if images:
+            watches.append(subscribe(images.resolve(), False))
+        handles = (win.HANDLE * len(watches))(*watches)
+        config = Path('rattle.toml')
+        state, manifest = sources(), fingerprint(config)
+        yield False
+        while True:
+            # A bounded wait lets Python deliver Ctrl-C without polling files.
+            index = wait(len(handles), handles, False, 250)
+            if index == 258:  # WAIT_TIMEOUT
+                continue
+            if index >= len(handles) or not next_change(handles[index]):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if index == 1:
+                yield True
+                continue
+            current, settings = sources(), fingerprint(config)
+            if current != state or settings != manifest:
+                resources = settings != manifest
+                state, manifest = current, settings
+                yield resources
+
+
 def changes(images):
+    if apk.WINDOWS:
+        yield from windows_changes(images)
+        return
     libc = ctypes.CDLL(None, use_errno=True)
     fd = libc.inotify_init1(os.O_CLOEXEC)
     if fd < 0:
@@ -255,8 +353,8 @@ def platform_key(translator):
     port = apk.PORT
     ui = apk.ROOT / 'sdk/ui'
     paths = [*port.glob('*.c'), *port.glob('*.h'), *(port / 'src').rglob('*.rt'), port / 'src/DeviceActivity.java',
-             ui / 'BUILD.bazel', *(ui / 'src').rglob('*.rt'), apk.arm64.OUT / 'arm64-link',
-             apk.arm64.OUT / 'listings.rt', apk.NDK / 'clang', apk.NDK / 'ld.lld',
+             ui / 'BUILD.bazel', *(ui / 'src').rglob('*.rt'), apk.arm64.LINKER,
+             apk.arm64.OUT / 'listings.rt', apk.CLANG, apk.LD,
              *(apk.arm64.dev.SDK / 'lib').glob('*.rt?')]
     if translator:
         paths.append(translator)

@@ -29,6 +29,76 @@ pub struct Material {
     pub shadow: u16,
 }
 
+/// Absolute design coordinates. Curves list their control points first,
+/// then the endpoint. Move starts another contour in the same path.
+#[derive(Clone, Copy)]
+pub enum Segment {
+    Move(i16, i16),
+    Line(i16, i16),
+    Quad(i16, i16, i16, i16),
+    Cubic(i16, i16, i16, i16, i16, i16),
+    Close,
+}
+
+/// ARGB colors. Linear runs left to right, Vertical top to bottom and
+/// Radial from the center to the inscribed ellipse.
+#[derive(Clone, Copy)]
+pub enum Brush { Solid(u32), Linear(u32, u32), Vertical(u32, u32), Radial(u32, u32) }
+
+/// Native Android vector. Both paths use the same nonzero design dimensions
+/// and start with Move. Fill uses even-odd parity, including holes. Up to
+/// 1024 segments total. The slot clips the result, including blur.
+pub struct Vector<'a> {
+    pub width: u16,
+    pub height: u16,
+    pub path: &'a [Segment],
+    /// Optional even-odd clip applied after blurring; empty disables it.
+    pub mask: &'a [Segment],
+    pub brush: Brush,
+    /// Zero fills. Positive widths use round caps and joins.
+    pub stroke: u16,
+    /// Softness in design units, like stroke width. Both scale by the
+    /// smaller axis ratio. Zero disables blur; the cap is 128 raster px.
+    pub blur: u16,
+}
+
+impl<'a> Vector<'a> {
+    fn write(&self, out: &mut crate::Writer) {
+        assert!(self.width != 0 && self.height != 0 && self.path.len() + self.mask.len() <= 1024);
+        assert!(matches!(self.path.first(), Some(Segment::Move(..))));
+        assert!(self.mask.is_empty() || matches!(self.mask.first(), Some(Segment::Move(..))));
+        // Keep the brush separate from the reusable alpha-mask key.
+        let (mode, from, to) = match self.brush {
+            Brush::Solid(c) => (0, c, c),
+            Brush::Linear(a, b) => (1, a, b),
+            Brush::Vertical(a, b) => (2, a, b),
+            Brush::Radial(a, b) => (3, a, b),
+        };
+        out.word(from);
+        out.word(to);
+        out.byte(mode);
+        out.word(self.width as u32 | (self.height as u32) << 16);
+        out.word(self.stroke as u32 | (self.blur as u32) << 16);
+        out.word(self.path.len() as u32 | (self.mask.len() as u32) << 16);
+        let point = |x: i16, y: i16| x as u16 as u32 | (y as u16 as u32) << 16;
+        for path in [self.path, self.mask] {
+            for &segment in path {
+                match segment {
+                    Segment::Move(x, y) => { out.byte(0); out.word(point(x, y)); }
+                    Segment::Line(x, y) => { out.byte(1); out.word(point(x, y)); }
+                    Segment::Quad(a, b, x, y) => {
+                        out.byte(2); out.word(point(a, b)); out.word(point(x, y));
+                    }
+                    Segment::Cubic(a, b, c, d, x, y) => {
+                        out.byte(3); out.word(point(a, b)); out.word(point(c, d)); out.word(point(x, y));
+                    }
+                    Segment::Close => out.byte(4),
+                }
+            }
+        }
+    }
+}
+
 /// A zero span shares the remaining main-axis space with other flexible cells.
 pub struct Cell<'a>(pub u32, pub Element<'a>);
 
@@ -64,6 +134,9 @@ pub enum Element<'a> {
     Text(Style, Align, u32, &'a str),
     /// Single line of Android-shaped type. Sizes clamp to 8..72 sp.
     Type(u8, Weight, Align, u32, &'a str),
+    /// Android-shaped, wrapping text. The line budget (1..8) bounds both the
+    /// reserved height and the final ellipsis. Size and weight match Type.
+    Paragraph(u8, Weight, Align, u32, u8, &'a str),
     /// Design width, height and layers in back-to-front order. Measured
     /// canvases keep their ratio, explicitly sized canvases fill their slot.
     Canvas(u16, u16, &'a [Layer<'a>]),
@@ -72,6 +145,7 @@ pub enum Element<'a> {
     /// Select by available local width, not the device's orientation.
     Adaptive(u16, &'a Element<'a>, &'a Element<'a>),
     Icon(Symbol, u32),
+    Vector(&'a Vector<'a>),
     /// NativeActivity packaged image: asset name, corner radius in dp, loading/error text.
     Image(&'a str, u16, &'a str),
     Stack(&'a [Element<'a>]),
@@ -291,6 +365,9 @@ impl Rect {
     fn leaf<M: Copy>(&self, ui: &mut Screen<M>, element: &Element) {
         if self.w == 0 || self.h == 0 { return; }
         match element {
+            Element::Vector(vector) => {
+                vector.write(ui.part(55, self.x | (self.y << 16), self.w | (self.h << 16)));
+            }
             Element::Image(asset, radius, alt) => {
                 assert!(!asset.is_empty() && asset.len() <= 96 && !alt.is_empty());
                 ui.widget(50, self.x | (self.y << 16), self.w | (self.h << 16), "");
@@ -299,11 +376,16 @@ impl Rect {
             Element::Icon(symbol, color) => {
                 ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color, 0x10000 | *symbol as u32, "");
             }
-            Element::Type(sp, weight, align, color, text) => {
-                // Styles 0..8 are the named presets. Three weights per integer sp.
+            Element::Type(sp, weight, align, color, text)
+            | Element::Paragraph(sp, weight, align, color, _, text) => {
+                // Bits 0..7: preset or size/weight; 8..9: alignment; 16: icon.
                 let style = 9 + ((*sp).clamp(8, 72) - 8) as u32 * 3 + *weight as u32;
+                let extra = match element {
+                    Element::Paragraph(_, _, _, _, n, _) => (*n).clamp(1, 8) - 1,
+                    _ => 0,
+                };
                 ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color,
-                    style | ((*align as u32) << 8), text);
+                    style | ((*align as u32) << 8) | ((extra as u32) << 17), text);
             }
             Element::Text(style, align, color, text) => {
                 ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color,
@@ -362,7 +444,9 @@ impl<'a, M: Copy> Screen<'a, M> {
                 Style::Caption => 18,
             }),
             Element::Type(sp, ..) => self.scaled(((*sp).clamp(8, 72) as u32 * 4 + 2) / 3),
-            Element::Canvas(w, h, _) => {
+            Element::Paragraph(sp, _, _, _, lines, _) => self.scaled(
+                (((*sp).clamp(8, 72) as u32 * 4 + 2) / 3) * (*lines).clamp(1, 8) as u32),
+            Element::Canvas(w, h, _) | Element::Vector(Vector { width: w, height: h, .. }) => {
                 let base = (*w).max(1) as u32;
                 (width * *h as u32 + base - 1) / base
             }

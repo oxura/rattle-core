@@ -89,6 +89,28 @@ impl<'a, M: Copy> Screen<'a, M> {
         }
     }
 
+    /// Section title with bounded, wrapping supporting copy. Its height tracks
+    /// the system font scale and the line budget, not the UTF-8 byte count.
+    pub fn section(&mut self, key: u32, t: Theme, title: &str, detail: &str, lines: u8) {
+        use crate::scene::Weight;
+        let heading = Type(21, Weight::Bold, Start, t.ink, title);
+        let body = Paragraph(15, Weight::Regular, Start, t.muted, lines, detail);
+        let items = [Cell(self.measure(self.width(), &heading), heading),
+            Cell(self.measure(self.width(), &body), body)];
+        self.measured_panel(key, &Inset(0, t.gap, &Column(4, &items)));
+    }
+
+    /// Label, value and a progress track in one passive panel. The fraction
+    /// saturates at the goal without changing the caller's displayed value.
+    pub fn goal_meter(&mut self, key: u32, t: Theme, label: &str, value: &str, amount: u32, goal: u32) {
+        assert!(goal != 0);
+        let percent = (100 * amount.min(goal) as u64 / goal as u64) as u32;
+        let labels = [Cell(0, Text(Action, Start, t.ink, label)), Cell(0, Text(Action, End, t.accent, value))];
+        let rows = [Cell(self.scaled(24), Row(4, &labels)),
+            Cell(8, Surface(solid(t.track, 4), &ProgressTo(percent, t.accent, 320)))];
+        self.measured_panel(key, &Inset(0, t.gap, &Column(8, &rows)));
+    }
+
     pub fn action_row(&mut self, key: u32, msg: M, t: Theme, label: &str, detail: &str) {
         let lines = [Cell(0, Text(Action, Start, t.ink, label)), Cell(0, Text(Note, Start, t.muted, detail))];
         let row = [Cell(0, Column(2, &lines)), Cell(24, Icon(Symbol::Next, t.accent))];

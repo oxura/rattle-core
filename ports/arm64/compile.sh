@@ -53,3 +53,6 @@ host_crate bin rattle_front /port/src/frontend.rt core std cli mir_library pool
 for name in arm64_link rattle_front; do
     build/arm64-link aarch64-linux "$name" "build/host/${name//_/-}" "${bodies[@]}" "build/$name.rtb"
 done
+if [[ ${1:-} == --windows ]]; then
+    source /windows/emit.sh
+fi

@@ -8,6 +8,35 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
+@contextmanager
+def lock(directory, *, project=False):
+    """Keep the SDK cache and each project's published APK single-writer."""
+    if project and os.name != 'nt':
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    else:
+        fd = os.open(directory / '.lock', os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        if os.name == 'nt':
+            import errno
+            import msvcrt
+            import time
+            # LK_LOCK gives up after ten seconds, even during a valid adb install.
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno != errno.EACCES:
+                        raise
+                    time.sleep(0.05)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def digest(path):
     with path.open('rb') as data:
         return hashlib.file_digest(data, 'sha256').digest()

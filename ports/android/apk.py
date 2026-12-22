@@ -4,7 +4,6 @@
 
 import argparse
 import base64
-import fcntl
 import hashlib
 import os
 import re
@@ -27,16 +26,40 @@ OUT = ROOT / 'build/android'
 ARM = 'arm64-v8a'
 X64 = 'x86_64'
 TRIPLES = {ARM: 'aarch64', X64: 'x86_64'}
-SDK = Path(os.environ.get('ANDROID_HOME', Path.home() / 'Android/Sdk')).resolve()
+WINDOWS = os.name == 'nt'
+EXE = '.exe' if WINDOWS else ''
+HOST = 'windows-x86_64' if WINDOWS else 'linux-x86_64'
+HOME = Path(os.getenv('LOCALAPPDATA', Path.home() / 'AppData/Local')) if WINDOWS else Path.home()
+SDK = Path(os.getenv('ANDROID_HOME') or HOME / 'Android/Sdk').resolve()
 TOOLS = SDK / 'build-tools/36.0.0'
 NDK_ROOT = SDK / 'ndk/28.2.13676358'
-NDK = NDK_ROOT / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
+NDK = NDK_ROOT / 'toolchains/llvm/prebuilt' / HOST / 'bin'
+CLANG = NDK / ('clang' + EXE)
+LD = NDK / ('ld.lld' + EXE)
+GLSLC = NDK_ROOT / 'shader-tools' / HOST / ('glslc' + EXE)
+ADB = SDK / 'platform-tools' / ('adb' + EXE)
+AAPT2 = TOOLS / ('aapt2' + EXE)
+ZIPALIGN = TOOLS / ('zipalign' + EXE)
+APKSIGNER = TOOLS / 'lib/apksigner.jar'
+D8 = TOOLS / 'lib/d8.jar'
 ANDROID = SDK / 'platforms/android-36/android.jar'
 TEXT_ROOT = OUT
 DEVICE = {'camera': 1, 'gallery': 2, 'notifications': 4, 'location': 8, 'maps': 16}
 CAPABILITIES = frozenset(('sqlite', 'internet', 'cleartext', *DEVICE))
 sys.path.insert(0, str(ROOT / 'ports/arm64'))
 import build as arm64
+
+
+def jdk(command):
+    if WINDOWS and os.getenv('JAVA_HOME'):
+        path = Path(os.environ['JAVA_HOME']) / 'bin' / (command + EXE)
+        if not path.is_file():
+            raise ValueError(f'missing {path}; check JAVA_HOME points to a JDK (17 or later)')
+        return path
+    path = shutil.which(command + EXE)
+    if not path:
+        raise ValueError(f'missing {command}; install a JDK (17 or later) and add its bin directory to PATH')
+    return Path(path)
 
 
 def capabilities(config):
@@ -53,7 +76,13 @@ def activity_class(features):
 
 
 def clang(abi, api=26):
-    return NDK / f'{TRIPLES[abi]}-linux-android{api}-clang'
+    return NDK / (f'{TRIPLES[abi]}-linux-android{api}-clang' + ('.cmd' if WINDOWS else ''))
+
+
+def target(abi, api=26):
+    # Invoke Clang itself, not a shell or cmd.exe driver. This also preserves
+    # quoted C definitions and project paths containing spaces on Windows.
+    return f'--target={TRIPLES[abi]}-linux-android{api}'
 
 
 def text_dir(abi):
@@ -113,18 +142,18 @@ def llvm_object(tool, abi, graph, folder, imports, obj, optimize, session):
         # The translator emits the data and declarations separately. Keep an
         # object only if Clang's complete input is identical, not just its name.
         parts = incremental.Objects(session.platform / 'ir' if session else None, [Path(__file__)])
-        flags = [f'--target={TRIPLES[abi]}-linux-android26', '-O0', '-fPIC', '-Werror']
+        flags = [target(abi), '-O0', '-fPIC', '-Werror']
 
         def emit(source):
             part = source.with_suffix('.o')
-            with parts.compiling(part, tools=[NDK / 'clang'], flags=flags, inputs=[source]) as needed:
+            with parts.compiling(part, tools=[CLANG], flags=flags, inputs=[source]) as needed:
                 if needed:
-                    run(NDK / 'clang', *flags, '-c', source, '-o', part)
+                    run(CLANG, *flags, '-c', source, '-o', part)
             return part
 
         with ThreadPoolExecutor(max_workers=4) as workers:
             objects = list(workers.map(emit, sorted(dest.glob('*.ll'))))
-        run(NDK / 'ld.lld', '-r', *objects, '-o', obj)
+        run(LD, '-r', *objects, '-o', obj)
     # Do not let an unmapped translator shim silently bind to a symbol in
     # an extension library. Optimization can legitimately remove imports.
     mapping = dict(line.split() for line in imports.read_text().splitlines())
@@ -144,13 +173,13 @@ def runtime_graph(backend):
             (dev.Target('', 'native_activity'), '/src/ports/android/src/native.rt', [dev.CORE, dev.STD, entry, gpu])]
 
 
-def runtime_digest(obj):
+def runtime_digest(obj, linker=arm64.LINKER):
     # Portable SDK object, not a mutable build cache. Match both the shipped
     # bytes and their sources even if the user modifies an unpacked SDK.
     digest = hashlib.sha256()
     dev = arm64.dev
-    for path in [obj, Path(__file__), Path(arm64.__file__), arm64.OUT / 'arm64-link',
-                 arm64.OUT / 'listings.rt', *sorted((dev.SDK / 'lib').glob('*.rt?')),
+    for path in [obj, Path(__file__), Path(arm64.__file__), linker,
+                 arm64.OUT / 'listings.rt', *sorted((dev.SDK / 'lib').glob('*.rt[ibc]')),
                  *sorted((PORT / 'src').rglob('*.rt'))]:
         digest.update(os.fsencode(path.name) + b'\0')
         digest.update(incremental.digest(path))
@@ -238,12 +267,12 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
     backend = 'vulkan' if vulkan else 'gpu'
     model, renderer, activity_root = runtime_graph(backend)
     units.append((model[0], '/src/ports/android/src/entry.rt', [dev.CORE, dev.STD, ui, app]))
-    target = 'aarch64-obj-opt' if optimize else 'aarch64-obj'
-    cc = clang(abi)
+    emission = 'aarch64-obj-opt' if optimize else 'aarch64-obj'
+    cc = target(abi)
     flags = ['-O2', '-Wall', '-Wextra', '-Werror', '-fPIC', '-fvisibility=hidden']
 
     def compile_units(graph, folder, source=None, backend=llvm, *, model_only=False):
-        mode = target
+        mode = emission
         if backend:
             mode = 'aarch64-llvm-imports'
         elif model_only:
@@ -263,11 +292,11 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                                              sdk_cache=sdk_cache, session=compiler, combined=True, prefix=prefix)
         paths = [dev.SDK / path.removeprefix('/sdk/') if path.startswith('/sdk/') else folder / path
                  for path in bodies]
-        tools = [arm64.OUT / 'arm64-link']
+        tools = [arm64.LINKER]
         if backend:
-            tools.extend([backend, cc, NDK / 'clang', NDK / 'llvm-nm', NDK / 'llvm-objcopy'])
+            tools.extend([backend, clang(abi), CLANG, NDK / 'llvm-nm', NDK / 'llvm-objcopy'])
             if model_only:
-                tools.append(NDK / 'ld.lld')
+                tools.append(LD)
         obj = folder / ('model.o' if model_only else 'renderer.o' if split else 'app.o')
         flags = [abi, mode, graph[-1][0].name, obj.name, *bodies]
 
@@ -302,7 +331,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
 
     def shared(name, *inputs, model=None):
         lib = work / name
-        linker = clang(abi, 29) if native_text else cc
+        linker = target(abi, 29) if native_text else cc
         graphics = ['-lvulkan'] if vulkan else ['-lGLESv3', '-lEGL']
         # For small split builds, starting LLD's worker pool costs more than
         # the link itself. Leave larger (including native text) links alone.
@@ -311,7 +340,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         policy = '--build-id=0x' + '00' * 20 + ',--no-relax,--icf=none' if direct else '--build-id=sha1,--icf=safe'
 
         def invoke():
-            run(NDK / 'clang', '--target=' + linker.name.removesuffix('-clang'), '-shared', *scheduling,
+            run(CLANG, linker, '-shared', *scheduling,
                 f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
                 f'-Wl,{policy},--pack-dyn-relocs=android', '-s', *flags, *inputs, '-Wl,--as-needed',
                 *graphics, '-landroid', '-llog', '-o', lib)
@@ -330,16 +359,19 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         for i, source in enumerate([PORT / 'bridge.c', *c_sources]):
             obj = folder / f'extension{i}.o'
             defines = ['-DNATIVE_ACTIVITY'] if activity and not i else []
-            run(clang(arch), *flags, *defines, '-c', source, '-o', obj)
+            run(CLANG, target(arch), *flags, *defines, '-c', source, '-o', obj)
             objects.append(obj)
         return objects
 
-    if not split:
+    # Standalone activities can compile the C bridge alongside their platform
+    # sources. Probes also consume these objects before the platform is built.
+    host_bridge = activity and not probe and not c_sources
+    if not host_bridge:
         objects = extensions(work, abi)
         adapters = []
         if llvm:
             adapter = work / 'llvm.o'
-            run(cc, *flags, '-c', PORT / 'llvm.c', '-o', adapter)
+            run(CLANG, cc, *flags, '-c', PORT / 'llvm.c', '-o', adapter)
             adapters.append(adapter)
         support = [*objects, *adapters]
     if not activity or probe:
@@ -407,10 +439,12 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
             sources.append(PORT / 'http.c')
         if 'cleartext' in features:
             defines.append('-DRATTLE_CLEARTEXT')
-        if split:
-            sources.append(PORT / 'bridge.c')
+        if host_bridge:
+            bridge = [PORT / 'bridge.c']
             if llvm:
-                sources.append(PORT / 'llvm.c')
+                bridge.append(PORT / 'llvm.c')
+            if split:
+                sources.extend(bridge)
         if hot:
             defines.append('-DRATTLE_HOT')
             sources.append(PORT / 'reload.c')
@@ -429,7 +463,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                 options = ['-O2', '-fPIC', '-fvisibility=hidden']
                 headers = ['-DNDEBUG', '-DANativeActivity_onCreate=rattle_glue_start', '-I', glue]
             else:
-                compiler = clang(abi, 29) if native_text else cc
+                compiler = target(abi, 29) if native_text else cc
                 options, headers = flags, defines
                 if path.name in ('bridge.c', 'llvm.c'):
                     compiler = cc
@@ -440,16 +474,16 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                     headers = [*defines, f'-DRATTLE_CHANNEL="{hot.channel}"']
             obj = platform_dir / (path.stem + '.o')
             if not cached:
-                run(compiler, *options, *headers, '-c', path, '-o', obj)
+                run(CLANG, compiler, *options, *headers, '-c', path, '-o', obj)
                 return obj
             # Hash and compile exactly the same preprocessed bytes, including
             # transitive NDK headers, target macros and any include overrides.
             source = obj.with_suffix('.i')
-            run(compiler, *options, *headers, '-E', path, '-o', source)
-            with cache_files.compiling(obj, tools=[compiler, NDK / 'clang'], flags=[*options, *headers],
+            run(CLANG, compiler, *options, *headers, '-E', path, '-o', source)
+            with cache_files.compiling(obj, tools=[CLANG], flags=[compiler, *options, *headers],
                                        inputs=[source]) as needed:
                 if needed:
-                    run(compiler, *options, '-x', 'cpp-output', '-c', source, '-o', obj)
+                    run(CLANG, compiler, *options, '-x', 'cpp-output', '-c', source, '-o', obj)
             return obj
 
         if hot and hot.device:
@@ -479,6 +513,10 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
             with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as workers:
                 if split:
                     fixed = workers.submit(runtime)
+                elif host_bridge:
+                    # Keep the release link order, but reuse the same checked
+                    # objects as debug instead of serially rebuilding them.
+                    support = workers.map(host_object, bridge)
                 host = workers.map(host_object, sources)
                 if split:
                     support = [compile_units(model_graph, work, standalone, model_only=True)]
@@ -511,13 +549,9 @@ def runtime_dex(work, resources=None):
             return data
     sources = [bridge] if resources is None else [
         *sorted(p for p in (PORT / 'src').glob('*.java') if p != bridge), resources]
-    compiler = shutil.which('javac')
-    if not compiler:
-        raise ValueError('install a JDK and put javac on PATH')
-    javac = Path(compiler).resolve()
+    javac, java = jdk('javac').resolve(), jdk('java').resolve()
     digest = hashlib.sha256()
-    for path in (Path(__file__), *sources, ANDROID, TOOLS / 'd8', TOOLS / 'lib/d8.jar',
-                 javac, javac.parents[1] / 'release'):
+    for path in (Path(__file__), *sources, ANDROID, D8, java, javac, javac.parents[1] / 'release'):
         with path.open('rb') as file:
             digest.update(hashlib.file_digest(file, 'sha256').digest())
     key = digest.digest()
@@ -533,7 +567,8 @@ def runtime_dex(work, resources=None):
     classes = work / 'classes'
     classes.mkdir()
     run(javac, '--release', '11', '-encoding', 'UTF-8', '-classpath', ANDROID, '-d', classes, *sources)
-    run(TOOLS / 'd8', '--release', '--lib', ANDROID, '--min-api', '26', '--output', work,
+    run(java, '-Xmx2G', '-cp', D8, 'com.android.tools.r8.D8',
+        '--release', '--lib', ANDROID, '--min-api', '26', '--output', work,
         *sorted(classes.rglob('*.class')))
     data = (work / 'classes.dex').read_bytes()
     # The project staging directory may be on another filesystem.
@@ -550,13 +585,12 @@ def runtime_dex(work, resources=None):
 def compile_spirv(work):
     assets = work / 'spirv'
     assets.mkdir()
-    compiler = NDK_ROOT / 'shader-tools/linux-x86_64/glslc'
 
     def compile_shader(stem):
         # Share the GLES sources. glslc defines VULKAN for this target.
         shader = (PORT / 'res/raw' / (stem + '.glsl')).read_bytes()
         stage = stem.split('_')[1]
-        subprocess.run([compiler, '-O', '--target-env=vulkan1.0', '-fauto-map-locations',
+        subprocess.run([GLSLC, '-O', '--target-env=vulkan1.0', '-fauto-map-locations',
                         '-fauto-bind-uniforms', '-fshader-stage=' + stage, '-o', assets / (stem + '.spv'), '-'],
                        input=shader.replace(b'#version 300 es', b'#version 310 es', 1), check=True)
 
@@ -587,9 +621,9 @@ def resources_apk(work, name, package_id, activity, native_text, vulkan, version
         files = sorted(p for p in (PORT / 'res').rglob('*') if p.is_file())
         flags = [name, package_id, str(native_text), repr(version), str(hot), str(vulkan), *sorted(features),
                  *(p.relative_to(PORT) for p in files)]
-        tools = [TOOLS / 'aapt2', ANDROID]
+        tools = [AAPT2, ANDROID]
         if vulkan:
-            tools.append(NDK_ROOT / 'shader-tools/linux-x86_64/glslc')
+            tools.append(GLSLC)
         resources = incremental.Objects(OUT / 'objects', [Path(__file__), Path(incremental.__file__)])
         with resources.compiling(unsigned, tools=tools, flags=flags,
                                  inputs=[PORT / 'NativeManifest.xml', *files]) as needed:
@@ -638,13 +672,13 @@ def link_resources(work, unsigned, name, package_id, activity, native_text, vulk
         # The native host reads GLSL through AAssetManager, not generated R IDs.
         resources = work / 'res'
         shutil.copytree(PORT / 'res', resources, ignore=shutil.ignore_patterns('raw'))
-    run(TOOLS / 'aapt2', 'compile', '--dir', resources, '-o', res)
+    run(AAPT2, 'compile', '--dir', resources, '-o', res)
     shaders = compile_spirv(work) if vulkan else PORT / 'res/raw'
     options = ['-A', shaders, '--rename-resources-package', package_id] if activity else ['--java', gen]
     if version:
         code, label = version
         options.extend(['--replace-version', '--version-code', str(code), '--version-name', label])
-    run(TOOLS / 'aapt2', 'link', '-I', ANDROID, '--manifest', manifest,
+    run(AAPT2, 'link', '-I', ANDROID, '--manifest', manifest,
         '--rename-manifest-package', package_id, '--custom-package', 'org.oxura.rattle',
         *options, '-o', unsigned, res)
 
@@ -652,10 +686,8 @@ def link_resources(work, unsigned, name, package_id, activity, native_text, vulk
 @contextmanager
 def debug_session(cache, *, watch=False, single=False):
     """Overlap keystore loading with compilation. Only local debug builds use this JVM."""
-    javac = shutil.which('javac')
-    if not javac:
-        raise ValueError('install JDK 17 or later and put javac on PATH')
-    jar = TOOLS / 'lib/apksigner.jar'
+    javac, java = jdk('javac'), jdk('java')
+    jar = APKSIGNER
     source = PORT / 'DebugSigner.java'
     OUT.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=OUT) as folder, ExitStack() as session:
@@ -666,18 +698,18 @@ def debug_session(cache, *, watch=False, single=False):
             if not packaged:
                 classpath = folder
                 classes = incremental.Objects(OUT / 'objects' if cache else None, [Path(__file__)])
-                with classes.compiling(Path(folder) / 'DebugSigner.class', tools=[Path(javac), jar],
+                with classes.compiling(Path(folder) / 'DebugSigner.class', tools=[javac, jar],
                                        flags=['17'], inputs=[source]) as needed:
                     if needed:
                         run(javac, '-J-XX:TieredStopAtLevel=1', '-proc:none', '--release', '17',
                             '-cp', jar, '-d', folder, source)
             # C1 shortens a single invocation, but leaves signature checks
             # several times slower when the same process signs many APKs.
-            vm = [] if watch else ['-XX:TieredStopAtLevel=1']
+            vm = [] if watch else ['-XX:TieredStopAtLevel=1', '-XX:+UseSerialGC', '-Xms32m']
             if packaged and not watch:
                 # HotSpot shares class metadata, not an app or a running
                 # signer. A different JDK or JAR must never reuse this file.
-                tools = [Path(shutil.which('java') or 'java').resolve(), classpath, jar]
+                tools = [java, classpath, jar]
                 key = hashlib.sha256(os.fsencode(repr([incremental.identity(p) for p in tools]))).hexdigest()
                 archive = OUT / 'signer.jsa'
                 stamp = OUT / 'signer.key'
@@ -701,7 +733,7 @@ def debug_session(cache, *, watch=False, single=False):
                     session.callback(publish)
                     vm.extend(['-Xlog:disable', '-Xlog:all=warning:stderr', '-Xlog:cds*=error:stderr',
                                f'-XX:ArchiveClassesAtExit={generated}'])
-            command = ['java', *vm, '-cp', os.pathsep.join((str(classpath), str(jar))),
+            command = [java, *vm, '-cp', os.pathsep.join((str(classpath), str(jar))),
                        'DebugSigner', OUT / 'debug.p12']
             return session.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
 
@@ -721,7 +753,7 @@ def debug_session(cache, *, watch=False, single=False):
             worker = ready.result() if ready else start()
             worker.stdin.write(base64.b64encode(os.fsencode(work)) + b'\n')
             worker.stdin.flush()
-            if worker.stdout.readline() != b'verified\n':
+            if worker.stdout.readline() not in (b'verified\n', b'verified\r\n'):
                 raise RuntimeError('Android debug signer failed')
 
         # A clean build must not wait for javac before starting native code.
@@ -730,14 +762,15 @@ def debug_session(cache, *, watch=False, single=False):
             reuse = single and cache
             defer = False
             if reuse:
-                java = Path(shutil.which('java') or 'java').resolve()
                 helper = PORT / 'DebugSigner.jar'
                 signed = incremental.Objects(OUT / 'objects', [Path(__file__), helper if helper.is_file() else source])
                 previous = signed.directory / 'signed.apk.cache'
                 # Only predict whether to overlap startup. A hit always requires
                 # matching bytes, even for nested modules and restored mtimes.
-                defer = previous.is_file() and Path('main.rt').is_file() and (
-                    Path('main.rt').stat().st_ctime_ns <= previous.stat().st_mtime_ns)
+                if previous.is_file() and Path('main.rt').is_file():
+                    info = Path('main.rt').stat()
+                    changed = info.st_mtime_ns if WINDOWS else info.st_ctime_ns
+                    defer = changed <= previous.stat().st_mtime_ns
             ready = None if defer else starter.submit(start)
             yield sign
 
@@ -747,7 +780,7 @@ def create_debug_key():
     # the app may be on another filesystem and must never see a private key.
     with TemporaryDirectory(dir=OUT) as tmp:
         key = Path(tmp) / 'debug.p12'
-        run('keytool', '-genkeypair', '-keystore', key, '-storetype', 'PKCS12',
+        run(jdk('keytool'), '-genkeypair', '-keystore', key, '-storetype', 'PKCS12',
             '-alias', 'debug', '-storepass', 'android', '-keyalg', 'RSA', '-keysize', '2048',
             '-dname', 'CN=Rattle local debug', '-validity', '3650')
         key.replace(OUT / key.name)
@@ -779,7 +812,7 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
     # The resident debug signer aligns libraries while writing the APK.
     # Keep the independent zipalign verification below for every path.
     if release or not debug_signer:
-        run(TOOLS / 'zipalign', '-P', '16', '4', unsigned, aligned)
+        run(ZIPALIGN, '-P', '16', '4', unsigned, aligned)
 
     if not release:
         # Always use the SDK's disposable identity, never a project-supplied key.
@@ -793,19 +826,34 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
         key, alias, passwords = signing
         signed = work / 'signed.apk'
         key_pass = 'RATTLE_KEY_PASSWORD' if 'RATTLE_KEY_PASSWORD' in passwords else 'RATTLE_STORE_PASSWORD'
-        subprocess.run([TOOLS / 'apksigner', 'sign', '--ks', key, '--ks-key-alias', alias,
-                        '--ks-pass', 'env:RATTLE_STORE_PASSWORD', '--key-pass', 'env:' + key_pass,
-                        '--v4-signing-enabled', 'false', '--out', signed, aligned],
-                       env={**os.environ, **passwords}, check=True)
-        run(TOOLS / 'apksigner', 'verify', '--verbose', signed)
+        # Bypass .bat argument expansion for paths and key aliases. Keep
+        # normal JIT optimization for the more CPU-intensive signing step.
+        java = jdk('java')
+        signer = ['-Xmx1024M', '-jar', APKSIGNER]
+        try:
+            subprocess.run([java, *signer, 'sign', '--ks', key, '--ks-key-alias', alias,
+                            '--ks-pass', 'env:RATTLE_STORE_PASSWORD', '--key-pass', 'env:' + key_pass,
+                            '--v4-signing-enabled', 'false', '--out', signed, aligned],
+                           env={**os.environ, **passwords}, check=True)
+            run(java, '-XX:TieredStopAtLevel=1', *signer, 'verify', '--verbose', signed)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f'apksigner failed (exit {error.returncode})') from None
         aligned = signed
-    run(TOOLS / 'zipalign', '-c', '-P', '16', '4', aligned)
+    run(ZIPALIGN, '-c', '-P', '16', '4', aligned)
     if output is None:
         suffix = apk_suffix(abi, activity, llvm, native_text, vulkan)
         output = OUT / f'{name}{suffix}.apk'
     with aligned.open('rb') as src:
         digest = hashlib.file_digest(src, 'sha256').hexdigest()
-    aligned.replace(output)
+    if WINDOWS and not str(output.parent).isascii():
+        # The staging directory can be on another drive. Do not expose a
+        # partial APK even when the user cancels the copy.
+        with TemporaryDirectory(dir=output.parent) as tmp:
+            published = Path(tmp) / output.name
+            shutil.copyfile(aligned, published)
+            published.replace(output)
+    else:
+        aligned.replace(output)
     print(digest, output, flush=True)
 
 
@@ -815,24 +863,29 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
     split = activity and not release and output is not None and not probe and not c_sources
     if hot and not split:
         raise ValueError('hot reload needs a standalone debug build')
-    for path in (ANDROID, TOOLS / 'aapt2', clang(abi), NDK / 'clang'):
+    if WINDOWS and (abi != ARM or llvm or probe):
+        raise ValueError('the Windows SDK requires an ARM64 device and the direct backend (no --llvm or --probe)')
+    for path in (ANDROID, AAPT2, CLANG, LD, ZIPALIGN):
         if not path.is_file():
             raise ValueError(f'missing {path}; check ANDROID_HOME and the Android SDK packages')
-    if not (arm64.OUT / 'arm64-link').is_file():
-        raise ValueError('run ./ports/arm64/setup.sh first')
+    if not arm64.LINKER.is_file():
+        raise ValueError('missing ARM64 compiler; reinstall the SDK' if WINDOWS else 'run ./ports/arm64/setup.sh first')
     if llvm and (not llvm.is_file() or not os.access(llvm, os.X_OK)):
         raise ValueError(f'expected an executable translator with the Android IR patch: {llvm}')
     if native_text and not (text_dir(abi) / 'NOTICE.text').is_file():
+        if WINDOWS:
+            raise ValueError('the optional --native-text libraries are not included in the Windows SDK')
         raise ValueError(f'run ./ports/android/setup-text.sh {abi} first')
     updating = hot and hot.device
     assets = image_assets(images) if images and not updating else ()
     OUT.mkdir(parents=True, exist_ok=True)
     # Stage beside the destination: publish by rename even for projects on another filesystem.
     dest = output.parent if output else OUT
-    guard = nullcontext() if updating else (OUT / '.lock').open('a')
-    with guard as lock, TemporaryDirectory(dir=dest) as folder:
-        if lock is not None:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+    guard = nullcontext() if updating else incremental.lock(OUT)
+    # AAPT2 for Windows still opens some paths through a narrow API. Keep
+    # Unicode projects usable without changing their names or their contents.
+    scratch = OUT if WINDOWS and not str(dest).isascii() else dest
+    with guard, TemporaryDirectory(dir=scratch) as folder:
         stage = Path(folder)
         # All passes see the same read-only tree, even on editor renames.
         app_tree = output is not None or (project.name == 'main.rt' and (project.parent / 'rattle.toml').is_file())

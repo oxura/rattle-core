@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'build/arm64'
+LINKER = OUT / ('arm64-link.exe' if os.name == 'nt' else 'arm64-link')
 sys.path.insert(0, str(ROOT / 'lsp'))
 import dev
 
@@ -33,30 +34,42 @@ def sources(workspace, target, server, *, scalar=False):
             if crate.proof_unsupported:
                 options = crate.proof_unsupported.removeprefix('unsupported proof configuration: ')
                 raise ValueError(f'{label}: unsupported cross-build options: {options}')
-            yield label, f'/src/{crate.root}', crate.deps
+            yield label, f'/src/{crate.root.as_posix()}', crate.deps
 
 
 def prepare_link(workspace, units, platform, folder, *, hosted=False, source_file=None, sdk_cache=None, session=None,
                  combined=False, prefix=0):
     """Run the frontend and return the linker invocation and its ordered MIR inputs."""
-    # The ARM64 host needs only the SDK libraries, not the x86-64 SDK tools.
-    box = dev.SANDBOX + ['--ro-bind', workspace, '/src', '--ro-bind', dev.SDK / 'lib', '/sdk/lib',
-                         '--ro-bind', OUT / 'listings.rt', '/listings.rt', '--bind', folder, '/work', '--chdir', '/work']
+    mounts = [('/src', workspace), ('/sdk/lib', dev.SDK / 'lib'), ('/listings.rt', OUT / 'listings.rt')]
     if source_file is not None:
-        box.extend(['--ro-bind', source_file, '/app' if source_file.is_dir() else '/standalone.rt'])
-    frontend, linker = dev.SDK / 'bin/rattle', OUT / 'arm64-link'
-    emulator = []
-    if hosted:
-        frontend, linker = OUT / 'host/rattle-front', OUT / 'host/arm64-link'
-        if os.uname().machine != 'aarch64':
-            qemu = shutil.which('qemu-aarch64-static')
-            if not qemu:
-                raise ValueError('install qemu-aarch64-static for --hosted on a non-ARM64 host')
-            box.extend(['--ro-bind', qemu, '/qemu'])
-            emulator = ['/qemu', '-cpu', 'cortex-a53']
-    if not combined:
-        box.extend(['--ro-bind', frontend, '/front'])
-    box.extend(['--ro-bind', linker, '/link', *emulator])
+        mounts.append(('/app' if source_file.is_dir() else '/standalone.rt', source_file))
+    frontend, linker = dev.SDK / 'bin/rattle', LINKER
+    if os.name == 'nt':
+        if hosted or not combined:
+            raise ValueError('the Windows SDK supports the combined Android compiler only')
+        # Virtual names keep compiler inputs identical; these are not a sandbox.
+        link = [linker]
+        for virtual, path in mounts:
+            link.extend(['--mount', virtual, path])
+        link.extend(['--mount', '/work', folder, '--cwd', '/work', '--'])
+    else:
+        box = dev.SANDBOX.copy()
+        for virtual, path in mounts:
+            box.extend(['--ro-bind', path, virtual])
+        box.extend(['--bind', folder, '/work', '--chdir', '/work'])
+        emulator = []
+        if hosted:
+            frontend, linker = OUT / 'host/rattle-front', OUT / 'host/arm64-link'
+            if os.uname().machine != 'aarch64':
+                qemu = shutil.which('qemu-aarch64-static')
+                if not qemu:
+                    raise ValueError('install qemu-aarch64-static for --hosted on a non-ARM64 host')
+                box.extend(['--ro-bind', qemu, '/qemu'])
+                emulator = ['/qemu', '-cpu', 'cortex-a53']
+        if not combined:
+            box.extend(['--ro-bind', frontend, '/front'])
+        box.extend(['--ro-bind', linker, '/link', *emulator])
+        link = box + ['/link']
     libs = [dev.CORE]
     if any(dep in dev.SDK_LIBS and dep != dev.CORE for _, _, deps in units for dep in deps):
         libs = list(dev.SDK_LIBS)
@@ -77,7 +90,7 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
             flags.extend(['--interface', stem + '.rti', '--codegen-interface', stem + '.rtc'])
         application = path in ('/standalone.rt', '/app/main.rt')
         if session is not None and application:
-            session.frontend(dev, workspace, OUT, flags, bodies)
+            session.frontend(link, flags, bodies)
             bodies.append(name + '.rtb')
             continue
         bodies.append(name + '.rtb')
@@ -97,7 +110,7 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
 
         def compile_crate():
             if combined:
-                subprocess.run(box + ['/link', 'android-crate', 'bodies', *flags, '--output', bodies[-1], path],
+                subprocess.run(link + ['android-crate', 'bodies', *flags, '--output', bodies[-1], path],
                                check=True)
                 return
             if label != main:
@@ -105,20 +118,21 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
                                       '--codegen-output', name + '.rtc', path], check=True)
             subprocess.run(box + ['/front', 'bodies', *flags, '--output', bodies[-1], path], check=True)
 
-        if sdk_cache is None or application:
+        if sdk_cache is None or (application and (path != '/app/main.rt' or not combined)):
             compile_crate()
             continue
-        # Only the single-file Android driver opts in. Its other roots are
-        # trusted SDK crates. Include the whole source subtree (not just .rt)
-        # and exactly the interfaces and layouts presented to the compiler.
-        root = workspace / path.removeprefix('/src/')
-        sources = sorted(p for p in root.parent.rglob('*') if p.is_file())
+        # /app is a private snapshot, never the editor's live source tree.
+        # Include every file and relative path: adding a sibling can change
+        # module resolution without touching any previously loaded module.
+        base_dir = source_file if application else workspace
+        directory = source_file if application else (workspace / path.removeprefix('/src/')).parent
+        sources = sorted(p for p in directory.rglob('*') if p.is_file())
         inputs = list(sources)
         for dep in deps:
             base = dev.SDK / 'lib' if dep in dev.SDK_LIBS else folder
             inputs.extend(base / (dep.name + ext) for ext in ('.rti', '.rtc'))
         outputs = [] if label == main else [folder / (name + ext) for ext in ('.rti', '.rtc')]
-        key = [path, *flags, *(p.relative_to(workspace) for p in sources)]
+        key = [path, *flags, *(p.relative_to(base_dir) for p in sources)]
         if session is not None and label == main:
             session.entry = None
         tool = linker if combined else frontend
@@ -128,7 +142,7 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
                 compile_crate()
         if session is not None and label == main:
             session.entry = signature
-    return box + ['/link', platform, main.name, 'program'], bodies
+    return link + [platform, main.name, 'program'], bodies
 
 
 def build(workspace, units, platform, folder, *, hosted=False, source_file=None):

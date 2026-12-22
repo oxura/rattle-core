@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Package a trusted Linux x86-64 build. Never fetch or rebuild missing inputs.
+# Package trusted local builds. Never fetch or rebuild missing inputs.
 set -euo pipefail
-[[ $# == 0 ]] || { echo "usage: $0" >&2; exit 2; }
+[[ $# == 0 || ( $# == 1 && $1 == --windows ) ]] || { echo "usage: $0 [--windows]" >&2; exit 2; }
 cd "$(dirname "$0")/../.."
 source lsp/tools/inputs.sh
 export LC_ALL=C
@@ -55,7 +55,7 @@ runtime=$(pack "$pkg" "$sdk/lib" notices | sha256sum)
 
 include 755 rattle build/arm64/arm64-link lsp/{dev.py,build/rattle-lsp,setup-proof.sh} \
     ports/android/setup-text.sh
-include 644 LICENSE NOTICE ports/android/VERSION examples/{reading,studio}.rt lsp/{proof_host.py,tools/inputs.sh} \
+include 644 LICENSE NOTICE ports/android/VERSION examples/{reading,studio,pulse}.rt lsp/{proof_host.py,tools/inputs.sh} \
     ports/arm64/build.py build/arm64/listings.rt sdk/ui/BUILD.bazel \
     sdk/ui/src/{lib,controls,database,device,gesture,host,http,json,motion,navigation,scene,screen,search,state}.rt
 include 644 ports/android/{apk.py,app_files.py,incremental.py,relink.py,watch.py,DebugSigner.java,NativeManifest.xml} \
@@ -83,5 +83,21 @@ read -r hash _ < "$stage/SHA256SUMS"
 sed -e "s/^version=.*/version='$version'/" -e "s/^sha256=.*/sha256='$hash'/" \
     ports/android/install.sh > "$stage/install-android.sh"
 (cd "$stage" && sha256sum install-android.sh >> SHA256SUMS)
-mv "$stage/$name.tar.gz" "$stage/SHA256SUMS" "$stage/install-android.sh" "$dest/"
+if [[ ${1:-} == --windows ]]; then
+    name=rattle-android-sdk-$version-windows-x86_64
+    mv "$pkg" "$stage/$name"
+    pkg=$stage/$name
+    rm "$pkg/"{build/arm64/arm64-link,lsp/build/rattle-lsp,lsp/setup-proof.sh,lsp/proof_host.py,ports/android/setup-text.sh}
+    include 644 rattle.cmd
+    install -Dm644 -t "$pkg/notices/windows" ports/windows/licenses/{MinGW-w64,GCC-exception,GPL-3.0}
+    install -m644 build/windows/arm64-link.exe "$pkg/build/arm64/"
+    install -m644 build/windows/rattle-lsp.exe "$pkg/lsp/build/"
+    python3 -ISB ports/windows/pack.py "$pkg"
+    hash=$(sha256sum < "$stage/$name.zip")
+    sed -e "s/^version = .*/version = '$version'/" -e "s/^sha256 = .*/sha256 = '${hash%% *}'/" \
+        ports/windows/install.py > "$stage/install-android.py"
+    (cd "$stage" && sha256sum "$name.zip" install-android.py >> SHA256SUMS)
+    mv "$stage/$name.zip" "$stage/install-android.py" "$dest/"
+fi
+mv "$stage/"*.tar.gz "$stage/SHA256SUMS" "$stage/install-android.sh" "$dest/"
 cat "$dest/SHA256SUMS"

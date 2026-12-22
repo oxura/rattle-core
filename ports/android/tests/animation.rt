@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A press retargets a single painted panel; completions change the route.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use ui::controls::solid;
+use ui::motion::{Animation, Easing, Motion, Transition};
+use ui::scene::Element::{ProgressTo, Space, Surface};
+
+pub struct App { page: u32, open: bool }
+
+impl Application for App {
+    type Message = u32;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn init() -> Self { Self { page: 1, open: false } }
+    fn update(&mut self, event: Event<u32>) -> Reply {
+        if let Event::Press(1) = event {
+            self.open = !self.open;
+            Reply::PATCH
+        } else { Reply::QUIET }
+    }
+    fn completed(&mut self, id: u32, _: &mut Reader) -> Reply {
+        self.page = id;
+        Reply::RENDER
+    }
+    fn view(&self, ui: &mut Screen<u32>) {
+        let linear = Animation::tween(200, Easing::Linear);
+        match self.page {
+            1 | 7 => ui.scene_page(self.page),
+            2 => ui.transition_page(2, Transition::SlideLeft, linear),
+            3 => ui.transition_page(3, Transition::SlideRight, linear),
+            4 => ui.transition_page(4, Transition::WipeUp, linear),
+            5 => {
+                ui.themed_page(5, ui.theme());
+                ui.transition(Transition::FadeThrough, linear);
+            }
+            8 => ui.transition_page(8, Transition::SlideLeft, Animation::spring(400, 40)),
+            _ => ui.transition_page(self.page, Transition::SlideLeft, Animation::SNAP),
+        }
+        ui.layer(1);
+        ui.panel(1, 24, &Surface(solid(0xff334455, 0), &Space));
+        ui.layer(0);
+        self.redraw(1, ui);
+    }
+    fn redraw(&self, _: u32, ui: &mut Screen<u32>) {
+        ui.scene_action(2, 1, false, 48, &Space);
+        if self.page == 12 && !self.open {
+            ui.panel(3, 40, &Space);
+            return;
+        }
+        if self.page == 14 {
+            ui.panel(3, 40, &ProgressTo(if self.open { 100 } else { 0 }, 0xff4689ab, 200));
+            return;
+        }
+        let paint = Surface(solid(0xff1255ab, 0), &Space);
+        let x = if self.open { 200 } else if self.page == 13 { -800 } else { 0 };
+        let target = Motion { x, y: 0, width: 80, height: 40, scale: 100,
+            opacity: if self.open { 255 } else { 32 } };
+        let animation = match self.page {
+            2 => Animation::tween(200, Easing::Linear).delay(40),
+            3 => Animation::tween(200, Easing::EaseIn),
+            4 => Animation::tween(200, Easing::EaseOut),
+            6 => Animation::tween(0, Easing::Linear).delay(200),
+            9 => Animation::spring(65535, 0),
+            10 => Animation::spring(0, 40),
+            11 => {
+                ui.animated_panel(3, 40, target, 200, &paint);
+                return;
+            }
+            _ => Animation::spring(400, 20),
+        };
+        ui.motion_panel(3, 40, target, animation, &paint);
+    }
+    fn save(&self, out: &mut Writer) { out.word(self.page); out.byte(self.open as u8); }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        Some(Self { page: input.word()?, open: input.byte()? != 0 })
+    }
+}

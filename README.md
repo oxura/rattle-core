@@ -10,24 +10,35 @@ Use [LSP](docs/lsp.md) for completion, navigation and diagnostics as you type. U
 
 ## Android · release candidate
 
-<img src="docs/studio.png" width="420" alt="Print studio running on Android in light and dark modes, showing two live palette and eclipse settings">
+<img src="docs/pulse.png" width="222" alt="Pulse on Android, showing a vector trail, a 95-minute activity log and a ride duration control"> <img src="docs/studio.png" width="420" alt="Print studio on Android in light and dark modes">
 
 The Android kit is **experimental**. Build the [candidate](docs/installation.md#move-the-android-sdk-to-another-machine) from source or use a trusted copy of the two matching release files. It is separate from the published language server below.
 
 ```sh
-bash install-android.sh rattle-android-sdk-0.2.0-rc.1-linux-x86_64.tar.gz
+# Linux x86-64
+bash install-android.sh rattle-android-sdk-0.2.0-rc.2-linux-x86_64.tar.gz
 export PATH="$HOME/.local/bin:$PATH"
+```
+
+```powershell
+# Windows x64, PowerShell (ZIP beside the installer)
+py -3 -ISB install-android.py
+$env:Path = "$env:LOCALAPPDATA\Rattle\bin;$env:Path"
+```
+
+```sh
+# Either host
 rattle doctor --install-android
-rattle new poster --template studio
-cd poster
+rattle new trail --template pulse
+cd trail
 rattle check
 rattle build apk
 rattle run android --hot
 ```
 
-Edit the [print studio](examples/studio.rt) while it runs: change the sky, move the eclipse and switch palettes. Try [Atlas](examples/atlas/) for a multi-file app with SQLite and device integration. [UI composition](docs/platforms.md#designing-a-scene) · [Signing and hot reload](docs/installation.md#create-an-android-app) · [Platform limits](docs/platforms.md#android-apps-experimental).
+Log a ride in [Pulse](examples/pulse.rt), then edit its landscape or change the goal while it runs. Try `--template studio` for a [print designer](examples/studio.rt) or [Atlas](examples/atlas/) for a multi-file app with SQLite and device integration. [UI composition](docs/platforms.md#designing-a-scene) · [Signing and hot reload](docs/installation.md#create-an-android-app) · [Platform limits](docs/platforms.md#android-apps-experimental).
 
-Build host: Linux x86-64 with AVX2, Python 3.11+, bubblewrap and JDK 17+. `doctor` can install missing Google packages through `sdkmanager`. Only `run` needs an authorized ARM64 device (Android 8+). No device or Android tools are needed for `check` or `rattle lsp`.
+Both kits require AVX2 and 64-bit Python 3.11+. Linux needs bubblewrap. The [Windows kit](docs/installation.md#windows-x64-android-kit) uses native executables without WSL or a sandbox. Use only trusted projects. Building APKs needs JDK 17+ and Google's Android tools; `doctor` can request missing packages through `sdkmanager`. `check` and `lsp` need neither a device nor Android tools.
 
 ## Language server · v0.1.0
 

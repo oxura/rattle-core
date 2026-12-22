@@ -4,7 +4,6 @@
 
 import argparse
 import json
-import fcntl
 import os
 import re
 import shutil
@@ -17,6 +16,11 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'ports/android'))
 import apk
 
+if apk.WINDOWS:
+    # Redirected Windows streams may otherwise use an ANSI code page even
+    # though the project and the compiler's paths are losslessly Unicode.
+    sys.stdout.reconfigure(encoding='utf-8')
+
 
 def app_name(name):
     if not isinstance(name, str) or not re.fullmatch('[a-z][a-z0-9_-]{0,62}', name):
@@ -26,26 +30,30 @@ def app_name(name):
 
 def doctor(install):
     """Check a build host without creating a project or signing key."""
-    if not (apk.arm64.OUT / 'arm64-link').is_file():
-        raise ValueError('missing ARM64 compiler; run ./ports/arm64/setup.sh or reinstall the SDK')
+    if not apk.arm64.LINKER.is_file():
+        raise ValueError('missing ARM64 compiler; reinstall the SDK' if apk.WINDOWS else
+                         'missing ARM64 compiler; run ./ports/arm64/setup.sh or reinstall the SDK')
     kit = ROOT / 'sdk/android'
     if kit.is_dir() and (kit / 'ui.sha256').read_text().strip() != apk.arm64.dev.android_ui_digest():
         raise ValueError('the UI library does not match this SDK; reinstall it')
-    subprocess.run(['bwrap', '--unshare-all', '--die-with-parent', '--ro-bind', '/', '/', '--', '/bin/true'], check=True)
-    for command in ('java', 'javac', 'keytool'):
-        if not shutil.which(command):
-            raise ValueError(f'missing {command}; install a JDK (17 or later) and add its bin directory to PATH')
+    if apk.WINDOWS:
+        if not (ROOT / 'lsp/build/rattle-lsp.exe').is_file():
+            raise ValueError('missing language server; reinstall the SDK')
+        print('Windows: use trusted projects only. The compiler runs without a sandbox.')
+    else:
+        subprocess.run(['bwrap', '--unshare-all', '--die-with-parent', '--ro-bind', '/', '/', '--', '/bin/true'],
+                       check=True)
+    apk.jdk('keytool')
     for command in ('java', 'javac'):
-        version = subprocess.check_output([command, '--version'], text=True).splitlines()[0]
+        version = subprocess.check_output([apk.jdk(command), '--version'], text=True).splitlines()[0]
         match = re.search(r'\b(\d+)', version)
         if not match or int(match[1]) < 17:
             raise ValueError(f'{command}: JDK 17 or newer required, found {version}')
     packages = {
-        'platform-tools': [apk.SDK / 'platform-tools/adb'],
+        'platform-tools': [apk.ADB],
         'platforms;android-36': [apk.ANDROID],
-        f'build-tools;{apk.TOOLS.name}': [apk.TOOLS / file for file in ('aapt2', 'zipalign', 'apksigner',
-                                                                         'lib/apksigner.jar', 'd8', 'lib/d8.jar')],
-        f'ndk;{apk.NDK_ROOT.name}': [apk.clang(apk.ARM), apk.NDK / 'clang', apk.NDK / 'ld.lld',
+        f'build-tools;{apk.TOOLS.name}': [apk.AAPT2, apk.ZIPALIGN, apk.APKSIGNER, apk.D8],
+        f'ndk;{apk.NDK_ROOT.name}': [apk.CLANG, apk.LD, apk.GLSLC,
                                      apk.NDK_ROOT / 'sources/android/native_app_glue/android_native_app_glue.c'],
     }
 
@@ -54,12 +62,20 @@ def doctor(install):
 
     needed = missing()
     if needed and install:
-        manager = apk.SDK / 'cmdline-tools/latest/bin/sdkmanager'
+        script = 'sdkmanager.bat' if apk.WINDOWS else 'sdkmanager'
+        manager = apk.SDK / 'cmdline-tools/latest/bin' / script
         if not manager.is_file():
-            manager = shutil.which('sdkmanager')
+            manager = shutil.which(script)
         if not manager:
             raise ValueError('install Android command-line tools and put sdkmanager on PATH')
-        subprocess.run([manager, f'--sdk_root={apk.SDK}', *needed], check=True)
+        if apk.WINDOWS:
+            # Avoid cmd.exe expansion of SDK paths with spaces or metacharacters.
+            tools = Path(manager).resolve().parents[1]
+            command = [apk.jdk('java'), f'-Dcom.android.sdklib.toolsdir={tools}', '-classpath',
+                       tools / 'lib/sdkmanager-classpath.jar', 'com.android.sdklib.tool.sdkmanager.SdkManagerCli']
+        else:
+            command = [manager]
+        subprocess.run([*command, f'--sdk_root={apk.SDK}', *needed], check=True)
         needed = missing()
     if needed:
         raise ValueError(f'missing under {apk.SDK}: {", ".join(needed)}; check ANDROID_HOME or run '
@@ -101,22 +117,32 @@ def project():
 
 def device(serial, native_text):
     # Pin the selected device before compiling: never install on a different one after a disconnect.
-    adb = shutil.which('adb') or apk.SDK / 'platform-tools/adb'
+    adb = apk.ADB if apk.WINDOWS and apk.ADB.is_file() else shutil.which('adb' + apk.EXE) or apk.ADB
     if not serial:
         serial = subprocess.check_output([adb, 'get-serialno'], text=True, timeout=10).strip()
         if not serial or serial == 'unknown':
             raise ValueError('connect one authorized Android device or specify --serial')
     command = [adb, '-s', serial]
 
-    def prop(key):
-        return subprocess.check_output([*command, 'shell', 'getprop', key], text=True, timeout=10).strip()
-
+    props = subprocess.check_output([*command, 'shell', 'getprop ro.build.version.sdk; getprop ro.product.cpu.abi'],
+                                    text=True, timeout=10).split()
+    if len(props) != 2:
+        raise ValueError('could not read Android version and ABI from the selected device')
+    api, abi = props
     minimum = 29 if native_text else 26
-    if int(prop('ro.build.version.sdk')) < minimum:
+    if int(api) < minimum:
         raise ValueError(f'this build needs Android API {minimum} or newer')
-    abi = prop('ro.product.cpu.abi')
     if abi not in apk.TRIPLES:
         raise ValueError(f'unsupported Android device ABI: {abi}')
+    if apk.WINDOWS and abi == apk.X64:
+        # Some x86 Android images advertise ARM64 via the native bridge.
+        # Use only an explicitly supported secondary ABI, not the x86 LLVM path.
+        available = subprocess.check_output([*command, 'shell', 'getprop ro.product.cpu.abilist'],
+                                            text=True, timeout=10).strip().split(',')
+        if apk.ARM not in available:
+            raise ValueError('this Windows kit needs an ARM64 device or an emulator advertising arm64-v8a')
+        print(f'Device: {serial} ({abi}, translated {apk.ARM})', flush=True)
+        return command, apk.ARM
     print(f'Device: {serial} ({abi})', flush=True)
     return command, abi
 
@@ -153,7 +179,7 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
     else:
         abi = args.abi
     llvm = args.llvm.resolve() if args.llvm else None
-    if abi == apk.X64 and not llvm:
+    if abi == apk.X64 and not llvm and not apk.WINDOWS:
         llvm = apk.arm64.OUT / 'llvm/rattle-arm64'
     if session or hot:
         import watch
@@ -171,9 +197,7 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
     if signing and output.exists() and output.samefile(signing[0]):
         raise ValueError('the APK output path is the release keystore')
     # Keep a concurrent build from replacing our APK between signing and adb install.
-    lock = os.open(dest, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with apk.incremental.lock(dest, project=True):
         apk.build(Path.cwd() / 'main.rt', name, package, activity=True, abi=abi, llvm=llvm, version=version,
                   native_text=args.native_text, vulkan=args.vulkan, images=args.images,
                   release=args.release, signing=signing, output=output, cache=not args.no_cache,
@@ -191,8 +215,6 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
                 hot.device = (adb, package, abi)
         elif mode == 'release-unsigned':
             print('Unsigned APK. Sign it with your release key before installation.')
-    finally:
-        os.close(lock)
 
 
 def main():
@@ -201,14 +223,14 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     create = commands.add_parser('new', help='create a project in a new directory')
     create.add_argument('folder', type=Path)
-    create.add_argument('--template', choices=['reading', 'studio'], default='reading', help='starter application')
+    create.add_argument('--template', choices=['reading', 'studio', 'pulse'], default='reading', help='starter application')
     health = commands.add_parser('doctor', help='check the Android build environment')
     health.add_argument('--install-android', action='store_true', help='request missing packages through sdkmanager')
     commands.add_parser('check', help='check this app with the Rattle compiler, without Android tools')
     commands.add_parser('lsp', help='serve the current project over LSP on stdio')
     build = commands.add_parser('build', allow_abbrev=False, help='package an APK in build/')
     build.add_argument('format', choices=['apk'])
-    build.add_argument('--abi', choices=apk.TRIPLES, default=apk.ARM)
+    build.add_argument('--abi', choices=[apk.ARM] if apk.WINDOWS else apk.TRIPLES, default=apk.ARM)
     build.add_argument('--release', action='store_true', help='use the release ID; unsigned unless a key is supplied')
     build.add_argument('--keystore', type=Path, help='release key store; set RATTLE_STORE_PASSWORD')
     build.add_argument('--alias', help='signing key alias in --keystore')
@@ -221,7 +243,7 @@ def main():
     for command in (run, build):
         command.add_argument('--watch', action='store_true', help='rebuild debug APK on source, manifest or image saves')
         command.add_argument('--no-cache', action='store_true', help='skip mutable native object and signature caches')
-        command.add_argument('--llvm', type=Path, help='path to the patched Android rattle-arm64 translator')
+        command.add_argument('--llvm', type=Path, help='path to the patched Android rattle-arm64 translator (Linux)')
         command.add_argument('--vulkan', action='store_true', help='use Vulkan instead of GLES 3')
         command.add_argument('--native-text', action='store_true', help='use the optional API 29+ text libraries')
         command.add_argument('--images', type=Path, help='package all images from a dedicated flat directory')
@@ -232,12 +254,17 @@ def main():
             new(args.folder, args.template)
         elif args.command == 'doctor':
             doctor(args.install_android)
-        elif args.command == 'lsp':
-            server = ROOT / 'lsp/dev.py'
-            os.execv(server, [str(server), '--stdio', '--workspace', str(Path.cwd())])
-        elif args.command == 'check':
+        elif args.command in ('lsp', 'check'):
+            server = [ROOT / 'lsp/dev.py']
+            if apk.WINDOWS:
+                server = [sys.executable, '-EsSB', *server]
+            if args.command == 'lsp':
+                command = [*server, '--stdio', '--workspace', str(Path.cwd())]
+                if apk.WINDOWS:
+                    sys.exit(subprocess.call(command))
+                os.execv(command[0], command)
             project()
-            report = subprocess.run([ROOT / 'lsp/dev.py', 'diagnostics', '--workspace', Path.cwd()], stdout=subprocess.PIPE)
+            report = subprocess.run([*server, 'diagnostics', '--workspace', Path.cwd()], stdout=subprocess.PIPE)
             sys.stdout.buffer.write(report.stdout)
             if report.returncode:
                 sys.exit(1)
@@ -247,6 +274,8 @@ def main():
         else:
             if args.watch and args.release:
                 parser.error('--watch is only for debug builds')
+            if apk.WINDOWS and args.llvm:
+                parser.error('--llvm is not available in the Windows SDK; use the direct ARM64 backend')
             signing = signing_key(args)
             if args.watch or args.hot:
                 import watch

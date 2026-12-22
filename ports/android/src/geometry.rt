@@ -22,7 +22,8 @@ impl Row {
         q.y = self.y + q.y * self.dy;
         q.w *= self.dx;
         q.h *= self.dy;
-        q.radius *= self.dy;
+        // Alpha masks reuse the radius slot for a dimensionless brush tag.
+        if q.dimensions == 0 { q.radius *= self.dy; }
         match kind {
             3 => { // shadow
                 q.y += q.softness * self.dy * 0.6;

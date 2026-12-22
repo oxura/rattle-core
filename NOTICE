@@ -12,6 +12,9 @@ linked binaries and libraries. See docs/installation.md for build provenance.
 Android vector drawables: Material Design Icons by Google, Apache License 2.0.
 https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7
 
+Windows host tools link the MinGW-w64 CRT and GCC runtime support. See
+ports/windows/licenses in the checkout or notices/windows in the Windows kit.
+
 Upstream NOTICE (paths relative to language/ in the source distribution):
 
 Rattle

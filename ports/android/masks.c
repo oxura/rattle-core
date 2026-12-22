@@ -98,7 +98,7 @@ static jstring decode(JNIEnv *e, const uint8_t *bytes, int n, bool *simple) {
 }
 
 static jobject line(struct host *h, const uint8_t *bytes, int n, int style, float px, int *width, int *height,
-                    uint32_t *advance, int *baseline) {
+                    uint32_t *advance, int *baseline, unsigned layout_spec) {
     JNIEnv *e = h->env;
     bool simple = false;
     jstring text = decode(e, bytes, n, &simple);
@@ -113,7 +113,8 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
             (*e)->GetStaticFieldID(e, family, "DEFAULT_BOLD", "Landroid/graphics/Typeface;"));
     }
     OBJ(h->paint, METHOD(paint, "setTypeface", "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;"), face);
-    float measured = (*e)->CallFloatMethod(e, h->paint, METHOD(paint, "measureText", "(Ljava/lang/String;)F"), text);
+    float measured = layout_spec ? *width : (*e)->CallFloatMethod(e, h->paint,
+        METHOD(paint, "measureText", "(Ljava/lang/String;)F"), text);
     if (measured + 3 < *width) *width = (int)measured + 3;
     // measureText rounds each run up. Preserve fractional positions when
     // Rattle composes several cached ASCII runs into a single numeric label.
@@ -137,7 +138,14 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
         text, 0, (*e)->GetStringLength(e, text), h->paint, *width);
     if (!b) return NULL;
     OBJ(b, METHOD(builder, "setIncludePad", "(Z)Landroid/text/StaticLayout$Builder;"), JNI_FALSE);
-    OBJ(b, METHOD(builder, "setMaxLines", "(I)Landroid/text/StaticLayout$Builder;"), 1);
+    OBJ(b, METHOD(builder, "setMaxLines", "(I)Landroid/text/StaticLayout$Builder;"), 1 + (layout_spec & 7));
+    if (layout_spec >> 3) {
+        jclass alignment = CLASS("android/text/Layout$Alignment");
+        const char *name = (layout_spec >> 3) == 1 ? "ALIGN_CENTER" : "ALIGN_OPPOSITE";
+        jobject edge = (*e)->GetStaticObjectField(e, alignment,
+            (*e)->GetStaticFieldID(e, alignment, name, "Landroid/text/Layout$Alignment;"));
+        OBJ(b, METHOD(builder, "setAlignment", "(Landroid/text/Layout$Alignment;)Landroid/text/StaticLayout$Builder;"), edge);
+    }
     jclass cut = CLASS("android/text/TextUtils$TruncateAt");
     jobject end = (*e)->GetStaticObjectField(e, cut, (*e)->GetStaticFieldID(e, cut, "END", "Landroid/text/TextUtils$TruncateAt;"));
     OBJ(b, METHOD(builder, "setEllipsize", "(Landroid/text/TextUtils$TruncateAt;)Landroid/text/StaticLayout$Builder;"), end);
@@ -146,11 +154,104 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
     return layout;
 }
 
+static jobject field(JNIEnv *e, jclass c, const char *name, const char *type) {
+    return (*e)->GetStaticObjectField(e, c, (*e)->GetStaticFieldID(e, c, name, type));
+}
+#define GRAPHIC(type, name) field(e, CLASS("android/graphics/" type), name, "Landroid/graphics/" type ";")
+
+static jobject alpha_canvas(JNIEnv *e, jclass canvas, int width, int height, jobject *image) {
+    jclass bitmap = CLASS("android/graphics/Bitmap");
+    *image = (*e)->CallStaticObjectMethod(e, bitmap, STATIC(bitmap, "createBitmap",
+        "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"), width+2, height+2,
+        GRAPHIC("Bitmap$Config", "ALPHA_8"));
+    if (!*image) return NULL;
+    return (*e)->NewObject(e, canvas, METHOD(canvas, "<init>", "(Landroid/graphics/Bitmap;)V"), *image);
+}
+
+// Vector records are unaligned little-endian data, not strings.
+static uint16_t half(const uint8_t *p) { return p[0] | (p[1] << 8); }
+
+static jobject vector_mask(JNIEnv *e, const uint8_t *p, unsigned n, int width, int height) {
+    if (n < 12 || !half(p) || !half(p+2) || width <= 0 || width > 2046 || height <= 0 || height > 2046)
+        return NULL;
+    const uint8_t *end = p + n;
+    float sx = (float)width / half(p), sy = (float)height / half(p+2);
+    float unit = sx < sy ? sx : sy;
+    float stroke = half(p+4) * unit, blur = half(p+6) * unit;
+    unsigned count[] = {half(p+8), half(p+10)};
+    if (!count[0] || count[0] + count[1] > 1024) return NULL;
+    p += 12;
+
+    jclass canvas = CLASS("android/graphics/Canvas"), path = CLASS("android/graphics/Path");
+    jclass paint = CLASS("android/graphics/Paint");
+    jobject image, target = alpha_canvas(e, canvas, width, height, &image);
+    if (!target) return NULL;
+    // A stroke or blur can cross the design box. Keep the atlas guard clear.
+    (*e)->CallBooleanMethod(e, target, METHOD(canvas, "clipRect", "(IIII)Z"), 1, 1, width+1, height+1);
+    VOID(target, METHOD(canvas, "translate", "(FF)V"), 1.0, 1.0);
+    jmethodID draw = METHOD(canvas, "drawPath", "(Landroid/graphics/Path;Landroid/graphics/Paint;)V");
+    jmethodID commands[] = {METHOD(path, "moveTo", "(FF)V"), METHOD(path, "lineTo", "(FF)V"),
+        METHOD(path, "quadTo", "(FFFF)V"), METHOD(path, "cubicTo", "(FFFFFF)V"), METHOD(path, "close", "()V")};
+    static const unsigned coords[] = {2, 2, 4, 6, 0};
+    for (unsigned pass = 0; pass < 2 && count[pass]; ++pass) {
+        jobject shape = (*e)->NewObject(e, path, METHOD(path, "<init>", "()V"));
+        jobject ink = (*e)->NewObject(e, paint, METHOD(paint, "<init>", "(I)V"), 1); // anti-alias
+        if (!shape || !ink) return NULL;
+        VOID(shape, METHOD(path, "setFillType", "(Landroid/graphics/Path$FillType;)V"),
+            GRAPHIC("Path$FillType", pass ? "INVERSE_EVEN_ODD" : "EVEN_ODD"));
+        for (unsigned i = 0; i < count[pass]; ++i) {
+            if (p == end) return NULL;
+            unsigned op = *p++;
+            if (op >= sizeof coords / sizeof *coords || (!i && op) || end - p < 2 * coords[op]) return NULL;
+            jvalue args[6];
+            for (unsigned k = 0; k < coords[op]; k += 2, p += 4) {
+                args[k].f = (int16_t)half(p) * sx;
+                args[k+1].f = (int16_t)half(p+2) * sy;
+            }
+            (*e)->CallVoidMethodA(e, shape, commands[op], args);
+        }
+        if (pass) {
+            // Erase the inverse mask with antialiased edges. Unlike clipPath
+            // this also clips the *output* of the software mask filter.
+            jclass mode = CLASS("android/graphics/PorterDuffXfermode");
+            jobject clear = (*e)->NewObject(e, mode, METHOD(mode, "<init>", "(Landroid/graphics/PorterDuff$Mode;)V"),
+                GRAPHIC("PorterDuff$Mode", "CLEAR"));
+            OBJ(ink, METHOD(paint, "setXfermode", "(Landroid/graphics/Xfermode;)Landroid/graphics/Xfermode;"), clear);
+        } else {
+            if (stroke > 0) {
+                VOID(ink, METHOD(paint, "setStyle", "(Landroid/graphics/Paint$Style;)V"), GRAPHIC("Paint$Style", "STROKE"));
+                VOID(ink, METHOD(paint, "setStrokeWidth", "(F)V"), (double)stroke);
+                VOID(ink, METHOD(paint, "setStrokeCap", "(Landroid/graphics/Paint$Cap;)V"), GRAPHIC("Paint$Cap", "ROUND"));
+                VOID(ink, METHOD(paint, "setStrokeJoin", "(Landroid/graphics/Paint$Join;)V"), GRAPHIC("Paint$Join", "ROUND"));
+            }
+            if (blur > 0) {
+                jclass filter = CLASS("android/graphics/BlurMaskFilter");
+                jobject soft = (*e)->NewObject(e, filter, METHOD(filter, "<init>", "(FLandroid/graphics/BlurMaskFilter$Blur;)V"),
+                    blur > 128 ? 128.0 : (double)blur, GRAPHIC("BlurMaskFilter$Blur", "NORMAL"));
+                OBJ(ink, METHOD(paint, "setMaskFilter", "(Landroid/graphics/MaskFilter;)Landroid/graphics/MaskFilter;"), soft);
+            }
+        }
+        VOID(target, draw, shape, ink);
+        if ((*e)->ExceptionCheck(e)) return NULL;
+    }
+    return p == end ? image : NULL;
+}
+
 // Low word: dimensions excluding the transparent guard. High word: optional
 // advance in 1/64 px. Only ASCII fragments request it (bit 7, never an icon).
 uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t style, int width) {
     JNIEnv *e = h->env;
+    if (style & 0x80000000u) {
+        int height = style & 0x7fffffffu;
+        if ((*e)->PushLocalFrame(e, 48) < 0) return 0;
+        jobject image = vector_mask(e, bytes, n, width, height);
+        if (failed(e)) image = NULL;
+        h->bitmap = (*e)->PopLocalFrame(e, image);
+        return h->bitmap ? (uint32_t)height << 16 | (uint32_t)width : 0;
+    }
     uint32_t advance = 0;
+    unsigned layout_spec = style >> 16;
+    style &= 0xffff;
     bool fragment = style >= 128 && style < 134;
     if (fragment) style -= 128;
     float px = 0;
@@ -165,7 +266,7 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     } else if (style < 256) return 0;
     if (style < 256) {
 #ifdef RATTLE_NATIVE_TEXT
-        uint64_t mask = text_mask(h, bytes, n, style, px, width);
+        uint64_t mask = layout_spec ? 0 : text_mask(h, bytes, n, style, px, width);
         if (mask) return mask;
 #endif
         if (!h->paint && !init_paint(h)) return 0;
@@ -173,24 +274,19 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     if ((*e)->PushLocalFrame(e, 48) < 0) return 0;
     int height = width, baseline = 0;
     jobject shape = style >= 256 ? icon(h, style - 256, width)
-                                 : line(h, bytes, n, style, px, &width, &height, fragment ? &advance : NULL, &baseline);
+                                 : line(h, bytes, n, style, px, &width, &height,
+                                        fragment ? &advance : NULL, &baseline, layout_spec);
     jobject image = NULL;
     if (!failed(e) && shape && width > 0 && height > 0 && height <= 2046) {
-        jclass bitmap = CLASS("android/graphics/Bitmap"), config = CLASS("android/graphics/Bitmap$Config");
-        jobject alpha = (*e)->GetStaticObjectField(e, config, (*e)->GetStaticFieldID(e, config, "ALPHA_8", "Landroid/graphics/Bitmap$Config;"));
-        image = (*e)->CallStaticObjectMethod(e, bitmap, STATIC(bitmap, "createBitmap",
-            "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"), width+2, height+2, alpha);
-        if (image) {
-            jclass canvas = CLASS("android/graphics/Canvas");
-            jobject target = (*e)->NewObject(e, canvas, METHOD(canvas, "<init>", "(Landroid/graphics/Bitmap;)V"), image);
-            if (target && baseline) {
-                VOID(target, METHOD(canvas, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"),
-                     shape, 1.0, 1.0 + baseline, h->paint);
-            } else if (target) {
-                VOID(target, METHOD(canvas, "translate", "(FF)V"), 1.0, 1.0);
-                jclass kind = CLASS(style >= 256 ? "android/graphics/drawable/Drawable" : "android/text/Layout");
-                VOID(shape, METHOD(kind, "draw", "(Landroid/graphics/Canvas;)V"), target);
-            }
+        jclass canvas = CLASS("android/graphics/Canvas");
+        jobject target = alpha_canvas(e, canvas, width, height, &image);
+        if (target && baseline) {
+            VOID(target, METHOD(canvas, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"),
+                 shape, 1.0, 1.0 + baseline, h->paint);
+        } else if (target) {
+            VOID(target, METHOD(canvas, "translate", "(FF)V"), 1.0, 1.0);
+            jclass kind = CLASS(style >= 256 ? "android/graphics/drawable/Drawable" : "android/text/Layout");
+            VOID(shape, METHOD(kind, "draw", "(Landroid/graphics/Canvas;)V"), target);
         }
     }
     if (failed(e)) image = NULL;

@@ -4,7 +4,7 @@
 #![dialect(Rust)]
 mod frame;
 mod display;
-use frame::Page;
+use frame::{Animation, Page, Travel};
 use display::Display;
 
 const OK: u64 = 1;
@@ -67,35 +67,12 @@ impl Host {
     }
 }
 
-// Damped displacement from rest, in pixels. Bound integration steps across
-// frames of different lengths and snap after a suspended frame clock.
-struct Spring { x: f32, speed: f32, last: u32 }
-
-impl Spring {
-    fn new(now: u32, x: i32, speed: i32) -> Self {
-        Self { x: x as f32, speed: speed as f32, last: now }
-    }
-    fn step(&mut self, now: u32) -> Option<i32> {
-        let mut ms = now.wrapping_sub(self.last) as i32;
-        if ms > 250 { return None; }
-        if ms > 0 { self.last = now; }
-        while ms > 0 {
-            let dt = ms.min(4) as f32 * 0.001;
-            self.speed -= (1600.0 * self.x + 72.0 * self.speed) * dt;
-            self.x += self.speed * dt;
-            ms -= 4;
-        }
-        if self.x > -0.5 && self.x < 0.5 && self.speed > -12.0 && self.speed < 12.0 { None }
-        else { Some(self.x as i32) }
-    }
-}
-
 struct Runtime {
     display: Display,
     page: Page, modal: Option<Page>,
     viewport: u32, initial: i64, persistent: bool, active: bool,
-    handle: Option<i32>, pull: i32, entering: Option<Spring>,
-    start_x: i32, drag: i32, rebound: Option<Spring>, remainder: i32,
+    handle: Option<i32>, pull: i32, entering: Option<Travel>,
+    start_x: i32, drag: i32, rebound: Option<Travel>, remainder: i32,
     editor: Option<u32>,
     pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<(i32, u32)>, outside: bool,
     velocity: i32, last: u32,
@@ -135,23 +112,30 @@ impl Runtime {
         if flags & (1 << 25) == 0 {
             let mut data = h.bytes(result as u32 as usize)?;
             if flags & (1 << 28) != 0 {
-                self.top_mut().read(&mut data, h, true)?;
+                self.top_mut().read(&mut data, h, None)?;
             } else {
-                if !opening && self.modal.is_none() && h.animate != 0 && self.display.live()
-                    && data[0] == 35 && frame::word(data.get(5..9)?) != self.page.id {
-                    self.display.capture(h, &self.page, self.drag)?;
+                let header = frame::header(&mut data)?;
+                let old = self.page.id;
+                if opening || header.id != old {
+                    self.display.interrupt();
+                    if !opening && self.modal.is_none() && h.animate != 0 && self.display.live() && header.id != 0 {
+                        self.display.capture(h, &self.page, self.drag, header.transition)?;
+                    }
                     self.drag = 0;
+                    self.rebound = None;
                 }
                 self.editor = None;
-                let old = self.page.id;
-                self.page.read(&mut data, h, false)?;
+                self.page.read(&mut data, h, Some(header))?;
                 if opening || self.page.id != old { unsafe { rattle_schedule(h, 0, 0); } }
                 if matches!(data.first(), Some(46 | 47)) {
                     if self.page.step != 0 { return None; }
                     let entering = self.modal.is_none() && !opening && h.animate != 0;
                     let mut modal = self.modal.take().unwrap_or_else(Page::new);
-                    modal.read(&mut data, h, false)?;
-                    if entering && modal.layer == 46 { self.entering = Some(Spring::new(h.now, modal.view(h), 0)); }
+                    let header = frame::header(&mut data)?;
+                    modal.read(&mut data, h, Some(header))?;
+                    if entering && modal.layer == 46 {
+                        self.entering = Some(Travel::new(h.now, modal.view(h), Animation::NAVIGATION));
+                    }
                     self.modal = Some(modal);
                 } else {
                     self.modal = None;
@@ -381,7 +365,7 @@ impl Runtime {
                 self.cancel(h)?;
                 if rest > 0 && h.animate != 0 {
                     self.pull = rest;
-                    self.entering = Some(Spring::new(h.now, rest, 0));
+                    self.entering = Some(Travel::new(h.now, rest, Animation::NAVIGATION));
                 }
             }
             return Some(FRAME);
@@ -434,7 +418,7 @@ impl Runtime {
         if op == 12 {
             self.pointer = -1;
             self.pressed = 0;
-            if self.drag > 0 { self.rebound = Some(Spring::new(h.now, self.drag, 0)); }
+            if self.drag > 0 { self.rebound = Some(Travel::new(h.now, self.drag, Animation::NAVIGATION)); }
         }
         Some(FRAME)
     }
@@ -480,7 +464,14 @@ impl Runtime {
     }
     fn frame(&mut self, h: &Host) -> Option<u64> {
         if !self.active || !self.display.live() || h.width <= 0 || h.height <= 0 { return Some(OK); }
-        if self.pointer < 0 && self.capture.is_some() { self.gesture(h, GLIDE)?; }
+        if h.animate == 0 {
+            self.velocity = 0;
+            self.entering = None;
+            self.rebound = None;
+            self.drag = 0;
+            if self.handle.is_none() { self.pull = 0; }
+        }
+        if self.pointer < 0 && self.capture.is_some() { self.gesture(h, if h.animate == 0 { CANCEL } else { GLIDE })?; }
         if let Some((x, _)) = self.slide { self.slider(h, x)?; }
         if self.velocity != 0 {
             let elapsed = (h.now.wrapping_sub(self.last) as i32).clamp(0, 40);
@@ -493,12 +484,12 @@ impl Runtime {
         }
         self.page.populate(h)?;
         let selected = if self.slide.is_some() { 0 } else { self.pressed.max(self.focused) };
-        if let Some(ref mut spring) = self.entering {
-            self.pull = spring.step(h.now).unwrap_or(0).max(0);
+        if let Some(ref spring) = self.entering {
+            self.pull = (spring.sample(h.now).unwrap_or(0.0) as i32).max(0);
             if self.pull == 0 { self.entering = None; }
         }
-        if let Some(ref mut spring) = self.rebound {
-            self.drag = spring.step(h.now).unwrap_or(0).max(0);
+        if let Some(ref spring) = self.rebound {
+            self.drag = (spring.sample(h.now).unwrap_or(0.0) as i32).max(0);
             if self.drag == 0 { self.rebound = None; }
         }
         let status = self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull, self.drag)?;

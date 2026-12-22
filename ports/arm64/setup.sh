@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 source lsp/tools/inputs.sh
+if [[ $# != 0 && ( $# != 1 || $1 != --windows ) ]]; then echo "usage: $0 [--windows]" >&2; exit 2; fi
 check_host
 [[ -x lsp/.toolchain/rattle/bin/rattle ]] || { echo 'Run ./lsp/setup.sh first.' >&2; exit 1; }
 mkdir -p build/arm64 language/rattle/build
@@ -47,7 +48,12 @@ bwrap --unshare-all --die-with-parent --new-session --clearenv --proc /proc --de
     --ro-bind "$PWD/lsp/.toolchain/rattle" /sdk --setenv PATH /sdk/bin:/usr/bin --setenv ANTT_HOME /up/antt \
     --ro-bind "$PWD/language" /up --bind "$work/gen" /up/rattle/build \
     --ro-bind "$work/src/rattle/compiler/backend/arm64" /arm64 \
-    --ro-bind "$PWD/ports/arm64" /port --chdir /up/rattle /bin/bash /port/compile.sh
+    --ro-bind "$PWD/ports/arm64" /port --ro-bind "$PWD/ports/windows" /windows \
+    --ro-bind "$PWD/lsp/src" /server --chdir /up/rattle /bin/bash /port/compile.sh "$@"
+if [[ ${1:-} == --windows ]]; then
+    mkdir -p build/windows
+    mv -f "$work/gen/"{arm64-link,rattle-lsp}.sections build/windows/
+fi
 mv -f "$work/gen/compiler/backend/abi/tables/listings/src/lib.rt" "$out/listings.rt"
 cp -R "$work/src/rattle/bootstrap/macos/tests" "$out/"
 cp "$work/src/"{LICENSE,NOTICE} "$out/"

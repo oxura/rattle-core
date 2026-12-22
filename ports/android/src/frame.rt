@@ -24,21 +24,159 @@ pub struct Group {
     pub slot: usize, pub start: usize, pub end: usize, pub revision: u64,
 }
 
+// Use the same clock for a patch, a full render and a compositor frame.
+// A choreographer timestamp may slightly precede the triggering input.
+fn elapsed(now: u32, start: u32) -> u32 {
+    let ms = now.wrapping_sub(start);
+    if ms > u32::MAX - 250 { 0 } else { ms }
+}
+
+// Map initial displacement and velocity to their values at the sample time.
+// All six axes share this matrix, even after a mid-flight direction change.
+#[derive(Clone, Copy)]
+struct Phase { xx: f32, xv: f32, vx: f32, vv: f32 }
+
+impl Phase {
+    fn times(self, b: Self) -> Self {
+        Self { xx: self.xx*b.xx + self.xv*b.vx, xv: self.xx*b.xv + self.xv*b.vv,
+               vx: self.vx*b.xx + self.vv*b.vx, vv: self.vx*b.xv + self.vv*b.vv }
+    }
+
+    fn spring(mut ms: u32, stiffness: f32, damping: f32) -> Self {
+        // Implicit midpoint for x'' = -k*x - c*x', with a fixed 1 ms step.
+        // Power by squaring, not one loop per missed frame: at most 12 bits
+        // of work, independent of vsync cadence, without a libm dependency.
+        let mut result = Self { xx: 1.0, xv: 0.0, vx: 0.0, vv: 1.0 };
+        if ms == 0 { return result; }
+        let k = stiffness * 0.00000025;
+        let c = damping * 0.0005;
+        let inv = 1.0 / (1.0 + c + k);
+        let mut step = Self { xx: 1.0 - 2.0*k*inv, xv: 0.001*inv,
+                             vx: -stiffness*0.001*inv, vv: (1.0 - c - k)*inv };
+        while ms != 0 {
+            if ms & 1 != 0 { result = result.times(step); }
+            ms >>= 1;
+            if ms != 0 { step = step.times(step); }
+        }
+        result
+    }
+}
+
+const SPRING: u8 = 4;
+#[derive(Clone, Copy, PartialEq)]
+pub struct Animation { kind: u8, delay: u16, value: u16, damping: u16 }
+
+impl Animation {
+    pub const NAVIGATION: Self = Self { kind: SPRING, delay: 0, value: 1600, damping: 72 };
+
+    fn smooth(millis: u32) -> Self {
+        Self { kind: 0, delay: 0, value: millis as u16, damping: 0 }
+    }
+
+    fn read(spec: u32, parameters: u32, payload: &[u8]) -> Option<Self> {
+        let kind = spec as u8;
+        let value = parameters as u16;
+        let damping = (parameters >> 16) as u16;
+        if !payload.is_empty() || kind > SPRING { return None; }
+        if kind == SPRING {
+            if value > 10000 || damping == 0 || damping > 200 { return None; }
+        } else if damping != 0 { return None; }
+        Some(Self { kind, delay: (spec >> 16) as u16, value, damping })
+    }
+
+    pub fn snap(self) -> bool { self.value == 0 }
+
+    fn phase(self, ms: u32) -> Option<Phase> {
+        if ms < self.delay as u32 {
+            return Some(Phase { xx: 1.0, xv: 0.0, vx: 0.0, vv: 0.0 });
+        }
+        let ms = ms - self.delay as u32;
+        if self.kind == SPRING {
+            if ms >= 4000 { return None; }
+            return Some(Phase::spring(ms, self.value as f32, self.damping as f32));
+        }
+        if ms >= self.value as u32 { return None; }
+        let t = ms as f32 / self.value as f32;
+        let end = 1.0 - t;
+        // Residual displacement and its derivative, in units per second.
+        let (xx, slope) = match self.kind {
+            1 => (end, -1.0),
+            2 => (1.0 - t*t, -2.0*t),
+            3 => (end*end, -2.0*end),
+            _ => (end*end*(1.0 + 2.0*t), -6.0*t*end),
+        };
+        Some(Phase { xx, xv: 0.0, vx: slope * 1000.0 / self.value as f32, vv: 0.0 })
+    }
+}
+
+pub struct Travel { start: u32, from: f32, animation: Animation }
+
+impl Travel {
+    pub fn new(now: u32, from: i32, animation: Animation) -> Self {
+        Self { start: now, from: from as f32, animation }
+    }
+
+    pub fn sample(&self, now: u32) -> Option<f32> {
+        let p = self.animation.phase(elapsed(now, self.start))?;
+        let x = self.from * p.xx;
+        if self.animation.kind == SPRING && x > -0.5 && x < 0.5 {
+            let speed = self.from * p.vx;
+            if speed > -12.0 && speed < 12.0 { return None; }
+        }
+        Some(x)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Transition { SlideLeft, SlideRight, WipeUp, FadeThrough }
+
+pub struct Header {
+    layer: u8, color: u32, pub id: u32, pub transition: Option<(Transition, Animation)>,
+}
+
+// Read the destination's policy before replacing the page we may need to capture.
+pub fn header(data: &mut &[u8]) -> Option<Header> {
+    if !matches!(data.first(), Some(35 | 46 | 47)) {
+        return Some(Header { layer: 35, color: 0, id: 0, transition: None });
+    }
+    let (layer, color, id, _) = record(data)?;
+    let transition = if layer == 35 && data.first() == Some(&58) {
+        let (_, spec, parameters, bytes) = record(data)?;
+        let style = match (spec >> 8) as u8 {
+            0 => Transition::SlideLeft,
+            1 => Transition::SlideRight,
+            2 => Transition::WipeUp,
+            3 => Transition::FadeThrough,
+            _ => return None,
+        };
+        Some((style, Animation::read(spec, parameters, bytes)?))
+    } else { None };
+    Some(Header { layer, color, id, transition })
+}
+
 trait Tween: Copy + PartialEq {
-    fn blend(self, to: Self, mix: u32) -> Self;
+    type Velocity: Copy + PartialEq;
+    const REST: Self::Velocity;
+    fn at(self, to: Self, velocity: Self::Velocity, animation: Animation, ms: u32) -> Option<(Self, Self::Velocity)>;
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct Value { amount: u32, color: u32 }
 
 impl Tween for Value {
-    fn blend(self, to: Self, mix: u32) -> Self {
+    type Velocity = ();
+    const REST: () = ();
+
+    fn at(self, to: Self, _: (), animation: Animation, ms: u32) -> Option<(Self, ())> {
+        if ms >= animation.value as u32 { return None; }
+        let t = ms * 1024 / animation.value as u32;
+        let mix = t * t * (3072 - 2 * t) / (1024 * 1024);
         let lerp = |a: u32, b: u32| (a * (1024 - mix) + b * mix + 512) / 1024;
         let mut color = 0;
         for bit in [0, 8, 16, 24] {
             color |= lerp(self.color >> bit & 255, to.color >> bit & 255) << bit;
         }
-        Value { amount: lerp(self.amount, to.amount), color }
+        Some((Value { amount: lerp(self.amount, to.amount), color }, ()))
     }
 }
 
@@ -49,32 +187,47 @@ pub struct Transform {
 }
 
 impl Tween for Transform {
-    fn blend(self, to: Self, mix: u32) -> Self {
-        let t = mix as f32 / 1024.0;
-        let lerp = |a: f32, b: f32| a + (b - a) * t;
-        Self { x: lerp(self.x, to.x), y: lerp(self.y, to.y),
-            width: lerp(self.width, to.width), height: lerp(self.height, to.height),
-            scale: lerp(self.scale, to.scale), opacity: lerp(self.opacity, to.opacity) }
+    type Velocity = Self;
+    const REST: Self = Self { x: 0.0, y: 0.0, width: 0.0, height: 0.0, scale: 0.0, opacity: 0.0 };
+
+    fn at(self, to: Self, v: Self, animation: Animation, ms: u32) -> Option<(Self, Self)> {
+        let p = animation.phase(ms)?;
+        let mut settled = animation.kind == SPRING;
+        let mut axis = |start: f32, end: f32, velocity: f32, tolerance: f32| {
+            let x = (start - end)*p.xx + velocity*p.xv;
+            let speed = (start - end)*p.vx + velocity*p.vv;
+            if settled && (x < -tolerance || x > tolerance || speed < -20.0*tolerance || speed > 20.0*tolerance) {
+                settled = false;
+            }
+            (end + x, speed)
+        };
+        let (x, vx) = axis(self.x, to.x, v.x, 0.05);
+        let (y, vy) = axis(self.y, to.y, v.y, 0.05);
+        let (width, vw) = axis(self.width, to.width, v.width, 0.05);
+        let (height, vh) = axis(self.height, to.height, v.height, 0.05);
+        let (scale, vs) = axis(self.scale, to.scale, v.scale, 0.0001);
+        let (opacity, va) = axis(self.opacity, to.opacity, v.opacity, 0.25);
+        if settled { return None; }
+        Some((Self { x, y, width, height, scale, opacity },
+              Self { x: vx, y: vy, width: vw, height: vh, scale: vs, opacity: va }))
     }
 }
 
-struct Track<T: Tween> { key: u32, from: T, to: T, start: u32, duration: Cell<u32> }
+struct Track<T: Tween> {
+    key: u32, from: T, to: T, velocity: T::Velocity, start: u32, animation: Cell<Animation>,
+}
 
 impl<T: Tween> Track<T> {
-    fn sample(&self, h: &Host) -> (T, bool) {
-        let duration = self.duration.get();
-        if duration == 0 { return (self.to, false); }
-        let elapsed = h.now.wrapping_sub(self.start);
-        // A choreographer timestamp may slightly precede the triggering input.
-        let elapsed = if elapsed > u32::MAX - 250 { 0 } else { elapsed };
-        if h.animate == 0 || elapsed >= duration {
-            // Don't resurrect a completed track when motion is re-enabled or the clock wraps.
-            self.duration.set(0);
-            return (self.to, false);
+    fn sample(&self, h: &Host) -> (T, T::Velocity, bool) {
+        let a = self.animation.get();
+        if !a.snap() {
+            if h.animate != 0 && let Some((value, v)) = self.from.at(self.to, self.velocity, a, elapsed(h.now, self.start)) {
+                return (value, v, true);
+            }
+            // Never resurrect a finished track when motion is re-enabled or the clock wraps.
+            self.animation.set(Animation::smooth(0));
         }
-        let t = elapsed * 1024 / duration;
-        let mix = t * t * (3072 - 2 * t) / (1024 * 1024);
-        (self.from.blend(self.to, mix), true)
+        (self.to, T::REST, false)
     }
 }
 
@@ -90,8 +243,8 @@ impl<T: Tween> Tracks<T> {
         self.used = 0;
     }
 
-    fn bind(&mut self, h: &Host, key: u32, slot: u16, spec: Option<(T, u32)>) -> u16 {
-        let Some((to, millis)) = spec else {
+    fn bind(&mut self, h: &Host, key: u32, slot: u16, spec: Option<(T, Animation)>) -> u16 {
+        let Some((to, animation)) = spec else {
             // A patch may remove and later re-add a track. Keep the row's
             // slot reserved but discard the unmounted animation.
             if slot != NONE { self.items[slot as usize].key = 0; }
@@ -103,7 +256,8 @@ impl<T: Tween> Tracks<T> {
             if i == self.items.len() || self.items[i].key != key {
                 let pos = self.items[i..].iter().position(|m| m.key == key);
                 let j = if let Some(offset) = pos { i + offset } else {
-                    self.items.push(Track { key, from: to, to, start: h.now, duration: Cell::new(0) });
+                    self.items.push(Track { key, from: to, to, velocity: T::REST, start: h.now,
+                        animation: Cell::new(Animation::smooth(0)) });
                     self.items.len() - 1
                 };
                 if i != j { self.items.swap(i, j); }
@@ -111,18 +265,20 @@ impl<T: Tween> Tracks<T> {
             i
         } else { slot as usize };
         let track = &mut self.items[i];
-        let duration = if h.animate == 0 { 0 } else { millis };
-        if track.key != key || duration == 0 {
+        let old = track.animation.get();
+        if track.key != key || h.animate == 0 || animation.snap() {
             track.key = key;
             track.to = to;
-            track.duration.set(0);
-        } else if track.to != to || track.duration.get() != 0 && track.duration.get() != duration {
-            // Re-emitting the same target must not restart its clock.
-            let from = track.sample(h).0;
+            track.animation.set(Animation::smooth(0));
+        } else if track.to != to || !old.snap() && old != animation {
+            // An unchanged descriptor never restarts its clock. Only an
+            // immediate spring carries momentum through a retarget.
+            let (from, v, _) = track.sample(h);
             track.from = from;
             track.to = to;
             track.start = h.now;
-            track.duration.set(if from == to { 0 } else { duration });
+            track.velocity = if animation.kind == SPRING && animation.delay == 0 { v } else { T::REST };
+            track.animation.set(if from == to && track.velocity == T::REST { Animation::smooth(0) } else { animation });
         }
         i as u16
     }
@@ -163,7 +319,7 @@ impl Page {
     }
 
     pub fn meter(&self, row: &Row, h: &Host) -> (u32, u32, bool) {
-        let (v, running) = self.meters.items[row.meter as usize].sample(h);
+        let (v, _, running) = self.meters.items[row.meter as usize].sample(h);
         (v.amount, v.color, running)
     }
 
@@ -172,28 +328,25 @@ impl Page {
     }
 
     pub fn motion(&self, row: &Row, h: &Host) -> (Transform, bool) {
-        self.motions.items[row.motion as usize].sample(h)
+        let (pose, _, running) = self.motions.items[row.motion as usize].sample(h);
+        (pose, running)
     }
 
-    pub fn read(&mut self, data: &mut &[u8], h: &Host, patch: bool) -> Option<()> {
+    pub fn read(&mut self, data: &mut &[u8], h: &Host, header: Option<Header>) -> Option<()> {
+        let patch = header.is_none();
         let frame = *data;
         self.revision = self.revision.wrapping_add(1);
         let mut index = 0;
         let mut layout = !patch;
-        if !patch {
+        if let Some(page) = header {
             self.commands.clear();
             self.images = 0;
             self.groups.clear();
             self.rows.clear();
             let old = (self.layer, self.id);
-            self.id = 0;
-            self.color = if h.dark != 0 { 0xff101c20 } else { 0xfffafcfb };
-            if matches!(data.first(), Some(35 | 46 | 47)) {
-                let (layer, bg, id, _) = record(data)?;
-                self.layer = layer;
-                self.id = id;
-                if bg != 0 { self.color = bg; }
-            }
+            self.layer = page.layer;
+            self.id = page.id;
+            self.color = if page.color != 0 { page.color } else if h.dark != 0 { 0xff101c20 } else { 0xfffafcfb };
             let changed = (self.layer, self.id) != old;
             if changed { self.scroll = 0; }
             self.meters.begin(changed);
@@ -211,11 +364,16 @@ impl Page {
             let motion_target = if data.first() == Some(&53) {
                 let (_, xy, size, a) = record(data)?;
                 let (op, style, millis, b) = record(data)?;
-                if op != 54 || !a.is_empty() || !b.is_empty() || style >> 24 != 0 || millis > 65535
-                    || data.first() != Some(&23) { return None; }
+                if op != 54 || !a.is_empty() || !b.is_empty() || style >> 24 != 0 || millis > 65535 { return None; }
+                let animation = if data.first() == Some(&57) {
+                    let (_, spec, parameters, bytes) = record(data)?;
+                    if millis != 0 || spec & 0xff00 != 0 { return None; }
+                    Animation::read(spec, parameters, bytes)?
+                } else { Animation::smooth(millis) };
+                if data.first() != Some(&23) { return None; }
                 Some((Transform { x: xy as i16 as f32, y: (xy >> 16) as i16 as f32,
                     width: (size & 65535) as f32, height: (size >> 16) as f32,
-                    scale: (style & 65535) as f32 / 100.0, opacity: (style >> 16) as f32 }, millis))
+                    scale: (style & 65535) as f32 / 100.0, opacity: (style >> 16) as f32 }, animation))
             } else { None };
             let control = frame.len() - data.len();
             let (flags, key, token, extra) = record(data)?;
@@ -254,14 +412,14 @@ impl Page {
             let start = if kind == 49 { control } else { frame.len() - data.len() };
             let mut image = false;
             let mut target = None;
-            while matches!(data.first(), Some(26..=32 | 36..=41 | 50 | 51)) {
+            while matches!(data.first(), Some(26..=32 | 36..=41 | 50 | 51 | 55)) {
                 let (part, _, _, bytes) = record(data)?;
                 if part == 50 { image = true; }
                 if part == 51 {
                     if target.is_some() || bytes.len() != 8 { return None; }
                     let spec = word(bytes);
                     let to = Value { amount: (spec & 65535).min(100) * 100, color: word(&bytes[4..]) };
-                    target = Some((to, spec >> 16));
+                    target = Some((to, Animation::smooth(spec >> 16)));
                 }
             }
             if image { self.images += 1; }
