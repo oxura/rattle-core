@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Page large trip journals in [Atlas](docs/platforms.md#atlas-a-multi-file-trip-planner), update forecasts concurrently and use [opt-in Android system requests](docs/platforms.md#android-system-requests). The first paged open migrates local SQLite storage to schema 3; older versions cannot read it.
+- Ship checked UI library inputs with the Android SDK and reuse immutable hot reload modules on translated ARM64 emulators. Rebuild the ARM64 tools before packaging.
+
 - Try [Atlas](docs/platforms.md#atlas-a-multi-file-trip-planner), an offline-first trip planner with a SQLite journal, multiline notes, reactive controls and optional weather updates. Native apps can opt into [SQLite](docs/platforms.md#sqlite-records) and [HTTP jobs](docs/platforms.md#background-jobs) separately.
 - Ship both ARM64 debug renderers in the portable SDK. Rebuild the [optional LLVM translator](docs/platforms.md#optional-android-llvm-experiment) before using `--watch` or `--hot`.
 - Reuse eligible ARM64 debug link layouts, cache Vulkan resources and stream hot updates over a foreground ADB session. Rebuild the cross tools with `./ports/arm64/setup.sh`.

@@ -3,16 +3,18 @@
 // app owns each record's payload and all bytes after the last record.
 #include "activity.h"
 #include "database.h"
+#include "jobs.h"
 #include <endian.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zlib.h>
 
-enum { CAP = 65536, HEADER = 12, ROW = 10, SCHEMA = 2 };
+enum { CAP = 65536, HEADER = 12, ROW = 10, SCHEMA = 2, PAGED = 3 };
 #define RECORDS 0xdb010000u
 
 static uint32_t word(const uint8_t *p) {
@@ -127,6 +129,15 @@ static int connect_db(struct host *h, bool create) {
     return 1;
 }
 
+bool database_open(struct host *h) {
+    if (h->database) return true;
+    JNIEnv *e = h->env;
+    if ((*e)->PushLocalFrame(e, 16) < 0) { failed(e); return false; }
+    int result = connect_db(h, true);
+    (*e)->PopLocalFrame(e, NULL);
+    return !failed(e) && result > 0;
+}
+
 // Resolve methods once per snapshot, never per record. The only retained
 // JNI reference is the owning Activity's database connection.
 static bool methods(struct sql *s) {
@@ -165,11 +176,62 @@ static bool exec(struct sql *s, const char *sql) {
     return !failed(e) && text;
 }
 
-static jobject query(struct sql *s, const char *sql) {
+typedef jobject statement;
+
+static jobject select_rows(struct sql *s, const char *sql, const uint32_t *args, int count,
+                           const uint8_t *search, uint32_t n) {
     JNIEnv *e = s->e;
+    jobjectArray params = NULL;
+    if (count || n) {
+        jclass cls = (*e)->FindClass(e, "java/lang/String");
+        if (!cls) goto error;
+        params = (*e)->NewObjectArray(e, count + (n != 0), cls, NULL);
+        if (!params) goto error;
+        for (int i = 0; i < count; i++) {
+            char decimal[11];
+            snprintf(decimal, sizeof decimal, "%u", args[i]);
+            jstring value = (*e)->NewStringUTF(e, decimal);
+            if (!value) goto error;
+            (*e)->SetObjectArrayElement(e, params, i, value);
+            (*e)->DeleteLocalRef(e, value);
+            if (failed(e)) return NULL;
+        }
+        if (n) {
+            // NewStringUTF takes *modified* UTF-8 and stops at NUL. The
+            // application sends ordinary UTF-8, including supplementary text.
+            jmethodID init = (*e)->GetMethodID(e, cls, "<init>", "([BLjava/lang/String;)V");
+            if (!init) goto error;
+            jbyteArray bytes = (*e)->NewByteArray(e, n);
+            if (!bytes) goto error;
+            (*e)->SetByteArrayRegion(e, bytes, 0, n, (const jbyte *)search);
+            if (failed(e)) return NULL;
+            jstring utf = (*e)->NewStringUTF(e, "UTF-8");
+            if (!utf) goto error;
+            jstring value = (*e)->NewObject(e, cls, init, bytes, utf);
+            if (failed(e) || !value) return NULL;
+            (*e)->SetObjectArrayElement(e, params, count, value);
+            if (failed(e)) return NULL;
+        }
+    }
     jstring text = (*e)->NewStringUTF(e, sql);
-    jobject c = text ? (*e)->CallObjectMethod(e, s->db, s->query, text, NULL) : NULL;
+    jobject c = text ? (*e)->CallObjectMethod(e, s->db, s->query, text, params) : NULL;
     return failed(e) ? NULL : c;
+error:
+    failed(e);
+    return NULL;
+}
+
+static jobject query(struct sql *s, const char *sql) {
+    return select_rows(s, sql, NULL, 0, NULL, 0);
+}
+
+static bool finish(struct sql *s, statement stmt) {
+    return !stmt || close_object(s->e, stmt);
+}
+
+static bool set_version(struct sql *s, int version) {
+    (*s->e)->CallVoidMethod(s->e, s->db, s->set_version, version);
+    return !failed(s->e);
 }
 
 static int next(struct sql *s, jobject cursor) {
@@ -180,25 +242,25 @@ static int next(struct sql *s, jobject cursor) {
 
 // Only a genuinely empty schema may import a legacy file. Never repair
 // missing tables by creating new empty ones over a partial migration.
-static int schema(struct sql *s, bool store) {
+enum access_mode { LOAD, STORE, CHECK_ONLY };
+static int schema(struct sql *s, enum access_mode mode) {
     JNIEnv *e = s->e;
     jint v = (*e)->CallIntMethod(e, s->db, s->version);
-    if (failed(e) || v < 0 || v > SCHEMA) return -1;
+    if (failed(e) || v < 0 || v > PAGED) return -1;
     if (v == 0) {
         jobject c = query(s, "SELECT 1 FROM sqlite_master WHERE name <> 'android_metadata' LIMIT 1");
         if (!c) return -1;
         int found = next(s, c);
         if (!close_object(e, c) || found != 0) return -1;
-        if (!store) return -2;
+        if (mode != STORE) return -2;
         if (!exec(s, "CREATE TABLE state(slot INTEGER PRIMARY KEY CHECK(slot=1),version INTEGER NOT NULL,"
                      "last_id INTEGER NOT NULL,row_count INTEGER NOT NULL,checksum INTEGER NOT NULL,tail BLOB NOT NULL)") ||
             !exec(s, "CREATE TABLE records(id INTEGER PRIMARY KEY,bucket INTEGER NOT NULL,payload BLOB NOT NULL)"))
             return -1;
     }
-    if (v < SCHEMA) {
+    if (mode != CHECK_ONLY && v < SCHEMA) {
         if (!exec(s, "CREATE INDEX records_by_bucket ON records(bucket,id)")) return -1;
-        (*e)->CallVoidMethod(e, s->db, s->set_version, SCHEMA);
-        if (failed(e)) return -1;
+        if (!set_version(s, SCHEMA)) return -1;
     }
     return v;
 }
@@ -272,8 +334,8 @@ done:
 
 // All SQL is constant. Only bind parameters carry model bytes. Reuse one
 // statement per mutation kind and release the local byte array on every row.
-static bool change(struct sql *s, jobject *stmt, const char *sql, const uint32_t *args, int count,
-                   const uint8_t *data, uint32_t size) {
+static bool mutate(struct sql *s, jobject *stmt, const char *sql, const uint32_t *args, int count,
+                   const uint8_t *data, uint32_t size, const uint8_t *index, uint32_t length) {
     JNIEnv *e = s->e;
     if (!*stmt) {
         jstring text = (*e)->NewStringUTF(e, sql);
@@ -284,18 +346,28 @@ static bool change(struct sql *s, jobject *stmt, const char *sql, const uint32_t
         (*e)->CallVoidMethod(e, *stmt, s->bind_long, i + 1, (jlong)args[i]);
         if (failed(e)) return false;
     }
-    if (data) {
+    for (int i = 0; data; i++) {
         jbyteArray bytes = (*e)->NewByteArray(e, size);
         if (!bytes) { failed(e); return false; }
         if (size) (*e)->SetByteArrayRegion(e, bytes, 0, size, (const jbyte *)data);
         if (failed(e)) return false;
-        (*e)->CallVoidMethod(e, *stmt, s->bind_blob, count + 1, bytes);
+        (*e)->CallVoidMethod(e, *stmt, s->bind_blob, count + 1 + i, bytes);
         (*e)->DeleteLocalRef(e, bytes);
         if (failed(e)) return false;
+        data = index;
+        index = NULL;
+        size = length;
     }
     jint affected = (*e)->CallIntMethod(e, *stmt, s->execute);
     return !failed(e) && affected == 1;
 }
+
+static bool change(struct sql *s, jobject *stmt, const char *sql, const uint32_t *args, int count,
+                   const uint8_t *data, uint32_t size) {
+    return mutate(s, stmt, sql, args, count, data, size, NULL, 0);
+}
+
+#include "database_pages.h"
 
 // Merge two validated primary-key scans. Navigation/cache-only saves need
 // no record writes, and removing one key does not renumber any other row.
@@ -337,9 +409,10 @@ done:
     return ok;
 }
 
-static int transaction(struct sql *s, uint8_t *model, uint32_t size, uint32_t tail) {
-    int v = schema(s, size != 0);
-    if (v < 0) return v;
+static int transaction(struct sql *s, enum access_mode mode, uint8_t *model, uint32_t size, uint32_t tail) {
+    int v = schema(s, mode);
+    if (v < 0 || mode == CHECK_ONLY) return v;
+    if (v == PAGED) return size ? -1 : paged_load(s, model);
     if (!size) return read_model(s, model);
     if (!v) return write_model(s, NULL, model, size, tail) ? 1 : -1;
     // An Android instance-state restore may have skipped database_load.
@@ -353,7 +426,7 @@ static int transaction(struct sql *s, uint8_t *model, uint32_t size, uint32_t ta
     return ok ? 1 : -1;
 }
 
-static int snapshot(struct host *h, uint32_t size, uint32_t tail) {
+static int snapshot(struct host *h, enum access_mode mode, uint32_t size, uint32_t tail) {
     JNIEnv *e = h->env;
     if ((*e)->PushLocalFrame(e, 48) < 0) { failed(e); return -1; }
     int result = connect_db(h, size != 0);
@@ -363,7 +436,7 @@ static int snapshot(struct host *h, uint32_t size, uint32_t tail) {
         if (!methods(&s)) goto done;
         (*e)->CallVoidMethod(e, s.db, s.begin);
         if (failed(e)) goto done;
-        result = transaction(&s, h->model, size, tail);
+        result = transaction(&s, mode, h->model, size, tail);
         // Every failure, including a failed migration or a later state
         // write, reaches endTransaction without setTransactionSuccessful.
         if (result > 0) {
@@ -378,11 +451,62 @@ done:
     return result;
 }
 
+static int run_page(struct sql *s, uint8_t *scratch, uint32_t n) {
+    struct request request;
+    if (!parse_request(&request, scratch, n)) return -DB_INVALID;
+    int v = schema(s, STORE);
+    if (v < 0) return -DB_STORAGE;
+    uint8_t *old = NULL;
+    int size = 0;
+    if (v && v < PAGED) {
+        // Only the migration traverses the old bounded table. Validate
+        // its complete CRC and ordering before touching the new schema.
+        old = malloc(CAP);
+        if (!old || (size = read_model(s, old)) < 0) {
+            free(old);
+            return -DB_STORAGE;
+        }
+    }
+    int result = page_transaction(s, &request, scratch + JOB_CAP, v, old, size);
+    free(old);
+    return result;
+}
+
+uint32_t database_run(JavaVM *vm, jobject database, uint8_t *scratch, uint32_t n) {
+    JNIEnv *e;
+    int result = -DB_STORAGE;
+    if (!vm || !database || (*vm)->AttachCurrentThread(vm, &e, NULL) != JNI_OK) goto done;
+    struct sql s = {.e = e, .db = database};
+    if (methods(&s)) {
+        (*e)->CallVoidMethod(e, s.db, s.begin);
+        if (!failed(e)) {
+            result = run_page(&s, scratch, n);
+            if (result > 0) {
+                (*e)->CallVoidMethod(e, s.db, s.success);
+                if (failed(e)) result = -DB_STORAGE;
+            }
+            (*e)->CallVoidMethod(e, s.db, s.end);
+        }
+    }
+    if (failed(e)) result = -DB_STORAGE;
+    (*vm)->DetachCurrentThread(vm);
+done:
+    if (result > 0) return result;
+    scratch[JOB_CAP] = (uint8_t)-result;
+    return 1;
+}
+
+bool database_missing(struct host *h) {
+    return snapshot(h, CHECK_ONLY, 0, 0) == -2;
+}
+
 int64_t database_load(struct host *h) {
-    return snapshot(h, 0, 0);
+    return snapshot(h, LOAD, 0, 0);
 }
 
 int database_store(struct host *h, uint32_t size) {
+    // Reject a paged session before *opening* a missing database. Only a
+    // complete, tagged snapshot can bootstrap from legacy instance state.
     uint32_t tail = tail_offset(h->model, size);
-    return tail ? snapshot(h, size, tail) : -1;
+    return tail ? snapshot(h, STORE, size, tail) : -1;
 }

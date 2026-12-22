@@ -4,6 +4,7 @@
 mod journal;
 mod views;
 mod weather;
+mod travel;
 
 use journal::{Journal, PLACES, Trip};
 use ui::{Application, Event, Reader, Reply, Screen, Text, Writer};
@@ -14,16 +15,16 @@ const PAGE: usize = 8;
 pub enum Action {
     Browse, Trips, Open(usize), Back, Search, Clear, Previous, Next,
     Add, Edit(u32), Title, Note, Days, Visited, Save, Remove, Confirm, Weather, Retry,
+    Tools, Device(travel::Device), Sync,
 }
-
 use Action::*;
 
 pub struct App {
     journal: Journal,
-    weather: [Option<Text<48>>; PLACES.len()],
-    loading: bool,
-    unavailable: bool,
+    forecasts: weather::Forecasts,
+    media: travel::Media,
     unsaved: bool,
+    invalid: bool,
     place: Option<usize>,
     trips: bool,
     page: usize,
@@ -34,34 +35,52 @@ pub struct App {
 }
 
 impl App {
-    fn count(&self) -> usize {
-        if let Some(i) = self.place { self.journal.ids(i).len() } else { self.journal.rows().len() }
-    }
-    fn write(&self, out: &mut Writer, transient: bool) {
-        self.journal.write(out);
-        // Tail tags 0/1 predate weather. A request is never resumed from disk.
-        out.byte(if !transient { 2 } else if self.unsaved { 4 } else { 3 });
-        out.byte(self.weather.len() as u8);
-        for entry in &self.weather {
-            out.text(if let Some(report) = entry { report.as_str() } else { "" });
+    fn count(&self) -> usize { self.journal.count(self.place) }
+
+    fn write_metadata(&self, out: &mut Writer, transient: bool) {
+        out.byte(if !transient { 5 } else if self.unsaved { 7 } else { 6 });
+        out.byte(PLACES.len() as u8);
+        for report in &self.forecasts.saved {
+            out.text(if let Some(value) = report { value.as_str() } else { "" });
         }
-        if !transient { return; }
-        out.byte(if let Some(i) = self.place { i as u8 + 2 } else { self.trips as u8 });
-        out.word(self.page as u32);
-        out.text(self.search.as_str());
-        if let Some(draft) = &self.draft {
-            out.byte(if self.removing { 2 } else { 1 });
-            draft.write(out);
-        } else { out.byte(0); }
+        for photo in &self.media.photos { out.text(photo.as_str()); }
+    }
+    fn read_metadata(&mut self, input: &mut Reader) -> Option<bool> {
+        // 0/1: journal only. 2–4: weather. 5–7: weather and photo references.
+        let tag = input.byte()?;
+        if tag > 7 { return None; }
+        self.unsaved = tag == 4 || tag == 7;
+        if tag >= 2 {
+            let n = input.byte()? as usize;
+            if n > PLACES.len() { return None; }
+            for i in 0..n {
+                let text = input.text()?;
+                self.forecasts.saved[i] = if text.is_empty() { None } else { Some(Text::new(text)?) };
+            }
+            if tag >= 5 {
+                for i in 0..n {
+                    let name = input.text()?;
+                    if !name.is_empty() && !ui::device::is_photo(name) { return None; }
+                    self.media.photos[i] = Text::new(name)?;
+                }
+            }
+        }
+        if tag == 6 || tag == 7 { self.media.visible = match input.byte()? { 0 => false, 1 => true, _ => return None }; }
+        Some(!matches!(tag, 0 | 2 | 5))
+    }
+    fn show(&mut self) -> Reply {
+        self.forecasts.cancel();
+        self.media.close();
+        self.journal.show(self.place, self.page, self.search.as_str())
     }
     fn persist(&mut self) -> Reply {
         self.unsaved = false;
-        Reply::RENDER.save()
+        self.journal.persist()
     }
-    fn back(&mut self) {
-        if self.removing { self.removing = false; }
-        else if self.draft.is_some() { self.draft = None; self.missing_title = false; }
-        else { self.place = None; self.page = 0; self.trips = false; }
+    fn close_form(&mut self) {
+        self.removing = false;
+        self.draft = None;
+        self.missing_title = false;
     }
 }
 
@@ -72,49 +91,79 @@ impl Application for App {
     fn persistent() -> bool { true }
     fn init() -> Self {
         Self { journal: Journal::new(), place: None, trips: false, page: 0, search: Text::empty(),
-            draft: None, missing_title: false, removing: false, weather: [None; PLACES.len()],
-            loading: false, unavailable: false, unsaved: false }
+            draft: None, missing_title: false, removing: false, unsaved: false, invalid: false,
+            forecasts: weather::Forecasts::new(), media: travel::Media::new() }
     }
     fn store_failed(&mut self) -> bool { self.unsaved = true; true }
+    fn database_open(&mut self) -> Reply {
+        self.journal.open(self.place, self.page, self.search.as_str())
+    }
     fn view(&self, ui: &mut Screen<Action>) { self.render(ui); }
     fn redraw(&self, _changed: Action, ui: &mut Screen<Action>) { self.controls(ui); }
-    fn request(&self, id: u32, out: &mut Writer) { weather::request(id as usize - 1, out); }
+    fn request(&self, id: u32, out: &mut Writer) {
+        if id == journal::JOB { self.journal.request(out, |tail| self.write_metadata(tail, false)); }
+        else if id == travel::JOB { self.media.request(self.place.unwrap(), out); }
+        else { weather::request(id as usize - 1, out); }
+    }
     fn completed(&mut self, id: u32, input: &mut Reader) -> Reply {
-        let result = weather::read(input);
-        if !self.loading || self.place != Some(id as usize - 1) { return Reply::QUIET; }
-        self.loading = false;
-        self.unavailable = result.is_none();
-        if let Some(report) = result {
-            self.weather[id as usize - 1] = Some(report);
-            return self.persist();
+        if id == journal::JOB {
+            if let Some(mut tail) = self.journal.completed(input) {
+                if self.read_metadata(&mut tail) != Some(false) || !tail.is_empty() {
+                    self.invalid = true;
+                    return Reply::RENDER;
+                }
+            }
+            self.page = self.journal.page();
+            let reply = self.journal.follow_up();
+            if !self.journal.busy() && !self.journal.failed() && self.media.cleanup() {
+                return reply.device(travel::JOB);
+            }
+            return reply;
         }
-        Reply::RENDER
+        if id == travel::JOB {
+            return match self.media.completed(self.place, input) {
+                Some(reply) => reply, None => self.persist(),
+            };
+        }
+        if let Some(reply) = self.forecasts.completed(id, input) { return reply; }
+        self.persist()
     }
     fn update(&mut self, event: Event<Action>) -> Reply {
-        // The host cancels requests when switching pages. Keep the view in
-        // sync even if a response and navigation happen in the same frame.
-        if matches!(event, Event::Press(Back | Add | Edit(_) | Open(_))) {
-            self.loading = false;
-            self.unavailable = false;
+        if self.invalid || self.journal.busy() { return Reply::QUIET; }
+        if matches!(event, Event::Press(Retry)) {
+            if self.journal.conflict() { self.close_form(); self.media.close(); self.page = 0; }
+            return if self.journal.failed() { self.journal.retry() } else { self.persist() };
+        }
+        if self.journal.failed() { return Reply::QUIET; }
+        if self.forecasts.syncing() && !matches!(event, Event::Press(Sync | Browse | Trips | Open(_))) {
+            return Reply::QUIET;
         }
         match event {
-            Event::Press(Retry) => return self.persist(),
-            Event::Press(Weather) => {
-                self.unavailable = false;
-                self.loading = !self.loading;
-                if !self.loading { return Reply::RENDER.cancel_job(); }
-                return Reply::RENDER.http(self.place.unwrap() as u32 + 1);
+            Event::Press(Sync) => return self.forecasts.sync(),
+            Event::Press(Weather) => return self.forecasts.refresh(self.place.unwrap()),
+            Event::Press(Tools) => { self.forecasts.cancel(); self.media.visible = true; }
+            Event::Press(Device(action)) => return self.media.start(action),
+            Event::Press(Browse | Trips) => {
+                self.trips = matches!(event, Event::Press(Trips));
+                self.page = 0;
+                return self.show();
             }
-            Event::Press(Browse) => { self.trips = false; self.page = 0; }
-            Event::Press(Trips) => { self.trips = true; self.page = 0; }
-            Event::Press(Open(i)) => { self.place = Some(i); self.page = 0; }
-            Event::Press(Back) => self.back(),
-            Event::Submit(Search, text) => self.search = Text::new(text.trim()).unwrap(),
-            Event::Press(Clear) => self.search = Text::empty(),
-            Event::Press(Previous) => self.page -= 1,
-            Event::Press(Next) => self.page += 1,
-            Event::Press(Add) => self.draft = Some(Trip::draft(self.place.unwrap())),
-            Event::Press(Edit(id)) => self.draft = Some(*self.journal.get(id).unwrap()),
+            Event::Press(Open(i)) => { self.place = Some(i); self.page = 0; return self.show(); }
+            Event::Press(Back) => {
+                if self.media.visible { self.media.close(); }
+                else if self.removing { self.removing = false; }
+                else if self.draft.is_some() { self.close_form(); }
+                else { self.place = None; self.page = 0; self.trips = false; return self.show(); }
+            }
+            Event::Submit(Search, text) => { self.search = Text::new(text.trim()).unwrap(); return self.show(); }
+            Event::Press(Clear) => { self.search = Text::empty(); return self.show(); }
+            Event::Press(Previous) => { self.page -= 1; return self.show(); }
+            Event::Press(Next) => { self.page += 1; return self.show(); }
+            Event::Press(Add) => { self.forecasts.cancel(); self.draft = Some(Trip::draft(self.place.unwrap())); }
+            Event::Press(Edit(id)) => {
+                self.forecasts.cancel();
+                self.draft = Some(*self.journal.get(id).unwrap());
+            }
             Event::Submit(Title, text) => {
                 let title = text.trim();
                 self.missing_title = title.is_empty();
@@ -126,51 +175,52 @@ impl Application for App {
             Event::Press(Save) => {
                 let trip = self.draft.unwrap();
                 if trip.title.as_str().is_empty() { self.missing_title = true; return Reply::RENDER; }
-                self.journal.commit(trip);
                 if trip.id == 0 { self.page = 0; }
-                self.back();
-                return self.persist();
+                self.close_form();
+                self.unsaved = false;
+                return self.journal.commit(trip, self.page);
             }
             Event::Press(Remove) => self.removing = true,
             Event::Press(Confirm) => {
-                self.journal.delete(self.draft.unwrap().id);
-                self.removing = false;
-                self.back();
-                if self.page != 0 && self.count() <= self.page * PAGE { self.page -= 1; }
-                return self.persist();
+                let id = self.draft.unwrap().id;
+                if self.page != 0 && self.count() == self.page * PAGE + 1 { self.page -= 1; }
+                self.close_form();
+                self.unsaved = false;
+                return self.journal.delete(id, self.page);
             }
             _ => return Reply::QUIET,
         }
         Reply::RENDER
     }
-    fn save(&self, out: &mut Writer) { self.write(out, true); }
-    fn store(&self, out: &mut Writer) { self.write(out, false); }
+    fn save(&self, out: &mut Writer) {
+        self.journal.write(out);
+        self.write_metadata(out, true);
+        out.byte(self.media.visible as u8);
+        out.byte(if let Some(i) = self.place { i as u8 + 2 } else { self.trips as u8 });
+        out.word(self.page as u32);
+        out.text(self.search.as_str());
+        if let Some(draft) = &self.draft {
+            out.byte(if self.removing { 2 } else { 1 });
+            draft.write(out);
+        } else { out.byte(0); }
+    }
+    fn store(&self, out: &mut Writer) { self.journal.write(out); self.write_metadata(out, false); }
     fn restore(input: &mut Reader) -> Option<Self> {
         let mut app = Self::init();
         app.journal = Journal::read(input)?;
-        let tag = input.byte()?;
-        if tag > 4 { return None; }
-        app.unsaved = tag == 4;
-        if tag >= 2 {
-            let n = input.byte()? as usize;
-            if n > app.weather.len() { return None; }
-            for i in 0..n {
-                let report = input.text()?;
-                if !report.is_empty() { app.weather[i] = Some(Text::new(report)?); }
-            }
-        }
-        if tag == 0 || tag == 2 { return Some(app); }
+        if !app.read_metadata(input)? { return Some(app); }
         let route = input.byte()? as usize;
         if route >= PLACES.len() + 2 { return None; }
         app.trips = route == 1;
         if route >= 2 { app.place = Some(route - 2); }
         app.page = input.word()? as usize;
-        if app.page > app.count().saturating_sub(1) / PAGE || route == 0 && app.page != 0 { return None; }
         app.search = Text::new(input.text()?)?;
+        app.journal.restore(app.place, app.page, app.search.as_str())?;
+        if route == 0 && app.page != 0 || app.media.visible && app.place.is_none() { return None; }
         let form = input.byte()?;
         if form > 0 {
             let row = Trip::read(input)?;
-            if form > 2 || route == 0 || !app.trips && app.place != Some(row.place) { return None; }
+            if form > 2 || route == 0 || app.media.visible || !app.trips && app.place != Some(row.place) { return None; }
             if row.id == 0 {
                 if app.trips || app.journal.full() || form == 2 { return None; }
             } else if app.journal.get(row.id)?.place != row.place { return None; }

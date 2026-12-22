@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+android {
+    defaultConfig.applicationId 'org.oxura.bench.atlas'
+    sourceSets.main.manifest.srcFile 'src/main/AndroidManifest.xml'
+    sourceSets.main.assets.srcDir rootProject.file('../../../examples/fieldbook-images')
+}

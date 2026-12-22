@@ -23,7 +23,13 @@ struct host {
     jobject resources, paint, medium, bitmap;
     jstring package;
     struct editor editor;
-    void *jobs;
+    struct jobs *jobs[6];
+#ifdef RATTLE_HOT
+    struct history *history;
+#endif
+#ifdef RATTLE_DEVICE
+    void *device;
+#endif
 #ifdef RATTLE_SQLITE
     jobject database;
     bool legacy;

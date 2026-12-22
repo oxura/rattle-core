@@ -3,7 +3,8 @@
 #![dialect(Rust)]
 
 mod state;
-mod database;
+pub mod database;
+pub mod device;
 pub mod http;
 pub mod json;
 mod screen;
@@ -41,8 +42,10 @@ pub trait Application: Drop {
     /// Return PATCH to update the action and its dependents on each sample.
     fn gesture(&mut self, _message: Self::Message, _event: Gesture) -> Reply { Reply::QUIET }
 
-    /// NativeActivity task protocol: snapshot on the UI thread, compute on
-    /// an isolated worker, then deliver the newest result on the UI thread.
+    /// Called after a SQLite-backed model has opened or been reattached.
+    fn database_open(&mut self) -> Reply { Reply::QUIET }
+    /// Snapshot on the UI thread, compute on an isolated worker, then
+    /// deliver only the newest result in each lane on the UI thread.
     fn request(&self, _id: u32, _out: &mut Writer) {}
     fn work(_id: u32, _input: &mut Reader, _out: &mut Writer) { panic!("missing Application::work"); }
     fn completed(&mut self, _id: u32, _result: &mut Reader) -> Reply { panic!("missing Application::completed"); }
@@ -76,38 +79,72 @@ pub enum Event<'a, M: Copy> {
 pub struct Reply {
     pub(crate) flags: u32,
     pub(crate) dirty: u32,
+    pub(crate) commands: [u32; 4],
 }
 
 impl Reply {
-    pub const RENDER: Self = Self { flags: 0, dirty: 0 };
-    pub const BODY: Self = Self { flags: 1 << 24, dirty: 0 };
-    pub const QUIET: Self = Self { flags: 1 << 25, dirty: 0 };
+    pub const RENDER: Self = Self { flags: 0, dirty: 0, commands: [0; 4] };
+    pub const BODY: Self = Self { flags: 1 << 24, dirty: 0, commands: [0; 4] };
+    pub const QUIET: Self = Self { flags: 1 << 25, dirty: 0, commands: [0; 4] };
     /// Rebuild the changed scene control and its dependents, preserving other rows and bindings.
-    pub const PATCH: Self = Self { flags: 1 << 28, dirty: 0 };
+    pub const PATCH: Self = Self { flags: 1 << 28, dirty: 0, commands: [0; 4] };
 
     pub fn save(mut self) -> Self { self.flags |= 1 << 26; self }
     /// On GesturePhase::Release, request decelerating Glide samples until
     /// rest or interruption. Reduced motion and slow releases skip the glide.
     pub fn inertia(mut self) -> Self { self.flags |= 1 << 30; self }
     /// Start a native background job. A newer request supersedes the old result.
-    pub fn run(self, id: u32) -> Self {
-        assert!(id > 0 && id <= 0x00ff_ffff && self.flags & 0x00ff_ffff == 0);
-        Self { flags: self.flags | (1 << 29) | id, dirty: self.dirty }
+    pub fn run(mut self, id: u32) -> Self {
+        assert!(id > 0 && id <= 0x00ff_ffff && self.flags & 0x20ff_ffff == 0);
+        self.flags |= (1 << 29) | id;
+        self
     }
     /// NativeActivity: serialize the request in Application::request. A
     /// response is delivered to completed only while this job is current.
     pub fn http(self, id: u32) -> Self {
-        let job = self.run(id);
-        Self { flags: job.flags | (1 << 27), dirty: job.dirty }
+        let mut job = self.run(id);
+        job.flags |= 1 << 27;
+        job
     }
     /// Invalidate pending work, including any in-flight HTTP response.
-    pub fn cancel_job(self) -> Self {
+    pub fn cancel_job(mut self) -> Self {
         assert!(self.flags & 0x20ff_ffff == 0);
-        Self { flags: self.flags | (1 << 29), dirty: self.dirty }
+        self.flags |= 1 << 29;
+        self
     }
-    pub fn clear(self, key: u32) -> Self {
+    // The four ordinary lanes and the serial storage/device lanes have
+    // independent lifetimes. One frame may submit up to four commands.
+    fn queue(mut self, lane: u32, kind: u32, id: u32) -> Self {
+        assert!(id <= 0x00ff_ffff && (id != 0 || kind == 1 << 28));
+        assert!(self.flags & 0x00ff_ffff == 0 && (self.flags & (1 << 29) == 0 || self.commands[0] != 0));
+        for command in &mut self.commands {
+            if *command == 0 {
+                *command = kind | (lane << 24) | id;
+                self.flags |= (1 << 29) | (1 << 27);
+                return self;
+            }
+            assert!((*command >> 24) & 7 != lane);
+        }
+        panic!("too many commands")
+    }
+    pub fn run_on(self, lane: u32, id: u32) -> Self {
+        assert!(lane < 4);
+        self.queue(lane, 0, id)
+    }
+    pub fn http_on(self, lane: u32, id: u32) -> Self {
+        assert!(lane < 4);
+        self.queue(lane, 1 << 31, id)
+    }
+    pub fn cancel_on(self, lane: u32) -> Self {
+        assert!(lane < 4);
+        self.queue(lane, 1 << 28, 0)
+    }
+    pub fn database(self, id: u32) -> Self { self.queue(4, 1 << 30, id) }
+    pub fn device(self, id: u32) -> Self { self.queue(5, 1 << 29, id) }
+    pub fn clear(mut self, key: u32) -> Self {
         assert!(key > 0 && key <= 0x00ff_ffff && self.flags & (1 << 29) == 0);
-        Self { flags: (self.flags & 0xff00_0000) | key, dirty: self.dirty }
+        self.flags = (self.flags & 0xff00_0000) | key;
+        self
     }
 }
 

@@ -41,7 +41,8 @@ def project():
     with open('rattle.toml', 'rb') as file:
         config = tomllib.load(file)
     if config.keys() - apk.CAPABILITIES != {'name', 'package', 'version_code', 'version_name'}:
-        raise ValueError('rattle.toml expects name, package, version_code, version_name and optional sqlite, internet, cleartext')
+        raise ValueError('rattle.toml expects name, package, version_code, version_name and optional '
+                         + ', '.join(sorted(apk.CAPABILITIES)))
     package, code, label = config['package'], config['version_code'], config['version_name']
     if not isinstance(package, str) or len(package) > 249 or not re.fullmatch(
             r'[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+', package):
@@ -137,7 +138,7 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
         if args.command == 'run':
             subprocess.run([*adb, 'install', '--no-incremental', '-r', output], check=True, timeout=120)
             result = subprocess.check_output([*adb, 'shell', 'am', 'start', '-W', '-S', '-n',
-                                              package + '/android.app.NativeActivity'], text=True, timeout=45)
+                                              package + '/' + apk.activity_class(capabilities)], text=True, timeout=45)
             print(result, end='')
             if 'Status: ok' not in result.splitlines():
                 raise ValueError('Android did not confirm the activity launch')

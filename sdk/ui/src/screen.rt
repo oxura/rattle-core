@@ -40,7 +40,9 @@ impl<T: Copy + PartialEq> Signal<T> {
     pub fn set(&mut self, value: T) -> crate::Reply {
         if self.value == value { return crate::Reply::QUIET; }
         self.value = value;
-        crate::Reply { flags: crate::Reply::PATCH.flags, dirty: self.mask }
+        let mut reply = crate::Reply::PATCH;
+        reply.dirty = self.mask;
+        reply
     }
 }
 

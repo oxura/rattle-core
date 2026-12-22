@@ -1,9 +1,162 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One ordered table at the start of a model snapshot. The native SQLite
-//! store indexes the keys, not the application-specific bytes in each row.
+//! NativeActivity SQLite storage. `Writer::records` keeps a small model in
+//! a snapshot. For larger tables, start a database job from `database_open`,
+//! write a `Query` in `request`, then consume `page` in `completed`. A write
+//! and the returned page share one transaction. Never save a page as a table.
 use crate::{Reader, Writer};
 
 const RECORDS: u32 = 0xdb01_0000;
+
+/// Through includes the anchor (use u32::MAX for the first page). Older
+/// starts below the smallest visible key. Newer returns the nearest newer
+/// rows in ascending order; reverse them for a newest-first list.
+#[derive(Clone, Copy)]
+pub enum Cursor { Through(u32), Older(u32), Newer(u32) }
+
+/// A table has 1..=64 numbered buckets. Its rows can start with up to 16
+/// searchable Writer::text fields and end with a boolean byte counted in
+/// the bucket summary. The rest of each payload is opaque to the database.
+/// Use the same version and layout for migration and all subsequent jobs.
+pub struct Query<'a> {
+    pub version: u32,
+    pub text_fields: u8,
+    pub flagged: bool,
+    pub buckets: u8,
+    pub limit: u8,
+    /// Zero only for opening or explicitly refreshing a stale view.
+    pub revision: u32,
+    pub cursor: Cursor,
+    pub bucket: Option<u8>,
+    /// Literal substring, folding ASCII case. Empty matches all rows.
+    pub search: &'a str,
+    /// False searches only the bucket summaries, leaving rows unfiltered.
+    pub filter: bool,
+}
+
+impl Query<'_> {
+    fn write(&self, out: &mut Writer, action: u8, id: u32, key: u32, body: impl FnOnce(&mut Writer)) {
+        out.word(0xdb03_0001);
+        out.word(self.version);
+        out.byte(self.text_fields);
+        out.byte(self.flagged as u8);
+        out.byte(self.buckets);
+        out.byte(self.limit);
+        out.word(self.revision);
+        let (anchor, direction) = match self.cursor {
+            Cursor::Through(id) => (id, 0), Cursor::Older(id) => (id, 1), Cursor::Newer(id) => (id, 2),
+        };
+        out.word(anchor);
+        out.byte(direction);
+        out.byte(self.bucket.unwrap_or(255));
+        out.byte(self.filter as u8);
+        out.byte(action);
+        out.word(id);
+        out.word(key);
+        out.text(self.search);
+        body(out);
+        // A job consists of exactly one request. Invalid or oversized
+        // input goes through completed(Error::Invalid), not a host failure.
+        if out.failed || self.bucket == Some(255) {
+            out.failed = false;
+            out.used = 0;
+            out.byte(0);
+        }
+    }
+
+    /// Initialize a new table with this metadata. Existing stores retain
+    /// their own metadata, including the exact tail of a migrated snapshot.
+    pub fn open(&self, out: &mut Writer, metadata: impl FnOnce(&mut Writer)) {
+        self.write(out, 0, 0, 0, metadata);
+    }
+
+    /// Fetch at most `limit` (1..=64) rows. The full result including
+    /// metadata, summaries and row headers must fit in one 32 KiB job.
+    pub fn read(&self, out: &mut Writer) { self.write(out, 0, 0, 0, |_| {}); }
+
+    /// Zero allocates a new monotonically increasing ID. An edit must
+    /// identify an existing row in its original bucket. Maximum 4096 bytes.
+    pub fn put(&self, out: &mut Writer, id: u32, bucket: u32, row: impl FnOnce(&mut Writer)) {
+        self.write(out, 1, id, bucket, row);
+    }
+
+    pub fn delete(&self, out: &mut Writer, id: u32) { self.write(out, 2, id, 0, |_| {}); }
+
+    /// Replace only the durable model tail (at most 8192 bytes).
+    pub fn metadata(&self, out: &mut Writer, write: impl FnOnce(&mut Writer)) {
+        self.write(out, 3, 0, 0, write);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Error { Conflict, Storage, Invalid, Version }
+
+#[derive(Clone, Copy)]
+pub struct Summary {
+    pub count: u32,
+    pub flagged: u32,
+    pub matches: u32,
+    pub matched_flags: u32,
+}
+
+pub struct Page<'a> {
+    pub revision: u32,
+    pub last: u32,
+    pub buckets: usize,
+    pub count: usize,
+    groups: &'a [u8],
+    rows: Reader<'a>,
+    metadata: Reader<'a>,
+}
+
+impl<'a> Page<'a> {
+    pub fn summary(&self, bucket: usize) -> Option<Summary> {
+        if bucket >= self.buckets { return None; }
+        let mut data = Reader { rest: &self.groups[bucket * 16..] };
+        let count = data.word()?;
+        let flagged = data.word()?;
+        let matches = data.word()?;
+        let matched_flags = data.word()?;
+        if flagged > count || matches > count || matched_flags > matches || matched_flags > flagged { return None; }
+        Some(Summary { count, flagged, matches, matched_flags })
+    }
+
+    /// Read exactly `count` rows before taking the metadata.
+    pub fn record<T>(&mut self, read: impl FnOnce(u32, u32, &mut Reader<'a>) -> Option<T>) -> Option<T> {
+        self.rows.record(read)
+    }
+
+    pub fn metadata(self) -> Option<Reader<'a>> {
+        if self.rows.rest.is_empty() { Some(self.metadata) } else { None }
+    }
+}
+
+/// Consume one entire completion, including malformed or failed results.
+pub fn page<'a>(input: &mut Reader<'a>) -> Result<Page<'a>, Error> {
+    let mut data = Reader { rest: input.rest };
+    input.rest = &[];
+    let status = data.byte().ok_or(Error::Invalid)?;
+    if status != 0 {
+        if !data.rest.is_empty() { return Err(Error::Invalid); }
+        return Err(match status {
+            1 => Error::Conflict,
+            2 => Error::Storage,
+            4 => Error::Version,
+            _ => Error::Invalid,
+        });
+    }
+    let revision = data.word().ok_or(Error::Invalid)?;
+    let last = data.word().ok_or(Error::Invalid)?;
+    let size = data.word().ok_or(Error::Invalid)? as usize;
+    if revision == 0 || size > 8192 || size >= data.rest.len() { return Err(Error::Invalid); }
+    let (tail, rest) = data.rest.split_at(size);
+    let buckets = rest[0] as usize;
+    if buckets == 0 || buckets > 64 || rest.len() < 2 + buckets * 16 { return Err(Error::Invalid); }
+    let (groups, rows) = rest[1..].split_at(buckets * 16);
+    let count = rows[0] as usize;
+    if count > 64 || count * 10 >= rows.len() { return Err(Error::Invalid); }
+    Ok(Page { revision, last, buckets, count, groups,
+        rows: Reader { rest: &rows[1..] }, metadata: Reader { rest: tail } })
+}
 
 impl Writer<'_> {
     /// Call first in store() and save(). Follow with `count` records in
@@ -31,6 +184,9 @@ impl Writer<'_> {
 }
 
 impl<'a> Reader<'a> {
+    /// True when a bounded model or database tail was consumed exactly.
+    pub fn is_empty(&self) -> bool { self.rest.is_empty() }
+
     /// Return (last issued ID, row count). A missing tag consumes nothing,
     /// allowing an application to import its own older snapshot format.
     pub fn records(&mut self) -> Option<(u32, usize)> {

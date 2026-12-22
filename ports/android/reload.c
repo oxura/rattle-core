@@ -5,6 +5,8 @@
 #include "jobs.h"
 #include "reload.h"
 #include <dlfcn.h>
+#include <elf.h>
+#include <sys/system_properties.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +36,61 @@ uint64_t rattle_model(uint8_t *p, uint64_t op, uint32_t token, uint32_t value) {
     return ((struct generation *)p)->entry(p, op, token, value);
 }
 
+// libndk_translation retains generated code even after dlclose. Reuse a
+// bounded set of recent *immutable* libraries for undo/redo on that bridge.
+// Native devices keep only the active generation. Never retain a Session.
+enum { HISTORY = 16, HISTORY_BYTES = 8 << 20 };
+struct module { void *library; int source; long size; };
+struct history { struct module slots[HISTORY]; unsigned next; long bytes; };
+
+static void evict(struct history *cache, struct module *m) {
+    if (!m->library) return;
+    dlclose(m->library);
+    close(m->source);
+    cache->bytes -= m->size;
+    m->library = NULL;
+}
+
+// Only the loader's RELRO segment may have write permission. Mutable
+// statics, TLS, extra load segments or an unfamiliar layout are a miss.
+static bool immutable(int fd) {
+    Elf64_Ehdr header;
+    Elf64_Phdr segments[32];
+    if (pread(fd, &header, sizeof header, 0) != sizeof header ||
+        header.e_ident[EI_CLASS] != ELFCLASS64 || header.e_phentsize != sizeof *segments ||
+        !header.e_phnum || header.e_phnum > 32) return false;
+    ssize_t size = header.e_phnum * sizeof *segments;
+    if (pread(fd, segments, size, header.e_phoff) != size) return false;
+    Elf64_Phdr *rw = NULL, *ro = NULL;
+    for (unsigned i = 0; i < header.e_phnum; ++i) {
+        Elf64_Phdr *p = &segments[i];
+        if (p->p_type == PT_TLS) return false;
+        if (p->p_type == PT_GNU_RELRO) ro = p;
+        if (p->p_type == PT_LOAD && (p->p_flags & PF_W)) {
+            if (rw) return false;
+            rw = p;
+        }
+    }
+    return ro && rw && rw->p_vaddr == ro->p_vaddr && rw->p_memsz == ro->p_memsz;
+}
+
+static void remember(struct history *cache, struct generation *old) {
+    struct stat info;
+    if (!cache || !old->library || fstat(old->source, &info) || info.st_size > HISTORY_BYTES ||
+        !immutable(old->source)) return;
+    for (unsigned i = 0; i < HISTORY && cache->slots[cache->next].library; ++i)
+        cache->next = (cache->next + 1) % HISTORY;
+    evict(cache, &cache->slots[cache->next]);
+    while (cache->bytes + info.st_size > HISTORY_BYTES) {
+        cache->next = (cache->next + 1) % HISTORY;
+        evict(cache, &cache->slots[cache->next]);
+    }
+    cache->slots[cache->next] = (struct module){old->library, old->source, info.st_size};
+    cache->bytes += info.st_size;
+    cache->next = (cache->next + 1) % HISTORY;
+    old->library = NULL;
+}
+
 static void release(struct generation *gen) {
     gen->entry(gen->bytes, CLOSE, 0, 0);
     if (gen->library) {
@@ -48,6 +105,11 @@ int reload_start(struct host *h) {
     if (!initial) return -1;
     initial->entry = rattle_startup;
     h->model = initial->bytes;
+#ifdef __aarch64__
+    char abi[PROP_VALUE_MAX];
+    if (__system_property_get("ro.product.cpu.abi", abi) && !strcmp(abi, "x86_64"))
+        h->history = calloc(1, sizeof *h->history);
+#endif
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (fd < 0) return -1;
     if (inotify_add_watch(fd, h->app->activity->internalDataPath, IN_MOVED_TO) < 0 ||
@@ -62,6 +124,11 @@ void reload_stop(struct host *h, int fd) {
     if (fd >= 0) {
         ALooper_removeFd(ALooper_forThread(), fd);
         close(fd);
+    }
+    if (h->history) {
+        for (unsigned i = 0; i < HISTORY; ++i) evict(h->history, &h->history->slots[i]);
+        free(h->history);
+        h->history = NULL;
     }
     // The ordinary STOP event already closed the session.
     struct generation *gen = (struct generation *)h->model;
@@ -101,7 +168,19 @@ static const char *replace(struct host *h, const char *path, long expected) {
         close(source);
         return "ok";
     }
-    void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    void *handle = NULL;
+    if (h->history) {
+        for (unsigned i = 0; i < HISTORY; ++i) {
+            struct module *m = &h->history->slots[i];
+            if (!m->library || m->size != expected || !identical(m->source, source, expected)) continue;
+            handle = m->library;
+            m->library = NULL;
+            h->history->bytes -= m->size;
+            close(m->source);
+            break;
+        }
+    }
+    if (!handle) handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
         close(source);
         ERROR("Cannot open hot model: %s", dlerror());
@@ -133,6 +212,7 @@ static const char *replace(struct host *h, const char *path, long expected) {
         h->model = old->bytes;
         goto reject;
     }
+    remember(h->history, old);
     release(old);
     return NULL;
 reject:

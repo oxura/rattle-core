@@ -173,13 +173,30 @@ impl Runtime {
         }
         if flags & (1 << 29) != 0 {
             let id = flags & 0x00ff_ffff;
-            if id == 0 {
-                unsafe { rattle_schedule(h, 0, 0); }
+            if id == 0 && flags & (1 << 27) != 0 {
+                for i in 0..4 {
+                    let command = h.model(27, i, 0) as u32;
+                    if command == 0 { break; }
+                    Self::schedule(h, command)?;
+                }
             } else {
-                let bytes = h.model(16, id, 0) as u32;
-                let kind = if flags & (1 << 27) != 0 { 1u32 << 31 } else { 0 };
-                if bytes == 0 || unsafe { rattle_schedule(h, id | kind, bytes - 1) } == 0 { return None; }
+                let kind = if id == 0 { 1 << 28 } else if flags & (1 << 27) != 0 { 1u32 << 31 } else { 0 };
+                Self::schedule(h, id | kind)?;
             }
+        }
+        Some(())
+    }
+    fn schedule(h: &Host, command: u32) -> Option<()> {
+        let id = command & 0x00ff_ffff;
+        let bytes = if id == 0 { 1 } else { h.model(16, id, 0) as u32 };
+        if bytes == 0 || unsafe { rattle_schedule(h, command, bytes - 1) } == 0 { return None; }
+        Some(())
+    }
+    fn storage(&mut self, h: &Host, initial: bool) -> Option<()> {
+        if self.persistent {
+            let status = unsafe { rattle_snapshot(h, 3, 0, 0) };
+            if initial && status & 1 != 0 { h.save(true, 0)?; }
+            if status & 2 != 0 { self.apply(h, h.model(26, 0, 0), false)?; }
         }
         Some(())
     }
@@ -197,6 +214,8 @@ impl Runtime {
         }
         next.page.populate(h)?;
         self.cancel(h)?;
+        next.persistent = self.persistent;
+        next.storage(h, false)?;
         self.page = next.page;
         self.modal = next.modal;
         self.focused = 0;
@@ -221,7 +240,7 @@ impl Runtime {
             self.apply(h, h.model(0, viewport, n), true)?;
             if self.viewport == 0 {
                 self.page.scroll = (self.initial >> 32) as i32;
-                if self.persistent && unsafe { rattle_snapshot(h, 3, 0, 0) } == 1 { h.save(true, 0)?; }
+                self.storage(h, true)?;
             }
             self.viewport = viewport;
         }

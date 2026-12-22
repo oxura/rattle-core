@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Device coordinates are shown locally, never passed to the network or saved.
+use crate::journal::PLACES;
+use ui::{Reader, Reply, Text, Writer, device};
+use device::{Error, Permission, Response};
+
+pub const JOB: u32 = 101;
+const POINTS: [(i32, i32); PLACES.len()] = [
+    (46360000, 14090000), (46410000, 11840000), (35360000, 138730000),
+    (31100000, -4010000), (68150000, 13610000), (37750000, -119590000),
+];
+
+#[derive(Clone, Copy)]
+pub enum Device { Camera, Gallery, Map, Location, Notification, Locate, Notify, Remove }
+use Device::*;
+
+pub struct Media {
+    pub photos: [Text<48>; PLACES.len()],
+    pub visible: bool,
+    pub status: Text<96>,
+    active: Option<Device>,
+    retired: Text<48>,
+}
+
+impl Media {
+    pub fn new() -> Self {
+        Self { photos: [Text::empty(); PLACES.len()], visible: false, status: Text::empty(),
+            active: None, retired: Text::empty() }
+    }
+    pub fn close(&mut self) {
+        self.active = None;
+        self.status = Text::empty();
+        self.visible = false;
+        self.retired = Text::empty();
+    }
+    pub fn image(&self, i: usize) -> &str {
+        let photo = self.photos[i].as_str();
+        if photo.is_empty() { PLACES[i].image } else { photo }
+    }
+    pub fn start(&mut self, action: Device) -> Reply {
+        if self.active.is_some() { return Reply::QUIET; }
+        self.active = Some(action);
+        self.status = Text::new("Waiting for Android…").unwrap();
+        Reply::RENDER.device(JOB)
+    }
+    // Reclaim only after the new reference has committed, not on capture.
+    pub fn cleanup(&mut self) -> bool {
+        if self.retired.as_str().is_empty() { return false; }
+        self.active = Some(Remove);
+        true
+    }
+    pub fn request(&self, place: usize, out: &mut Writer) {
+        match self.active.unwrap() {
+            Camera => device::camera(out),
+            Gallery => device::gallery(out),
+            Map => device::map(out, POINTS[place].0, POINTS[place].1),
+            Location => device::permission(out, Permission::Location),
+            Notification => device::permission(out, Permission::Notifications),
+            Locate => device::location(out),
+            Notify => device::notify(out, "Atlas · Destination", PLACES[place].name),
+            Remove => device::remove_photo(out, self.retired.as_str()),
+        }
+    }
+    pub fn completed(&mut self, place: Option<usize>, input: &mut Reader) -> Option<Reply> {
+        let response = device::response(input);
+        let Some(action) = self.active.take() else { return Some(Reply::QUIET); };
+        if matches!(action, Remove) { self.retired = Text::empty(); }
+        let message = match (action, response) {
+            (Notification, Ok(Response::Granted(_))) => return Some(self.start(Notify)),
+            (Location, Ok(Response::Granted(_))) => return Some(self.start(Locate)),
+            (Locate, Ok(Response::Position { lat_e6, lon_e6, accuracy_m, precise })) => {
+                let mut label = Text::<96>::new(if precise { "Location  " } else { "Approx.  " }).unwrap();
+                coordinate(&mut label, lat_e6);
+                label.push(", ");
+                coordinate(&mut label, lon_e6);
+                label.push(Text::<32>::number("  ±", accuracy_m, " m").unwrap().as_str());
+                self.status = label;
+                return Some(Reply::RENDER);
+            }
+            (Camera | Gallery, Ok(Response::Photo(name))) => {
+                let i = place.unwrap();
+                self.retired = self.photos[i];
+                self.photos[i] = Text::new(name).unwrap();
+                self.status = Text::new("Cover photo updated").unwrap();
+                return None;
+            }
+            (Remove, Ok(Response::Done)) => return Some(Reply::QUIET),
+            (Notify, Ok(Response::Done)) => "Notification posted",
+            (Map, Ok(Response::Done)) => "Map opened",
+            (_, Err(Error::Denied)) => "Permission denied",
+            (_, Err(Error::Cancelled)) => "Cancelled",
+            (_, Err(Error::Unavailable)) => "Service unavailable",
+            (_, Err(Error::TooLarge)) => "Photo or library too large",
+            (_, Err(Error::Storage)) => "Photo storage error",
+            (_, Err(Error::Disabled)) => "Feature disabled",
+            _ => "Request failed",
+        };
+        self.status = Text::new(message).unwrap();
+        Some(Reply::RENDER)
+    }
+}
+
+fn coordinate(out: &mut Text<96>, value: i32) {
+    let magnitude = if value < 0 { out.push("-"); -value } else { value } as u32;
+    out.push(Text::<12>::number("", magnitude / 1000000, ".").unwrap().as_str());
+    let digits = Text::<12>::number("", magnitude % 1000000 + 1000000, "").unwrap();
+    out.push(&digits.as_str()[1..6]);
+}

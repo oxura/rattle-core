@@ -6,6 +6,9 @@
 #ifdef RATTLE_SQLITE
 #include "database.h"
 #endif
+#ifdef RATTLE_DEVICE
+#include "device.h"
+#endif
 #ifdef RATTLE_HOT
 #include "reload.h"
 #endif
@@ -32,6 +35,9 @@ int64_t rattle_snapshot(struct host *h, int mode, uint32_t size, uint32_t scroll
     if (mode == 0 && app->savedState) {
         // Only Android instance state includes a transient scroll position.
         if (app->savedStateSize > 65540 || app->savedStateSize < 8) return -1;
+#ifdef RATTLE_SQLITE
+        if (size) h->legacy = database_missing(h);
+#endif
         memcpy(&scroll, app->savedState, 4);
         size = app->savedStateSize - 4;
         memcpy(h->model, (uint8_t *)app->savedState + 4, size);
@@ -39,7 +45,7 @@ int64_t rattle_snapshot(struct host *h, int mode, uint32_t size, uint32_t scroll
     }
     if (mode == 3) {
 #ifdef RATTLE_SQLITE
-        return h->legacy;
+        return 2 | h->legacy;
 #else
         return 0;
 #endif
@@ -278,8 +284,12 @@ static void command(struct android_app *app, int32_t cmd) {
             // scroll position against the wrong height (including the bars).
             if (r.left < 0 || r.top < 0 || r.right > w || r.bottom > height ||
                 r.right <= r.left || r.bottom <= r.top) break;
-            if (h->width && (h->width != (uint32_t)(r.right - r.left) || h->height != (uint32_t)(r.bottom - r.top)
-                || h->left != r.left || h->top != r.top)) dispatch(h, CANCEL, 0, 0);
+            // A NativeActivity handling rotation itself can keep the same
+            // ANativeWindow while its old EGL buffers still have portrait
+            // dimensions. Reattach on width changes, not keyboard insets.
+            if (h->width && h->width != (uint32_t)(r.right - r.left)) dispatch(h, TERM, 0, 0);
+            else if (h->width && (h->height != (uint32_t)(r.bottom - r.top) ||
+                     h->left != r.left || h->top != r.top)) dispatch(h, CANCEL, 0, 0);
             h->width = r.right - r.left;
             h->height = r.bottom - r.top;
             h->left = r.left;
@@ -356,6 +366,9 @@ void android_main(struct android_app *app) {
     if (loading) pthread_join(driver, NULL);
 #endif
     h.dirty = false;
+#ifdef RATTLE_DEVICE
+    if (attached) device_close(&h);
+#endif
     jobs_close(&h);
 #ifdef RATTLE_SQLITE
     if (attached) database_close(&h);

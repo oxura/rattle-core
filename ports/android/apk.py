@@ -33,7 +33,8 @@ NDK_ROOT = SDK / 'ndk/28.2.13676358'
 NDK = NDK_ROOT / 'toolchains/llvm/prebuilt/linux-x86_64/bin'
 ANDROID = SDK / 'platforms/android-36/android.jar'
 TEXT_ROOT = OUT
-CAPABILITIES = frozenset(('sqlite', 'internet', 'cleartext'))
+DEVICE = {'camera': 1, 'gallery': 2, 'notifications': 4, 'location': 8, 'maps': 16}
+CAPABILITIES = frozenset(('sqlite', 'internet', 'cleartext', *DEVICE))
 sys.path.insert(0, str(ROOT / 'ports/arm64'))
 import build as arm64
 
@@ -45,6 +46,10 @@ def capabilities(config):
     if config.get('cleartext') and not config.get('internet'):
         raise ValueError('cleartext requires internet = true')
     return frozenset(key for key in CAPABILITIES if config.get(key))
+
+
+def activity_class(features):
+    return 'org.oxura.rattle.DeviceActivity' if not DEVICE.keys().isdisjoint(features) else 'android.app.NativeActivity'
 
 
 def clang(abi, api=26):
@@ -152,9 +157,50 @@ def runtime_digest(obj):
     return digest.hexdigest()
 
 
+def ui_digest(dest, graph):
+    dev = arm64.dev
+    digest = hashlib.sha256(repr(graph).encode())
+    # android-crate uses the combined frontend inside arm64-link. Neither
+    # the standalone frontend nor the standard library bodies are inputs.
+    inputs = [Path(__file__), Path(arm64.__file__), arm64.OUT / 'arm64-link',
+              *sorted((dev.SDK / 'lib').glob('*.rt[ic]')), *sorted((ROOT / 'sdk/ui').rglob('*.rt'))]
+    for label, _, _ in graph:
+        inputs.extend(dest / (label.name + ext) for ext in ('.rti', '.rtc', '.rtb'))
+    for path in inputs:
+        digest.update(os.fsencode(path.relative_to(ROOT)) + b'\0' + incremental.digest(path))
+    return digest.hexdigest()
+
+
+def ui_prefix(folder, graph):
+    dest = ROOT / 'sdk/android'
+    stamp = dest / 'ui.sha256'
+    if not stamp.is_file():
+        return 0
+    try:
+        if stamp.read_text().strip() != ui_digest(dest, graph):
+            return 0
+    except FileNotFoundError:
+        return 0
+    for label, _, _ in graph:
+        for ext in ('.rti', '.rtc', '.rtb'):
+            name = label.name + ext
+            shutil.copyfile(dest / name, folder / name)
+    return len(graph)
+
+
 def package_runtimes():
     dest = ROOT / 'sdk/android'
     dest.mkdir()
+    # Ship immutable UI interfaces, layouts and MIR alongside the renderer.
+    # The final entry crate depends on the application and is always rebuilt.
+    graph = list(arm64.sources(ROOT, '//sdk/ui:ui', False, scalar=True))
+    with TemporaryDirectory(dir=dest) as folder:
+        stage = Path(folder)
+        arm64.prepare_link(ROOT, graph + [runtime_graph('gpu')[0]], 'aarch64-model', stage, combined=True)
+        for label, _, _ in graph:
+            for suffix in ('.rti', '.rtc', '.rtb'):
+                (stage / (label.name + suffix)).replace(dest / (label.name + suffix))
+    (dest / 'ui.sha256').write_text(ui_digest(dest, graph) + '\n')
     for backend in ('gpu', 'vulkan'):
         obj = dest / (backend + '.o')
         with TemporaryDirectory(dir=dest) as folder:
@@ -216,8 +262,11 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         compiler = session if model_only else None
         if compiler:
             folder = compiler.work
+        prefix = 0
+        if model_only and source and not (compiler and compiler.process):
+            prefix = ui_prefix(folder, graph[:-2])
         command, bodies = arm64.prepare_link(ROOT, graph, mode, folder, source_file=source,
-                                             sdk_cache=sdk_cache, session=compiler, combined=True)
+                                             sdk_cache=sdk_cache, session=compiler, combined=True, prefix=prefix)
         paths = [dev.SDK / path.removeprefix('/sdk/') if path.startswith('/sdk/') else folder / path
                  for path in bodies]
         tools = [arm64.OUT / 'arm64-link']
@@ -352,6 +401,10 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         sources = [glue / 'android_native_app_glue.c', PORT / 'activity.c', PORT / 'masks.c',
                    PORT / 'editor.c', PORT / 'images.c', PORT / 'jobs.c']
         defines = ['-I', glue]
+        mask = sum(DEVICE.get(name, 0) for name in features)
+        if mask:
+            defines.append(f'-DRATTLE_DEVICE={mask}')
+            sources.append(PORT / 'device.c')
         if 'sqlite' in features:
             defines.append('-DRATTLE_SQLITE')
             sources.append(PORT / 'database.c')
@@ -449,21 +502,23 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
             shared('libscene.so', compile_units([renderer], draw), *adapters, PORT / 'gpu.c')]
 
 
-def runtime_dex(work, resources):
-    # Rattle code is always rebuilt. Cache just the platform classes, including
-    # the generated resource IDs. A corrupt or stale local cache is a miss.
-    sources = sorted((PORT / 'src').glob('*.java'))
+def runtime_dex(work, resources=None):
+    # The widget host and the optional NativeActivity callback bridge
+    # are disjoint. Ordinary native apps include neither.
+    bridge = PORT / 'src/DeviceActivity.java'
+    sources = [bridge] if resources is None else [
+        *sorted(p for p in (PORT / 'src').glob('*.java') if p != bridge), resources]
     compiler = shutil.which('javac')
     if not compiler:
         raise ValueError('install a JDK and put javac on PATH')
     javac = Path(compiler).resolve()
     digest = hashlib.sha256()
-    for path in (Path(__file__), *sources, resources, ANDROID, TOOLS / 'd8', TOOLS / 'lib/d8.jar',
+    for path in (Path(__file__), *sources, ANDROID, TOOLS / 'd8', TOOLS / 'lib/d8.jar',
                  javac, javac.parents[1] / 'release'):
         with path.open('rb') as file:
             digest.update(hashlib.file_digest(file, 'sha256').digest())
     key = digest.digest()
-    cache = OUT / 'runtime.cache'
+    cache = OUT / ('device.cache' if resources is None else 'runtime.cache')
     if cache.is_file():
         with cache.open('rb') as file:
             if file.read(32) == key:
@@ -474,15 +529,18 @@ def runtime_dex(work, resources):
 
     classes = work / 'classes'
     classes.mkdir()
-    run(javac, '--release', '11', '-encoding', 'UTF-8', '-classpath', ANDROID, '-d', classes, *sources, resources)
+    run(javac, '--release', '11', '-encoding', 'UTF-8', '-classpath', ANDROID, '-d', classes, *sources)
     run(TOOLS / 'd8', '--release', '--lib', ANDROID, '--min-api', '26', '--output', work,
         *sorted(classes.rglob('*.class')))
     data = (work / 'classes.dex').read_bytes()
-    with (work / cache.name).open('wb') as file:
-        file.write(key)
-        file.write(hashlib.sha256(data).digest())
-        file.write(data)
-    (work / cache.name).replace(cache)
+    # The project staging directory may be on another filesystem.
+    with TemporaryDirectory(dir=OUT) as folder:
+        temp = Path(folder) / cache.name
+        with temp.open('wb') as file:
+            file.write(key)
+            file.write(hashlib.sha256(data).digest())
+            file.write(data)
+        temp.replace(cache)
     return data
 
 
@@ -545,10 +603,25 @@ def link_resources(work, unsigned, name, package_id, activity, native_text, vulk
     manifest = work / 'AndroidManifest.xml'
     template = PORT / ('NativeManifest.xml' if activity else manifest.name)
     xml = template.read_text().replace('@string/app_name', name.replace('-', ' ').title())
+    permissions = []
+    if not DEVICE.keys().isdisjoint(features):
+        xml = xml.replace('android:hasCode="false"', 'android:hasCode="true"')
+        xml = xml.replace('android:name="android.app.NativeActivity"',
+                          f'android:name="{activity_class(features)}" android:configChanges="orientation|screenSize|keyboardHidden"')
+        if 'camera' in features:
+            xml = xml.replace('</application>', '<provider android:name="org.oxura.rattle.DeviceActivity$Capture" '
+                              f'android:authorities="{package_id}.rattle.capture" android:exported="false" '
+                              'android:grantUriPermissions="true"/>\n    </application>')
+        if 'location' in features:
+            permissions.extend(['ACCESS_COARSE_LOCATION', 'ACCESS_FINE_LOCATION'])
+        if 'notifications' in features:
+            permissions.append('POST_NOTIFICATIONS')
     if 'internet' in features:
-        xml = xml.replace('<application ', '<uses-permission android:name="android.permission.INTERNET"/>\n    <application ')
+        permissions.append('INTERNET')
         policy = 'true' if 'cleartext' in features else 'false'
         xml = xml.replace('<application ', f'<application android:usesCleartextTraffic="{policy}" ')
+    for name in permissions:
+        xml = xml.replace('<application ', f'<uses-permission android:name="android.permission.{name}"/>\n    <application ')
     if hot:
         xml = xml.replace('<application ', '<application android:debuggable="true" ', 1)
     if native_text:
@@ -585,8 +658,9 @@ def debug_session(cache, *, watch=False):
     with TemporaryDirectory(dir=OUT) as folder, ExitStack() as session:
         def start():
             # The portable SDK ships the host tool, not a per-project class.
-            classpath = str(PORT)
-            if not (PORT / 'DebugSigner.class').is_file():
+            classpath = PORT / 'DebugSigner.jar'
+            packaged = classpath.is_file()
+            if not packaged:
                 classpath = folder
                 classes = incremental.Objects(OUT / 'objects' if cache else None, [Path(__file__)])
                 with classes.compiling(Path(folder) / 'DebugSigner.class', tools=[Path(javac), jar],
@@ -597,7 +671,25 @@ def debug_session(cache, *, watch=False):
             # C1 shortens a single invocation, but leaves signature checks
             # several times slower when the same process signs many APKs.
             vm = [] if watch else ['-XX:TieredStopAtLevel=1']
-            command = ['java', *vm, '-cp', os.pathsep.join((classpath, str(jar))),
+            if packaged and not watch:
+                # HotSpot shares class metadata, not an app or a running
+                # signer. A different JDK or JAR must never reuse this file.
+                tools = [Path(shutil.which('java') or 'java').resolve(), classpath, jar]
+                key = hashlib.sha256(os.fsencode(repr([incremental.identity(p) for p in tools]))).hexdigest()
+                archive = OUT / 'signer.jsa'
+                stamp = OUT / 'signer.key'
+                if archive.is_file() and stamp.is_file() and stamp.read_text() == key:
+                    vm.extend(['-Xshare:auto', f'-XX:SharedArchiveFile={archive}'])
+                else:
+                    generated = Path(folder) / 'signer.jsa'
+                    def publish():
+                        if generated.is_file() and generated.stat().st_size:
+                            generated.replace(archive)
+                            stamp.write_text(key)
+                    session.callback(publish)
+                    vm.extend(['-Xlog:disable', '-Xlog:all=warning:stderr', '-Xlog:cds*=error:stderr',
+                               f'-XX:ArchiveClassesAtExit={generated}'])
+            command = ['java', *vm, '-cp', os.pathsep.join((str(classpath), str(jar))),
                        'DebugSigner', OUT / 'debug.p12']
             return session.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
 
@@ -627,7 +719,8 @@ def create_debug_key():
 
 
 def package(work, libs, name, package_id, *, activity=False, llvm=False, native_text=False, abi=ARM,
-            vulkan=False, images=(), release=False, signing=None, output=None, unsigned=None, debug_signer=None):
+            vulkan=False, images=(), release=False, signing=None, output=None, unsigned=None, debug_signer=None,
+            device_dex=None):
     if unsigned is None:
         unsigned = resources_apk(work, name, package_id, activity, native_text, vulkan, None, False)
     aligned = work / 'aligned.apk'
@@ -635,6 +728,8 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
         for notice in ('LICENSE', 'NOTICE'):
             archive.writestr(ZipInfo('assets/' + notice), (ROOT / notice).read_bytes(), ZIP_DEFLATED)
         if activity:
+            if device_dex is not None:
+                archive.writestr(ZipInfo('classes.dex'), device_dex)
             for image in images:
                 archive.writestr(ZipInfo('assets/images/' + image.name), image.read_bytes())
             notice = NDK_ROOT / 'sources/android/native_app_glue/NOTICE'
@@ -712,13 +807,15 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
                 with (project.parent / 'rattle.toml').open('rb') as manifest:
                     features = capabilities(tomllib.load(manifest))
                 if features and not activity:
-                    raise ValueError('Android storage and network capabilities require --native')
+                    raise ValueError('Android project capabilities require --native')
             sources = session.sources if session else app_files.Sources(stage / 'app')
             project = sources.capture(project.parent)
         # Neither resources nor first-use key generation depend on the model.
         with ThreadPoolExecutor(max_workers=2) as worker:
-            key = None
+            key = dex = None
             if not updating:
+                if not DEVICE.keys().isdisjoint(features):
+                    dex = worker.submit(runtime_dex, stage)
                 if not release and not (OUT / 'debug.p12').exists():
                     key = worker.submit(create_debug_key)
                 resources = worker.submit(resources_apk, stage, name, package_id, activity, native_text, vulkan,
@@ -733,7 +830,7 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
             return
         package(stage, libs, name, package_id, activity=activity, llvm=bool(llvm), native_text=native_text,
                 abi=abi, vulkan=vulkan, images=assets, release=release, signing=signing, output=output,
-                unsigned=resources.result(), debug_signer=debug_signer)
+                unsigned=resources.result(), debug_signer=debug_signer, device_dex=dex.result() if dex else None)
 
 
 if __name__ == '__main__':

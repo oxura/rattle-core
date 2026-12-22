@@ -37,7 +37,7 @@ def sources(workspace, target, server, *, scalar=False):
 
 
 def prepare_link(workspace, units, platform, folder, *, hosted=False, source_file=None, sdk_cache=None, session=None,
-                 combined=False):
+                 combined=False, prefix=0):
     """Run the frontend and return the linker invocation and its ordered MIR inputs."""
     # The ARM64 host needs only the SDK libraries, not the x86-64 SDK tools.
     box = dev.SANDBOX + ['--ro-bind', workspace, '/src', '--ro-bind', dev.SDK / 'lib', '/sdk/lib',
@@ -61,11 +61,14 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
     bodies = [dev.SDK_LIBS[label] + '.rtb' for label in libs]
     main = units[-1][0]
     names = set(dev.LIBS.split(','))
-    for label, path, deps in units:
+    for index, (label, path, deps) in enumerate(units):
         name = label.name
         if name in names:
             raise ValueError(f'duplicate or reserved crate name: {name}')
         names.add(name)
+        if index < prefix:
+            bodies.append(name + '.rtb')
+            continue
         flags = ['--threads', '4', '--library-crates', dev.LIBS, '--crate-name', name]
         for dep in deps:
             stem = dev.SDK_LIBS.get(dep, dep.name)

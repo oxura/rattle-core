@@ -14,7 +14,7 @@ static uint32_t frame;
 static uint64_t trace_event(uint8_t *data, uint64_t op, uint32_t token, uint32_t value) {
     uint64_t result = rattle_entry(data, op, token, value);
     uint32_t n = result;
-    if (op == CONFIG || op == CLOSE || (op >= 10 && op <= 13)) n = 0;
+    if (op == CONFIG || op == CLOSE || (op >= 10 && op <= 13) || op == 27) n = 0;
     if (n > 65536) __builtin_trap();
     fwrite(&op, sizeof op, 1, stdout);
     fwrite(&token, sizeof token, 1, stdout);

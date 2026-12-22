@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 // Debug builds skip the whole-program MIR optimizer. Summarize only
 // literal returns with no other effects and an unambiguous X0 ABI.
-// The original body stays available for tail branches and is still checked.
+// The emitter still checks each body. Keep a small leaf for tail jumps.
 fn immediate(body: &PackedFunction) -> Option<u32> {
     let f = body.get();
     if !matches!(f.entry, Entry::Start)
@@ -27,8 +27,12 @@ fn immediate(body: &PackedFunction) -> Option<u32> {
         }
         _ => return None,
     };
-    if ty != f.result || !code.is_empty() || value > 65535 { return None; }
-    Some(movz(X0, value as u32, 0))
+    if ty != f.result || !code.is_empty() { return None; }
+    for lane in 0..4u32 {
+        let part = (value >> (16 * lane)) & 65535;
+        if part << (16 * lane) == value { return Some(movz(X0, part as u32, lane)); }
+    }
+    None
 }
 
 const HEADER: usize = 64;
@@ -130,6 +134,7 @@ pub(super) struct Writer {
     image: Vec<u8>,
     split: bool,
     labels: HashMap<ItemKey, (usize, Option<u32>)>,
+    leaf: Option<u32>,
     branches: Vec<(usize, ItemKey, bool)>,
     text_relocs: Vec<Relocation>,
     statics: HashMap<u64, (usize, u64)>,
@@ -160,7 +165,7 @@ impl Writer {
         // The split Android host owns its own .text and .rodata. Keep the
         // replaceable model sections separate all the way through LLD.
         let split = matches!(export, "rattle_model" | "rattle_startup");
-        Writer { image, split, labels, branches: Vec::new(), text_relocs: Vec::new(), statics: HashMap::new(),
+        Writer { image, split, labels, leaf: None, branches: Vec::new(), text_relocs: Vec::new(), statics: HashMap::new(),
             data: [Data::new(), Data::new(), Data::new()], names, globals, imports: HashMap::new() }
     }
 
@@ -184,15 +189,27 @@ impl Writer {
     pub(super) fn label(&mut self, key: ItemKey, body: Option<&PackedFunction>) {
         let value = if self.split { body.and_then(immediate) } else { None };
         self.labels.insert(key, (self.image.len() - HEADER, value));
+        self.leaf = value;
+    }
+
+    fn literal_leaf(&mut self, fixups: &[Fixup]) -> bool {
+        if let Some(word) = self.leaf.take() && fixups.is_empty() {
+            self.instruction(word);
+            self.instruction(RET);
+            return true;
+        }
+        false
     }
 
     pub(super) fn function(&mut self, code: &CodeBuf) -> Result<(), String> {
+        if self.literal_leaf(&code.fixups) { return Ok(()); }
         let start = self.image.len() - HEADER;
         words(&mut self.image, &code.words)?;
         self.fixups(start, &code.fixups)
     }
 
     pub(super) fn cached(&mut self, bytes: &[u8], fixups: &[Fixup]) -> Result<(), String> {
+        if self.literal_leaf(fixups) { return Ok(()); }
         let start = self.image.len() - HEADER;
         self.image.extend_from_slice(bytes);
         self.fixups(start, fixups)

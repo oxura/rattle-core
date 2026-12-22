@@ -20,6 +20,8 @@ const CANCEL: u64 = 22;
 const GLIDE: u64 = 23;
 const RESTORE: u64 = 24;
 const STORE_FAILED: u64 = 25;
+const DATABASE_OPEN: u64 = 26;
+const COMMAND: u64 = 27;
 const PAGE: u64 = 0xffff_ffff_0000_0000;
 const INERTIA: u32 = 1 << 30;
 const CANCELLED: u32 = 1 << 31;
@@ -37,6 +39,7 @@ struct Session<A: Application> {
     viewport: u32,
     gesture: Touch,
     capture: Option<(A::Message, Capture)>,
+    commands: [u32; 4],
 }
 
 fn load<A: Application>(bytes: &[u8]) -> Option<A> {
@@ -61,7 +64,8 @@ unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapsh
         flags = RESET_DRAFTS;
         A::init()
     };
-    unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport, gesture: Touch::new(), capture: None }); }
+    unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport, gesture: Touch::new(),
+        capture: None, commands: [0; 4] }); }
     Some(flags)
 }
 
@@ -109,6 +113,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     }
     if *live == 0 { return 0; }
     let session = unsafe { &mut *ptr };
+    if op == COMMAND { return session.commands.get(token as usize).copied().unwrap_or(0) as u64; }
     if op == REQUEST {
         let mut out = Writer::new(&mut bytes[..PAYLOAD]);
         session.app.request(token, &mut out);
@@ -179,6 +184,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
             Delivery::Send => {}
         }
         let reply = session.app.gesture(*message, drag.event);
+        session.commands = reply.commands;
         dirty = reply.dirty;
         flags |= reply.flags & !INERTIA;
         if flags & Reply::PATCH.flags != 0 { patch = Some(binding); }
@@ -200,9 +206,16 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
             }
         }
         let mut result = Reader { rest: &bytes[..n] };
-        flags = session.app.completed(token, &mut result).flags;
+        let reply = session.app.completed(token, &mut result);
+        session.commands = reply.commands;
+        flags = reply.flags;
         if !result.rest.is_empty() || flags & (1 << 28) != 0 { return 0; }
         if repaint { flags &= !(Reply::QUIET.flags | Reply::BODY.flags); }
+    } else if op == DATABASE_OPEN {
+        let reply = session.app.database_open();
+        session.commands = reply.commands;
+        flags = reply.flags;
+        if flags & Reply::PATCH.flags != 0 { return 0; }
     } else if op == STORE_FAILED {
         if !session.app.store_failed() { return 0; }
     } else if op != OPEN {
@@ -223,6 +236,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
             _ => return 0,
         };
         let reply = session.app.update(event);
+        session.commands = reply.commands;
         flags = reply.flags;
         dirty = reply.dirty;
         if flags & Reply::PATCH.flags != 0 {

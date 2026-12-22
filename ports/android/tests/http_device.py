@@ -28,6 +28,7 @@ folder = f'/data/data/{package}/files/downloads'
 data = bytes(range(256)) * 512
 requests = Queue()
 release = Event()
+parallel = Event()
 
 
 def shell(command):
@@ -52,10 +53,18 @@ class Server(BaseHTTPRequestHandler):
             self.send_error(400)
 
     def do_GET(self):
-        if self.path != '/cancel':
+        if self.path not in ('/cancel', '/parallel', '/abort'):
             requests.put(self.path)
         try:
-            if self.path == '/utf8':
+            if self.path == '/abort':
+                parallel.set()
+                release.wait(10)
+                self.reply(200, b'aborted')
+            elif self.path == '/parallel':
+                if not parallel.wait(3):
+                    requests.put('missing concurrent request')
+                self.reply(200, b'parallel')
+            elif self.path == '/utf8':
                 self.reply(200, r'["café\ud834\udd1e",true,-0.25e+2]'.encode())
             elif self.path == '/missing':
                 self.reply(404, b'missing')

@@ -3,6 +3,12 @@
 // model pointer, JNI reference from another thread or borrowed APK byte range.
 #include "activity.h"
 #include "vulkan.h"
+#ifdef RATTLE_DEVICE
+#include "device.h"
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <android/asset_manager.h>
 #include <android/bitmap.h>
 #ifndef RATTLE_VULKAN
@@ -22,6 +28,7 @@ struct photo {
 };
 struct images {
     AAssetManager *assets;
+    const char *files;
     JavaVM *vm;
     pthread_t thread;
     pthread_mutex_t lock;
@@ -39,15 +46,37 @@ static bool raised(JNIEnv *e) {
 
 // API 26 BitmapFactory understands PNG, JPEG and WebP. Inspect bounds first:
 // even a very small packaged asset may describe a very large decoded bitmap.
-static bool decode(JNIEnv *e, AAssetManager *assets, struct photo *p) {
-    AAsset *file = AAssetManager_open(assets, p->path, AASSET_MODE_BUFFER);
-    if (!file) return false;
-    int64_t bytes = AAsset_getLength64(file);
-    const void *source = bytes > 0 && bytes <= (8 << 20) ? AAsset_getBuffer(file) : NULL;
-    jbyteArray data = source ? (*e)->NewByteArray(e, (int)bytes) : NULL;
-    if (data) (*e)->SetByteArrayRegion(e, data, 0, (int)bytes, source);
-    AAsset_close(file);
+static jbyteArray read_image(JNIEnv *e, struct images *c, const char *path) {
+    AAsset *file = AAssetManager_open(c->assets, path, AASSET_MODE_BUFFER);
+    if (file) {
+        int64_t bytes = AAsset_getLength64(file);
+        const void *source = bytes > 0 && bytes <= (8 << 20) ? AAsset_getBuffer(file) : NULL;
+        jbyteArray data = source ? (*e)->NewByteArray(e, (int)bytes) : NULL;
+        if (data) (*e)->SetByteArrayRegion(e, data, 0, (int)bytes, source);
+        AAsset_close(file);
+        return data;
+    }
+#ifdef RATTLE_DEVICE
+    int fd = device_photo(c->files, path + 7);
+    if (fd < 0) return NULL;
+    struct stat info;
+    size_t n = fstat(fd, &info) || info.st_size <= 0 || info.st_size > (8 << 20) ? 0 : info.st_size;
+    void *src = n ? mmap(NULL, n, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    close(fd);
+    if (src == MAP_FAILED) return NULL;
+    jbyteArray data = (*e)->NewByteArray(e, n);
+    if (data) (*e)->SetByteArrayRegion(e, data, 0, n, src);
+    munmap(src, n);
+    return data;
+#else
+    return NULL;
+#endif
+}
+
+static bool decode(JNIEnv *e, struct images *c, struct photo *p) {
+    jbyteArray data = read_image(e, c, p->path);
     if (raised(e) || !data) return false;
+    jsize bytes = (*e)->GetArrayLength(e, data);
     jclass factory = (*e)->FindClass(e, "android/graphics/BitmapFactory");
     jclass options = (*e)->FindClass(e, "android/graphics/BitmapFactory$Options");
     jmethodID read = (*e)->GetStaticMethodID(e, factory, "decodeByteArray",
@@ -102,7 +131,7 @@ static void *reader(void *arg) {
         bool ok = false;
         if (attached) {
             if ((*e)->PushLocalFrame(e, 16) == JNI_OK) {
-                ok = decode(e, c->assets, p);
+                ok = decode(e, c, p);
                 (*e)->PopLocalFrame(e, NULL);
             }
             raised(e);
@@ -120,6 +149,7 @@ struct images *rattle_images(struct host *h) {
     struct images *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     c->assets = h->app->activity->assetManager;
+    c->files = h->app->activity->internalDataPath;
     c->vm = h->app->activity->vm;
     c->frame = 1;
     if (!pthread_mutex_init(&c->lock, NULL)) {

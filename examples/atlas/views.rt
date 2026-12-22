@@ -81,17 +81,14 @@ impl App {
         if !query.is_empty() { ui.action_button(3, Action::Clear, t, Button::Cancel, "Clear search"); }
         let mut first = true;
         for (i, place) in PLACES.iter().enumerate() {
-            let ids = self.journal.ids(i);
-            if !contains(place.name, query) && !contains(place.region, query) && !ids.iter().any(|id| {
-                let trip = self.journal.get(*id).unwrap();
-                contains(trip.title.as_str(), query) || contains(trip.note.as_str(), query)
-            }) { continue; }
-            let count = ui::Text::<16>::number("", ids.len() as u32, if ids.len() == 1 { " trip" } else { " trips" }).unwrap();
+            if !contains(place.name, query) && !contains(place.region, query) && !self.journal.matches(i) { continue; }
+            let n = self.journal.count(Some(i));
+            let count = ui::Text::<20>::number("", n as u32, if n == 1 { " trip" } else { " trips" }).unwrap();
             let lines = [Cell(ui.scaled(27), Text(Style::Action, Start, t.ink, place.name)),
                 Cell(ui.scaled(22), Text(Style::Note, Start, t.muted, place.region))];
-            let image = Image(place.image, 15, place.name);
+            let image = Image(self.media.image(i), 15, place.name);
             if first {
-                let summary = if ids.is_empty() { "Explore" } else { count.as_str() };
+                let summary = if n == 0 { "Explore" } else { count.as_str() };
                 let caption = [Cell(0, Column(0, &lines)), Cell(ui.scaled(68), Text(Style::Note, End, t.accent, summary)),
                     Cell(18, Icon(Symbol::Next, t.accent))];
                 let full = [Cell(0, Column(0, &lines)), Cell(18, Icon(Symbol::Next, t.accent))];
@@ -108,47 +105,67 @@ impl App {
             }
         }
         if first { ui.panel(4, ui.scaled(80), &Text(Style::Body, Center, t.muted, "No matching places")); }
+        if query.is_empty() {
+            let label = if self.forecasts.syncing() { "Cancel sync" } else { "Sync all forecasts" };
+            ui.action_button(18, Action::Sync, t, Button::Secondary, label);
+            let status = if self.forecasts.unavailable { "Some updates failed" } else { "Open-Meteo" };
+            ui.panel(19, ui.scaled(32), &Text(Style::Note, Center, t.muted, status));
+        }
     }
     fn trips(&self, ui: &mut Screen<Action>, t: Theme) {
         let count = self.count();
         if let Some(i) = self.place {
             let place = &PLACES[i];
             back(ui, t, "Places");
-            ui.panel(6, ui.width() / 2, &Image(place.image, 18, place.name));
+            ui.panel(6, ui.width() / 2, &Image(self.media.image(i), 18, place.name));
             ui.panel(7, ui.scaled(54), &Text(Style::Title, Start, t.ink, place.name));
             ui.panel(8, ui.scaled(30), &Text(Style::Body, Start, t.muted, place.region));
             if !self.journal.full() { ui.action_button(9, Action::Add, t, Button::Primary, "Plan a trip"); }
             else { ui.panel(9, ui.scaled(58), &Text(Style::Body, Start, t.ink, "Trip limit reached")); }
-            let button = if self.loading { "Cancel request" } else { "Refresh weather" };
+            let button = if self.forecasts.loading() { "Cancel request" } else { "Refresh weather" };
             ui.action_button(14, Action::Weather, t, Button::Secondary, button);
-            let status = if self.loading { "Contacting Open-Meteo" }
-                else if self.unavailable { "Update failed" } else { "Open-Meteo" };
+            let status = if self.forecasts.loading() { "Contacting Open-Meteo" }
+                else if self.forecasts.unavailable { "Update failed" } else { "Open-Meteo" };
             ui.panel(15, ui.scaled(26), &Text(Style::Note, Start, t.muted, status));
-            if let Some(report) = &self.weather[i] {
+            if let Some(report) = &self.forecasts.saved[i] {
                 ui.panel(16, ui.scaled(30), &Text(Style::Action, Start, t.ink, report.as_str()));
             }
         } else {
             ui.panel(1, ui.scaled(56), &Text(Style::Title, Start, t.ink, "My trips"));
             if count > 0 {
-                let done = self.journal.rows().iter().filter(|row| row.visited.value()).count() as u32;
+                let done = self.journal.visited();
                 let prefix = if ui.width() < ui.scaled(212) { "Visited: " } else { "Trips completed: " };
                 let tally = ui::Text::<28>::number(prefix, done, "").unwrap();
                 ui.panel(6, ui.scaled(30), &Text(Style::Body, Start, t.ink, tally.as_str()));
-                ui.panel(7, 32, &Inset(0, 12, &ProgressTo(100 * done / count as u32, t.accent, 220)));
+                ui.panel(7, 32, &Inset(0, 12, &ProgressTo((100 * done as u64 / count as u64) as u32, t.accent, 220)));
             } else {
                 ui.panel(6, ui.scaled(64), &Text(Style::Body, Start, t.muted, "No trips planned yet"));
                 ui.action_button(7, Action::Browse, t, Button::Primary, "Explore places");
             }
         }
         let start = self.page * PAGE;
-        for j in start..(start + PAGE).min(count) {
-            let index = count - j - 1;
-            let trip = if let Some(i) = self.place { self.journal.get(self.journal.ids(i)[index]).unwrap() }
-                else { &self.journal.rows()[index] };
-            trip_row(ui, t, 200 + j as u32, trip);
+        for (j, trip) in self.journal.rows().iter().enumerate() {
+            trip_row(ui, t, 200 + (start + j) as u32, trip);
         }
         if start > 0 { ui.action_button(12, Action::Previous, t, Button::Secondary, "Newer trips"); }
         if start + PAGE < count { ui.action_button(13, Action::Next, t, Button::Secondary, "Older trips"); }
+        if self.place.is_some() {
+            ui.action_row(11, Action::Tools, t, "Trip tools", "Photos, maps and alerts");
+        }
+    }
+    fn tools(&self, ui: &mut Screen<Action>, t: Theme, i: usize) {
+        use crate::travel::Device::*;
+        back(ui, t, PLACES[i].name);
+        ui.panel(1, ui.scaled(54), &Text(Style::Title, Start, t.ink, "Trip tools"));
+        ui.panel(2, ui.width() / 3, &Image(self.media.image(i), 16, PLACES[i].name));
+        let status = self.media.status.as_str();
+        let text = if status.is_empty() { "Photos stay on this device" } else { status };
+        ui.panel(3, ui.scaled(58), &Text(Style::Note, Center, t.muted, text));
+        ui.action_button(60, Action::Device(Camera), t, Button::Primary, "Take photo");
+        ui.action_button(61, Action::Device(Gallery), t, Button::Secondary, "Choose photo");
+        ui.action_button(62, Action::Device(Map), t, Button::Secondary, "Open destination map");
+        ui.action_button(63, Action::Device(Location), t, Button::Secondary, "My location");
+        ui.action_button(64, Action::Device(Notification), t, Button::Secondary, "Post destination alert");
     }
     pub fn controls(&self, ui: &mut Screen<Action>) {
         let t = palette(ui);
@@ -188,13 +205,27 @@ impl App {
     }
     pub fn render(&self, ui: &mut Screen<Action>) {
         let t = palette(ui);
-        let page = if self.draft.is_some() { 20 } else if let Some(i) = self.place { 3 + i as u32 }
+        let page = if self.media.visible { 21 } else if self.draft.is_some() { 20 } else if let Some(i) = self.place { 3 + i as u32 }
             else { 1 + self.trips as u32 };
-        ui.themed_page(page, t);
+        // Moving to another batch starts at its first trip, rather than
+        // retaining the scroll offset of the button on the previous batch.
+        let list = self.page != 0 && self.draft.is_none() && !self.media.visible;
+        ui.themed_page(if list { 32 + self.page as u32 } else { page }, t);
+        if self.invalid {
+            ui.panel(1, ui.scaled(80), &Text(Style::Body, Start, t.ink, "Invalid journal metadata"));
+            return;
+        }
+        if self.journal.failed() {
+            let reason = if self.journal.conflict() { "Trips changed. Reload" } else { "Storage failed. Retry" };
+            ui.action_button(17, Action::Retry, t, Button::Destructive, reason);
+            return;
+        }
         if self.unsaved {
             ui.action_button(17, Action::Retry, t, Button::Destructive, "Save failed. Retry");
         }
-        if let Some(trip) = &self.draft {
+        if self.media.visible {
+            self.tools(ui, t, self.place.unwrap());
+        } else if let Some(trip) = &self.draft {
             self.edit(ui, t, trip);
         } else if self.place.is_some() {
             self.trips(ui, t);

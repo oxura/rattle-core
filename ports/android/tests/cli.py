@@ -71,6 +71,7 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
         config.write_text(settings.replace(old, bad))
         cli('build', 'apk', reject=reason)
     for field, reason in [('sqlite = 1', 'boolean'), ('internet = "false"', 'boolean'),
+                          ('camera = 0', 'boolean'), ('gallery = "true"', 'boolean'),
                           ('cleartext = true', 'requires internet'), ('unknown = true', 'rattle.toml')]:
         config.write_text(settings + field)
         cli('build', 'apk', reject=reason)
@@ -80,6 +81,13 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
     def permissions():
         return subprocess.check_output([apk.TOOLS / 'aapt2', 'dump', 'permissions', debug], text=True)
     assert 'android.permission.INTERNET' in permissions()
+    config.write_text(settings + 'camera = true\ngallery = true\nnotifications = true\nlocation = true\nmaps = true\n')
+    cli('build', 'apk')
+    enabled = permissions()
+    assert all('android.permission.' + p in enabled for p in ('ACCESS_COARSE_LOCATION', 'ACCESS_FINE_LOCATION', 'POST_NOTIFICATIONS'))
+    assert not any(p in enabled for p in ('INTERNET', 'CAMERA', 'EXTERNAL_STORAGE', 'READ_MEDIA_IMAGES'))
+    with ZipFile(debug) as archive:
+        assert b'DeviceActivity' in archive.read('classes.dex')
     config.write_text(settings)
     cli('build', 'apk', '--alias', 'signer', reject='requires --release')
     cli('build', 'apk')

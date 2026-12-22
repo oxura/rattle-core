@@ -9,6 +9,8 @@ const CANCELLED: u32 = 11;
 const WORK: u32 = 12;
 const PASSED: u32 = 13;
 const FAILED: u32 = 14;
+const PARALLEL: u32 = 15;
+const ABORT: u32 = 16;
 
 fn decoded(body: &str) -> Option<bool> {
     let items = ui::json::parse(body)?;
@@ -48,7 +50,7 @@ impl Application for App {
     fn update(&mut self, event: Event<u32>) -> Reply {
         if !matches!(event, Event::Press(1)) { return Reply::QUIET; }
         match self.step {
-            0 => { self.step = 1; Reply::RENDER.http(1) }
+            0 => { self.step = PARALLEL; Reply::RENDER.http_on(2, PARALLEL).http_on(1, ABORT) }
             CANCEL => { self.step = CANCELLED; Reply::RENDER.cancel_job() }
             CANCELLED => { self.step = WORK; Reply::RENDER.run(WORK) }
             _ => Reply::QUIET,
@@ -60,7 +62,7 @@ impl Application for App {
         let path = match id {
             1 => "/utf8", 2 => "/echo", 3 => "/missing", 4 => "/redirect", 5 => "/large",
             6 => "/file", 7 => "/forbidden", 8 => "/short", 9 => "/timeout", CANCEL => "/cancel",
-            PASSED => "/passed", _ => "/failed",
+            PARALLEL => "/parallel", ABORT => "/abort", PASSED => "/passed", _ => "/failed",
         };
         let url = Text::<64>::number("http://127.0.0.1:", 8080, path).unwrap();
         let url = url.as_str();
@@ -79,6 +81,10 @@ impl Application for App {
         let ok = if id == WORK { input.word() == Some(42) } else {
             let result = http::response(input);
             if id == PASSED || id == FAILED { return Reply::QUIET; }
+            if id == PARALLEL && self.step == id && result.is_ok() {
+                self.step = 1;
+                return Reply::RENDER.cancel_on(1).http_on(0, 1);
+            }
             match (id, result) {
                 (1, Ok(r)) => r.status == 200 && r.text().and_then(decoded) == Some(true),
                 (2, Ok(r)) => r.status == 201 && r.body == [0, 255, 1],

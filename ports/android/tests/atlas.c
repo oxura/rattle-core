@@ -21,6 +21,25 @@ static uint64_t response(unsigned status, const char *json) {
 
 static int exercise(void) {
     CHECK(send_event(OPEN, PHONE, 0) && label("Lake Bled"));
+    CHECK(press(18) && label("Cancel sync"));
+    for (unsigned i = 0; i < 3; ++i) CHECK(send_event(27, i, 0) == (0x80000001u + (i << 24) + i));
+    CHECK(!send_event(27, 3, 0));
+    CHECK(response(200, REPORT) && send_event(27, 0, 0) == 0x80000004u);
+    CHECK(send_event(16, 4, 0) && label("latitude=31.10"));
+    CHECK(send_event(OPEN, PHONE, 0) && press(18) && press(18) && label("Sync all forecasts"));
+    for (unsigned i = 0; i < 3; ++i) CHECK(send_event(27, i, 0) == (0x10000000u + (i << 24)));
+    CHECK(send_event(OPEN, PHONE, 0) && press(100) && press(11) && label("Trip tools"));
+    CHECK(press(61) && send_event(27, 0, 0) == 0x25000065u);
+    CHECK(send_event(16, 101, 0) == 2 && session[0] == 2);
+    session[0] = 10;
+    memcpy(session + 1, "device-1234567890abcdef1234567890abcdef.jpg", 43);
+    CHECK(send_event(18, 101, 44) && label("Cover photo updated"));
+    CHECK(send_event(SAVE, 0, 0) && send_event(OPEN, PHONE, frame) && label("Trip tools") && label("device-12345678"));
+    CHECK(press(63) && send_event(16, 101, 0) == 2 && session[0] == 6);
+    session[0] = 2;
+    CHECK(send_event(18, 101, 1) && label("Permission denied"));
+    CHECK(send_event(STORE, 0, 0) && send_event(OPEN, PHONE, frame) && label("device-12345678"));
+    CHECK(send_event(OPEN, PHONE, 0) && label("Lake Bled"));
     CHECK(press(100) && press(14) >> 59 == 5 && label("Cancel request"));
     CHECK(send_event(16, 1, 0) && label("api.open-meteo.com") && label("latitude=46.36"));
     CHECK(response(200, REPORT) && label("-7.5 °C") && label("08:15 UTC"));

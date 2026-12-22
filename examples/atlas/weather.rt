@@ -1,6 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Fixed destination coordinates, never device location or journal contents.
-use ui::{http, json, Reader, Text, Writer};
+use ui::{http, json, Reader, Reply, Text, Writer};
+
+pub struct Forecasts {
+    pub saved: [Option<Text<48>>; COORDINATES.len()],
+    pending: u32,
+    batch: bool,
+    pub unavailable: bool,
+    changed: bool,
+}
+
+impl Forecasts {
+    pub fn new() -> Self {
+        Self { saved: [None; COORDINATES.len()], pending: 0, batch: false, unavailable: false, changed: false }
+    }
+    pub fn cancel(&mut self) {
+        self.pending = 0;
+        self.unavailable = false;
+    }
+    pub fn loading(&self) -> bool { self.pending != 0 }
+    pub fn syncing(&self) -> bool { self.batch && self.loading() }
+    pub fn refresh(&mut self, i: usize) -> Reply {
+        if self.loading() { self.cancel(); return Reply::RENDER.cancel_job(); }
+        self.pending = 1 << i;
+        self.batch = false;
+        self.unavailable = false;
+        self.changed = false;
+        Reply::RENDER.http(i as u32 + 1)
+    }
+    pub fn sync(&mut self) -> Reply {
+        if self.syncing() {
+            self.cancel();
+            return Reply::RENDER.cancel_on(0).cancel_on(1).cancel_on(2);
+        }
+        self.pending = (1 << COORDINATES.len()) - 1;
+        self.batch = true;
+        self.unavailable = false;
+        self.changed = false;
+        Reply::RENDER.http_on(0, 1).http_on(1, 2).http_on(2, 3)
+    }
+    // Start the second wave independently per lane. Persist all successful
+    // reports with one commit; keep the last good value for every failure.
+    pub fn completed(&mut self, id: u32, input: &mut Reader) -> Option<Reply> {
+        let result = read(input);
+        let i = id - 1;
+        let bit = 1 << i;
+        if self.pending & bit == 0 { return Some(Reply::QUIET); }
+        self.pending &= !bit;
+        if let Some(report) = result {
+            self.saved[i as usize] = Some(report);
+            self.changed = true;
+        } else { self.unavailable = true; }
+        if self.pending == 0 { return if self.changed { None } else { Some(Reply::RENDER) }; }
+        if self.pending & (bit << 3) != 0 { return Some(Reply::QUIET.http_on(i % 3, id + 3)); }
+        Some(Reply::QUIET)
+    }
+}
 
 const COORDINATES: [&str; crate::journal::PLACES.len()] = [
     "46.36&longitude=14.09", "46.41&longitude=11.84", "35.36&longitude=138.73",
