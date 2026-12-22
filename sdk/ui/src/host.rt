@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Wire format private to the SDK and its host. Session bytes are never a snapshot.
-use crate::{Application, Event, Reader, Reply, Screen, Writer};
+use crate::{Application, Event, Reader, Reply, Screen, Task, Writer};
 use crate::gesture::{Capture, Delivery, GesturePhase, Gestures, Sample, Touch};
 use crate::screen::{Bindings, CHANGE, DATE, PRESS, SLIDE, SUBMIT, TOGGLE};
 
@@ -30,7 +30,7 @@ const SCRATCH: usize = 65536;
 const SESSION: usize = 16384;
 const MAX_INPUT: usize = 16384;
 const RESET_DRAFTS: u32 = 0xffff_ffff;
-const ATTACH_STORE: u64 = 1 << 8;
+const ATTACH: u64 = 1 << 8;
 const ATTACHED: u32 = 1 << 27;
 
 struct Session<A: Application> {
@@ -39,7 +39,7 @@ struct Session<A: Application> {
     viewport: u32,
     gesture: Touch,
     capture: Option<(A::Message, Capture)>,
-    commands: [u32; 4],
+    commands: [u64; 4],
 }
 
 fn load<A: Application>(bytes: &[u8]) -> Option<A> {
@@ -71,23 +71,28 @@ unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapsh
 
 /// The host owns a private zeroed 80 KiB buffer. Serialize calls, never touch the
 /// last 16 KiB and CLOSE before releasing it. The final byte marks a live Session.
+/// WORK instead takes 64 KiB of independent scratch. WORK | ATTACH additionally
+/// borrows an aligned atomic u32 cancellation flag immediately after scratch.
 pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, value: u32) -> u64 {
-    let attach = op & ATTACH_STORE != 0;
-    let op = op & !ATTACH_STORE;
+    let attach = op & ATTACH != 0;
+    let op = op & !ATTACH;
     let strict = op == RESTORE;
     let op = if strict { OPEN } else { op };
     if op == CONFIG {
         return A::persistent() as u64 | ((A::scene_only() as u64) << 1)
             | (((A::scene_only() && A::scene_worker()) as u64) << 2);
     }
-    // The worker has exactly 64 KiB and no Session. Do not even compute
-    // the model pointer until after this branch.
+    // Do not form a Session pointer or access a trailer on plain WORK.
     if op == WORK {
         if value as usize > PAYLOAD { return 0; }
+        let cancel = if attach {
+            Some(unsafe { &*(buffer.add(SCRATCH) as *const core::sync::atomic::AtomicU32) })
+        } else { None };
+        let task = Task { id: token, cancel };
         let (request, result) = unsafe { core::slice::from_raw_parts_mut(buffer, SCRATCH) }.split_at_mut(PAYLOAD);
         let mut input = Reader { rest: &request[..value as usize] };
         let mut out = Writer::new(result);
-        A::work(token, &mut input, &mut out);
+        A::task(&task, &mut input, &mut out);
         return if out.failed || !input.rest.is_empty() { 0 } else { out.used as u64 + 1 };
     }
     if core::mem::size_of::<Session<A>>() >= SESSION { return 0; }
@@ -113,7 +118,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     }
     if *live == 0 { return 0; }
     let session = unsafe { &mut *ptr };
-    if op == COMMAND { return session.commands.get(token as usize).copied().unwrap_or(0) as u64; }
+    if op == COMMAND { return session.commands.get(token as usize).copied().unwrap_or(0); }
     if op == REQUEST {
         let mut out = Writer::new(&mut bytes[..PAYLOAD]);
         session.app.request(token, &mut out);

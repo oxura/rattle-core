@@ -203,11 +203,35 @@ Enable only the booleans you use in `rattle.toml`: `camera`, `gallery`, `locatio
 
 Use `Reply::RENDER.device(id)` and one [device request](../sdk/ui/src/device.rt) in `request`. Handle `device::response` in `completed`, including cancellation, denial, unavailable services and disabled features. Request location or notification permission from a user action first, then chain the corresponding operation after `Granted`. Approximate location is a valid result. Device requests have their own replaceable lane. They cannot undo a notification, external intent or system dialog already sent.
 
+### Designing a scene
+
+Start with `rattle new poster --template studio`. [The live example](../examples/studio.rt) combines layout, editable state and a procedural illustration without bitmaps or a platform view per shape. Scene elements borrow their children; the layout pass emits flat records immediately.
+
+```rust
+use ui::controls::solid;
+use ui::scene::{Align::*, Element::*, Layer, Weight::*};
+
+let artwork = [
+    Layer(0, 0, 200, 120, Surface(solid(0xff142636, 0), &Space)),
+    Layer(72, 16, 56, 56, Surface(solid(0xffffd787, 80), &Space)),
+    Layer(0, 78, 200, 36, Type(18, Bold, Center, 0xffffffff, "Daybreak")),
+];
+ui.measured_panel(1, &Pin(420, 0, Center, Start, &Canvas(200, 120, &artwork)));
+```
+
+- `Canvas(width, height, layers)` maps design coordinates to the local box. `Layer(x, y, width, height, element)` accepts nested scene elements. Back-to-front order determines overlap. Edges clamp to the box; shadows can extend beyond it. Measured canvases preserve aspect ratio; explicit sizes stretch the artwork.
+- `Pin(width, height, horizontal, vertical, child)` aligns a bounded child; zero stretches that axis. `Adaptive(breakpoint, compact, wide)` switches on **local width** in dp. Use `ui.scaled` for breakpoints driven by text size.
+- `Type(sp, weight, align, argb, text)` uses system font scaling, clamps to 8–72 sp and supports `Regular`, `Medium` and `Bold`. Use measured rows for large fonts. Single lines ellipsize; canvas coordinates do not resize to fit text.
+- For continuous sliders, keep more precision in state than in the label. [Level](../ports/android/bench/level.rt) and Print studio use `max = 10000` and display `(value + 50) / 100` percent. A slider with only 100 steps intentionally ignores movement within a step. The Compose reference likewise rounds the label rather than each gesture delta.
+- Put interactive content in a `scene_action`, `tile`, `grid` or control, not a passive layer. Give each action a stable key and at least 48 dp. NativeActivity does not expose an Android accessibility node tree. Validate keyboard, screen reader and large-text requirements before choosing this host.
+
 ### Background jobs
 
 [Parcel search](../ports/android/bench/dispatch.rt) builds and filters 50,000 labels off the Activity's input thread. `Reply::RENDER.run(id)` requests a job (nonzero 24-bit ID, incompatible with `clear`). `request` writes a snapshot on the app looper. Static `work` reads it on a dedicated thread without access to the model, writes the result, then `completed` runs on the looper and returns a normal render or quiet reply. Consume the entire input in each callback. Request and result each have a 32 KiB limit; invalid payloads fail the transaction.
 
-NativeActivity creates up to four independent workers on demand. Each has one running job and at most one queued replacement. `run`, `http` and `cancel_job` address lane zero. Use `Reply::RENDER.run_on(0, 1).http_on(1, 2)` for parallel work and `cancel_on(1)` to cancel one lane. Submit at most four distinct lanes per reply, using different IDs for results you need to distinguish. A newer request on the same lane or a page change invalidates older results, **not** arbitrary Rattle computation. Page changes do not cancel database writes. Keep jobs bounded: teardown joins compute workers. This is not an Android background service or a durable queue.
+NativeActivity creates up to four independent workers on demand. `run`, `http` and `cancel_job` address lane zero. Use `Reply::RENDER.run_on(0, 1).http_on(1, 2)` for parallel work and `cancel_on(1)` to cancel one lane. Use `run_in(group, lane, id)` and `http_in(group, lane, id)` to bind work to a nonzero group; `cancel_group(group)` invalidates that group across lanes. A reply has room for four commands. Use distinct job IDs when results need to be distinguished.
+
+A newer request on the same lane or a page change invalidates older results. Override `Application::task` instead of `work` for long computations: poll `task.cancelled()` between chunks and return immediately if set. This is cooperative, not preemptive. Teardown joins workers and hot reload will not unload an active model. Cancellation cannot undo database writes or effects at a remote server. These jobs are neither a durable queue nor an Android background service.
 
 Set `internet = true` in `rattle.toml` to request Android's INTERNET permission. Use `Reply::RENDER.http(id)` and serialize one `ui::http::get`, `post` or `download` in `request`. Read `http::response` in `completed` and inspect the status before parsing the body. `Reply::RENDER.cancel_job()` invalidates pending results, not side effects at the server. A newer job replaces the old one. HTTPS uses Android's trust store. There are no automatic redirects. Add `cleartext = true` only for development against an HTTP endpoint.
 
@@ -423,6 +447,16 @@ The runner rotates launch order, force-stops only these apps, checks slider and 
 The `rattle_abis` field reports the installed ABI selected by Android. The runner rejects mixed Rattle architectures. An x86-64 emulator can advertise an ARM bridge even when running a native x86-64 APK. Use `--abi x86_64 --llvm "$translator"` for **all** Rattle apps in that comparison. This avoids instruction translation, not virtualization or host GPU forwarding. Repeat on hardware before drawing conclusions about device performance.
 
 For hardware runs, use a dedicated, unlocked ARM64 test phone with USB debugging, a fixed refresh rate and the same installed packages and `pulse.jar`. Run `python3 ports/android/bench/measure.py "$ANDROID_SERIAL" --native --require-arm64 --runs 5`. The runner reports device properties, rejects detected emulators, non-ARM64 ABIs and native bridges, and requires a unique SurfaceFlinger buffer stream with presentation timestamps. These checks are not hardware attestation. Some Android builds restrict shell input injection or do not expose layer timings. Do not compare runs across different devices or refresh rates.
+
+#### Sustained input
+
+Rebuild `pulse.jar` after changing the input driver. To compare only the installed native Level app and the Kotlin Compose reference on a physical phone:
+
+```sh
+python3 ports/android/bench/measure.py "$ANDROID_SERIAL" --duel --require-arm64 --sustain 61 --runs 3
+```
+
+Each trial includes an odd number of one-second slider passes (1–599). The driver requests 120 moves per second. Actual duration, presented frames, p95 presentation interval and gaps over 1.5 refresh periods are recorded separately. A gap is not necessarily a missed deadline: repeated input can produce the same integer value. The runner rejects changes in refresh period and detected history overflows. Battery temperature is **not** CPU temperature. Thermal severity and temperature are null on emulators or when unavailable. Use `--power` in a separate run; neither elapsed time nor frame count measures energy.
 
 #### Measure device energy
 

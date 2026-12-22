@@ -8,7 +8,7 @@ mod elf;
 pub use cache::MAX_CACHE_BYTES;
 use crate::arm64::*;
 use crate::buf::{Fixup, FixupKind, KIND_FOREIGN_ADAPTER, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
-use crate::data::{Interner, encode_static};
+use crate::data::{EncodedData, Interner, encode_static};
 use crate::emit;
 use base::ItemId;
 use codegen::Unit;
@@ -101,6 +101,12 @@ fn append<I: Iterator<Item = u32> + Drop>(out: &mut String, words: I, fixups: &[
         return Err(String::from("scalar: unresolved branch"));
     }
     Ok(())
+}
+
+// A pointer relocation initially looks like eight zero bytes. It must
+// stay file-backed so LLD can install its addend and dynamic relocation.
+fn zero_fill(data: &EncodedData) -> bool {
+    data.writable && data.relocs.is_empty() && crate::is_all_zero(&data.bytes)
 }
 
 fn word(ty: Ty) -> bool {
@@ -310,7 +316,7 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
     while let Some(key) = interner.worklist.get(index).copied() {
         index = index.wrapping_add(1);
         if let Output::Object(file) = &mut out && key.kind != KIND_STATIC && key.kind != KIND_FUNCTION {
-            file.label(key, None);
+            file.label(key);
         }
         if key.kind == KIND_SYSCALL {
             let Some(call) = interner.syscalls.get(key.id as usize) else {
@@ -363,7 +369,10 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
                 continue;
             }
             let Output::Assembly(out) = &mut out else { unreachable!() };
-            let section = if data.writable {
+            let bss = zero_fill(&data);
+            let section = if bss {
+                ".bss"
+            } else if data.writable {
                 ".data"
             } else if data.relocs.is_empty() {
                 ".rodata"
@@ -372,6 +381,11 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
             };
             write!(out, ".pushsection {section}\n.balign {}\n.Ld{}:\n", data.align, key.id)
                 .map_err(|_| String::from("scalar: cannot write data label"))?;
+            if bss {
+                writeln!(out, ".zero {}\n.popsection", data.bytes.len())
+                    .map_err(|_| String::from("scalar: cannot write zero-fill"))?;
+                continue;
+            }
             cursor = 0;
             for r in data.relocs {
                 let at = r.offset as usize;
@@ -405,7 +419,7 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
         let Some(&packed) = functions.get(&callee.id.to_bits()) else {
             return Err(String::from("scalar: missing function body"));
         };
-        if let Output::Object(file) = &mut out { file.label(key, Some(packed)); }
+        if let Output::Object(file) = &mut out { file.label(key); }
         if let Output::Assembly(text) = &mut out {
             writeln!(text, ".Lfn{}:", key.id).map_err(|_| String::from("scalar: cannot write label"))?;
         }

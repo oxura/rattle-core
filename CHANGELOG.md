@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Prepare the [Android SDK release candidate](docs/installation.md#move-the-android-sdk-to-another-machine) with an offline installer, `rattle doctor`, `check` and `lsp`. Ship the combined ARM64 frontend, checked UI library and optional callback DEX instead of a second bootstrap compiler.
+- Design [responsive scenes](docs/platforms.md#designing-a-scene) with custom type, anchored elements and layered canvases. Try `rattle new poster --template studio`.
+- Group background tasks and cancel computation cooperatively. Reuse resident textures and batch compatible draws. Compare [sustained input](docs/platforms.md#sustained-input) with Kotlin Compose.
+
 - Page large trip journals in [Atlas](docs/platforms.md#atlas-a-multi-file-trip-planner), update forecasts concurrently and use [opt-in Android system requests](docs/platforms.md#android-system-requests). The first paged open migrates local SQLite storage to schema 3; older versions cannot read it.
 - Ship checked UI library inputs with the Android SDK and reuse immutable hot reload modules on translated ARM64 emulators. Rebuild the ARM64 tools before packaging.
 

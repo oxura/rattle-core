@@ -23,7 +23,8 @@ OUT = ROOT / 'build'
 ARM_ENGINE = OUT / 'rattle-lsp-aarch64'
 ARM_PACKAGE = ARM_ENGINE.is_file() and not (ROOT / 'src/main.rt').is_file()
 ENGINE = ARM_ENGINE if ARM_PACKAGE else OUT / 'rattle-lsp'
-INTERFACES = OUT / 'interfaces'
+ANDROID_PACKAGE = (ROOT.parent / 'ports/android/VERSION').is_file() and not (ROOT / 'src/main.rt').is_file()
+INTERFACES = ROOT.parent / 'sdk/android' if ANDROID_PACKAGE else OUT / 'interfaces'
 LIBS = 'core,os,access,heap,global,alloc,std'
 SANDBOX = ['bwrap', '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
            '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp']
@@ -318,6 +319,19 @@ def _plain(workspace):
     return units
 
 
+def android_ui_digest():
+    # One identity for the editor and the Android compiler. The kit contains
+    # the combined frontend, not another copy of the bootstrap compiler.
+    repo = ROOT.parent
+    dest = repo / 'sdk/android'
+    inputs = [repo / 'ports/android/apk.py', repo / 'ports/arm64/build.py', repo / 'build/arm64/arm64-link',
+              repo / UI.package / 'BUILD.bazel', *sorted((SDK / 'lib').glob('*.rt[ic]')),
+              *sorted((repo / UI.package).rglob('*.rt'))]
+    for label in crates(repo, [UI]):
+        inputs.extend(dest / (label.name + ext) for ext in ('.rti', '.rtc', '.rtb'))
+    return _digest(inputs).hex()
+
+
 def _mount_interfaces(box, deps):
     interfaces = []
     for dep in deps:
@@ -339,13 +353,17 @@ def _android(workspace, box):
     # Only trusted SDK sources participate in interface generation. Serialize
     # cold starts so another launcher cannot consume a half-published pair.
     repo = ROOT.parent
-    compiler = SANDBOX + ['--ro-bind', SDK, '/sdk', '--ro-bind', repo / 'sdk', '/src/sdk']
-    lock = os.open(OUT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        _interfaces(compiler, crates(repo, [UI]), repo)
-    finally:
-        os.close(lock)
+    if ANDROID_PACKAGE:
+        if (INTERFACES / 'ui.sha256').read_text().strip() != android_ui_digest():
+            raise ValueError('Android SDK interfaces have changed; reinstall the SDK or rebuild from source')
+    else:
+        compiler = SANDBOX + ['--ro-bind', SDK, '/sdk', '--ro-bind', repo / 'sdk', '/src/sdk']
+        lock = os.open(OUT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _interfaces(compiler, crates(repo, [UI]), repo)
+        finally:
+            os.close(lock)
     app = dict(name='app', root='main.rt', package='', binary=False, deps=[], std=True,
                interfaces=_mount_interfaces(box, [UI]),
                proof_unsupported='Android UI interfaces are not available to proof stages')
@@ -364,7 +382,8 @@ def _project(workspace, targets, box):
     if not targets and not (workspace / 'BUILD.bazel').is_file():
         # Standalone language-server releases have no compiler or Android SDK.
         if ((workspace / 'rattle.toml').is_file() and (workspace / 'main.rt').is_file()
-                and (SDK / 'bin/rattle').is_file() and (ROOT.parent / UI.package / 'BUILD.bazel').is_file()):
+                and (ROOT.parent / UI.package / 'BUILD.bazel').is_file()
+                and (ANDROID_PACKAGE or (SDK / 'bin/rattle').is_file())):
             return _android(workspace, box)
         return workspace, _plain(workspace), {}, True
 

@@ -57,18 +57,25 @@ The server links compiler crates from `language/rattle/`. The default setup down
 
 ## Create an Android app
 
-The experimental `rattle` command runs from this checkout, not the language server archive. Use the Linux x86-64 source setup above and [install the Android SDK, NDK and JDK](platforms.md#android-apps-experimental). For a connected ARM64 phone, enable USB debugging and authorize the host. From the repository root:
+Use the [Android kit](#move-the-android-sdk-to-another-machine) or the Linux x86-64 source checkout above. The standalone language server archive does not include `rattle`. For a physical ARM64 phone, enable USB debugging and authorize the host. From the repository root (skip the first two lines for an installed kit):
 
 ```sh
 ./ports/arm64/setup.sh
-export PATH="$PWD:${ANDROID_HOME:-$HOME/Android/Sdk}/platform-tools:$PATH"
+export PATH="$PWD:$PATH"
+rattle doctor
 cd "$HOME"
 rattle new my-app
 cd my-app
+rattle check
+rattle build apk
 rattle run android
 ```
 
 `new` creates a directory, never overwriting an existing one. `main.rt` is the root of the `app` library with `core`, `std` and `ui`. Use the [lower-level APK builder](platforms.md#android-apps-experimental) for multi-crate targets, C extensions or the mixed widget host.
+
+Use `rattle new poster --template studio` for the [print studio](../examples/studio.rt). `rattle check` reports compiler diagnostics as JSON and exits nonzero on errors; `rattle lsp` starts the editor server on stdio in the current project. Neither requires Google's SDK. Host tools and UI interfaces must belong to the same kit.
+
+For APKs, install a JDK (17+) and the [Android command-line tools](https://developer.android.com/tools/sdkmanager). Set `ANDROID_HOME` if the SDK is not in `$HOME/Android/Sdk`. `rattle doctor --install-android` asks `sdkmanager` to install only missing packages: platform-tools, platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Review Google's licenses when prompted. These downloads are separate from Rattle and can take several GiB. Plain `doctor` checks the host without downloading anything.
 
 To split the [reading log](../examples/reading.rt) into modules, replace `const GOAL: u32 = 30;` in `main.rt` with `mod goals;` and `use goals::limits::GOAL;`. Add `pub mod limits;` to `goals.rt` and `pub const GOAL: u32 = 30;` to `goals/limits.rt`. Changes to the nested constant now reach the app without touching `main.rt`.
 
@@ -105,7 +112,7 @@ Run `rattle build apk --watch` for a signed debug APK after each save, or `rattl
 
 `--watch` replaces the APK and starts a new process when installing. Only state your app persists survives. A foreground JDK 17+ helper uses Android Build Tools' `apksig` to sign and verify debug APKs with APK Signature Scheme v2 and v3 (no legacy v1 JAR signature). It reads the local debug key, never the release key. It runs on the build machine, not in the app. The portable SDK prepares hash-checked Python bytecode for its own build tools alongside the signer setup. Release signing still uses `apksigner` directly.
 
-`run android` and `build apk` always type-check the application. SDK crates reuse checked interfaces, layouts and bodies when their sources, dependency interfaces and compiler match. In debug builds the model and the renderer are separate objects in the same library. Editing a label does not regenerate the host. The builder caches Clang objects by preprocessed input and reuses unchanged GLES or Vulkan resources. Each APK still includes the current images and each signed build verifies its signature and alignment.
+`run android` and `build apk` always type-check the application. SDK crates reuse checked interfaces, layouts and bodies when their sources, dependency interfaces and compiler match. In debug builds the model and renderer are separate objects in the same library. The builder caches Clang objects by preprocessed input and reuses unchanged GLES or Vulkan resources. A one-shot debug build can reuse the last verified signed APK when the full unsigned ZIP, key, signer and tool identities match and the cached bytes pass their digest check. It never takes a signature from the project directory. Alignment is checked on every build. Use `--no-cache` to force a fresh signature; release signatures are never reused.
 
 Use `--no-cache` to bypass the mutable native object cache. The portable SDK includes the app-independent ARM64 debug renderer for GLES and Vulkan and the UI library's checked interfaces, layouts and bodies. A mismatch in checksums, compilers or Rattle inputs forces recompilation from source. Source checkouts build these components locally. The SDK's private `build/android/objects/` directory contains compiled code from the last build of each configuration. Remove it between builds to clear the cache. The packaged debug signer also shares HotSpot class metadata between invocations (`signer.jsa` and `signer.key` in `build/android/`), not application objects. Keep the SDK user-writable and private: the checksums detect accidental corruption, not tampering by someone with write access to your tools.
 
@@ -131,7 +138,7 @@ Release, `--native-text` and [LLVM](platforms.md#optional-android-llvm-experimen
 
 ### Move the Android SDK to another machine
 
-After the [source setup](#build-from-source) and `./ports/arm64/setup.sh`, run the following in a trusted checkout with JDK 17+ and Android Build Tools 36.0.0 installed. Packaging compiles the host-side debug signer once so the first project build does not have to run `javac`. It does not fetch dependencies or rebuild the compiler. It uses the local bootstrap notices or the pinned SDK archive already downloaded by setup.
+After the [source setup](#build-from-source) and `./ports/arm64/setup.sh`, run the following in a trusted checkout with JDK 17+, Android platform 36 and Build Tools 36.0.0 installed. Packaging builds the signing helper and optional Android system callback DEX once. It uses the local bootstrap notices or the pinned SDK archive already downloaded by setup. It never includes a keystore or user project.
 
 ```sh
 ./ports/android/package.sh
@@ -139,19 +146,19 @@ cd build/android/package
 sha256sum -c SHA256SUMS
 ```
 
-Transfer the archive to a compatible Linux x86-64 host. Verify its SHA-256 against a trusted copy before extraction. From the directory containing just that SDK archive:
+Transfer the archive, `install-android.sh` and `SHA256SUMS` to a compatible Linux x86-64 host. Authenticate the installer and checksums through a trusted channel before running them. From the directory containing the matching files:
 
 ```sh
-mkdir -p "$HOME/.local/opt/rattle"
-tar --strip-components=1 -xzf rattle-android-sdk-*-linux-x86_64.tar.gz -C "$HOME/.local/opt/rattle"
-export PATH="$HOME/.local/opt/rattle:$PATH"
-rattle new my-app
-cd my-app
-"$HOME/.local/opt/rattle/lsp/dev.py" diagnostics --workspace .
-rattle build apk --release
+sha256sum -c SHA256SUMS
+bash install-android.sh rattle-android-sdk-0.2.0-rc.1-linux-x86_64.tar.gz
+export PATH="$HOME/.local/bin:$PATH"
+rattle --version
+rattle doctor
 ```
 
-Use an empty installation directory. The kit contains the Rattle compiler, ARM64 cross-linker, UI library, native host, starter and language server. It does not contain Android Studio, Google's SDK/NDK, a JDK, signing keys, optional native text libraries, the x86-64 LLVM translator or proof inputs. Install the [host prerequisites](platforms.md#android-apps-experimental), including Python 3.11+ and bubblewrap, separately. This is a local experimental distribution, not a published release.
+The installer checks the archive against its embedded digest, type-checks a starter without Android tools, then selects the kit via `~/.local/lib/rattle/current`. Set `RATTLE_PREFIX` to an absolute prefix to install elsewhere. A repeat install preserves the same kit's key and caches. New versions use a separate directory and debug identity. Android will not update an APK signed with a different key; back up app data before uninstalling. To remove the kit, remove the managed `bin/rattle` link and its `lib/rattle` directory only after preserving any needed keys. The installer never modifies shell profiles, `rattle-lsp` or an unrelated command.
+
+The candidate includes the combined Rattle frontend and ARM64 cross-linker, UI sources and checked library, Android host, two templates and the semantic server. It does not bundle Android Studio, Google's SDK/NDK, a JDK, signing keys, the optional native text libraries, the x86-64 LLVM translator or proof inputs. For installation and `check`, use the [base host prerequisites](#install-a-release) plus `flock` and `find`. This is a local candidate, not a published release. Maintainers can run `ports/android/tests/release.sh` after packaging to exercise a clean install, signed builds and failure paths.
 
 ## Build the SDK locally
 

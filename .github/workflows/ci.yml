@@ -70,6 +70,17 @@ jobs:
           "$server" --version
           python3 lsp/tests/stdio.py "$server"
           python3 examples/warehouse/demo.py --server "$server"
+      - name: Build and verify the Android kit
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          ./ports/arm64/setup.sh
+          ./rattle doctor --install-android
+          ./ports/android/package.sh
+          cp build/android/package/SHA256SUMS "$RUNNER_TEMP/android.sha256"
+          ./ports/android/package.sh
+          cmp "$RUNNER_TEMP/android.sha256" build/android/package/SHA256SUMS
+          ./ports/android/tests/release.sh
       - name: Rebuild the standard library from the checkout
         run: |
           sdk="$PWD/lsp/.toolchain/rattle"

@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The native probe synchronizes with running work, never a wall-clock delay.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Task, Writer};
+use ui::controls::Button;
+
+unsafe extern "C" {
+    fn job_checkpoint(id: u32, cancelled: u32);
+}
+
+const SEARCH: u32 = 0xffff_0042;
+const PREFETCH: u32 = 0x0001_0042;
+
+pub struct App { step: u32, last: u32 }
+
+impl Application for App {
+    type Message = u32;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn init() -> Self { Self { step: 0, last: 0 } }
+    fn view(&self, ui: &mut Screen<u32>) {
+        let theme = ui.theme();
+        ui.themed_page(1, theme);
+        ui.action_button(1, 1, theme, Button::Primary, "Run");
+    }
+    fn update(&mut self, event: Event<u32>) -> Reply {
+        if !matches!(event, Event::Press(1)) { return Reply::QUIET; }
+        self.step += 1;
+        match self.step {
+            1 => Reply::QUIET.run_in(SEARCH, 0, 1).run_in(SEARCH, 1, 2)
+                .run_in(PREFETCH, 2, 3).http_in(SEARCH, 3, 4),
+            2 => Reply::QUIET.run_in(PREFETCH, 0, 1).cancel_group(SEARCH)
+                .run_in(SEARCH, 1, 5).device(6),
+            3 => Reply::QUIET.run_in(SEARCH, 0, 7).run_on(2, 8).device(9).database(10),
+            4 => Reply::QUIET.cancel_on(2).cancel_group(PREFETCH),
+            5 => Reply::QUIET.run_in(SEARCH, 0, 13).run_on(1, 14),
+            _ => Reply::QUIET,
+        }
+    }
+    fn request(&self, id: u32, out: &mut Writer) {
+        out.word(self.step);
+        out.word(id);
+    }
+    fn task(task: &Task, input: &mut Reader, out: &mut Writer) {
+        let id = task.id();
+        let step = input.word().unwrap();
+        if step == 1 && id <= 2 || matches!(id, 7 | 8 | 13 | 14) {
+            unsafe { job_checkpoint(id, 0); }
+            while !task.cancelled() {}
+            unsafe { job_checkpoint(id, 1); }
+            // Both the partial output and unread input must be discarded.
+            out.byte(0xff);
+            return;
+        }
+        if !task.cancelled() && input.word() == Some(id) { out.word(step * 100 + id); }
+    }
+    fn completed(&mut self, id: u32, input: &mut Reader) -> Reply {
+        self.last = if matches!(id, 4 | 6 | 9..=12) { id * 100 + input.byte().unwrap() as u32 }
+            else { input.word().unwrap() };
+        Reply::QUIET
+    }
+    fn save(&self, out: &mut Writer) { out.word(self.step); out.word(self.last); }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        Some(Self { step: input.word()?, last: input.word()? })
+    }
+}

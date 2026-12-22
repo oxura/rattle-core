@@ -23,6 +23,8 @@ done
 python3 examples/warehouse/demo.py
 ```
 
+For Android changes, [prepare the host](docs/installation.md#create-an-android-app) and rebuild `./ports/arm64/setup.sh` after changing the emitter. Run `./ports/android/tests/cli.py`, then `./ports/android/package.sh` and `./ports/android/tests/release.sh` for distribution changes. The worker, rendering and SQLite probes in `ports/android/tests/` use `qemu-aarch64-static`. Label [device measurements](docs/platforms.md#compare-android-runtimes) by ABI, native bridge, renderer and refresh period. Never use a personal device for tests that clear data or uninstall packages.
+
 For changes to verification, edit plans or proof inputs, also run:
 
 ```sh

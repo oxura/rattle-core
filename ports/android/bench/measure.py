@@ -10,6 +10,7 @@ import statistics
 import struct
 import subprocess
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 
 
@@ -174,6 +175,59 @@ data_sources { config { name: "android.power" android_power_config {
                 status='measured' if rails else 'unavailable', device_rails=rails)
 
 
+def thermal():
+    # The battery sensor is not a CPU or chassis temperature. The framework
+    # status is a severity level; it may be missing on a vendor build.
+    status = re.search(r'Thermal Status:\s*(\d+)', shell('dumpsys thermalservice'))
+    temp = re.search(r'^\s*temperature:\s*(-?\d+)', shell('dumpsys battery'), re.M)
+    return {'thermal_status': int(status[1]) if status else None,
+            'battery_c': int(temp[1]) / 10 if temp else None}
+
+
+def sustain(component, layer, period, down, move_to, y):
+    before = thermal() if not emulated else None
+    command = f'CLASSPATH=/data/local/tmp/pulse.jar app_process /system/bin Pulse {down} {move_to} {y} sustain {args.sustain}'
+    shell('dumpsys SurfaceFlinger --latency-clear')
+    frames = set()
+    # Read the bounded presentation history during the gesture. Require an
+    # overlap between full buffers instead of silently undercounting frames.
+    with subprocess.Popen(['adb', '-s', args.serial, 'shell', command], stdout=subprocess.PIPE, text=True) as proc:
+        try:
+            deadline = time.monotonic() + args.sustain * 2 + 10
+            while True:
+                try:
+                    proc.wait(timeout=0.4)
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() > deadline:
+                        raise RuntimeError('sustained input timed out')
+                refresh, latest = timings(layer)
+                if refresh != period:
+                    raise RuntimeError('refresh rate changed during sustained input')
+                if len(latest) >= 126 and frames.isdisjoint(latest):
+                    raise RuntimeError('presentation history overflow; cannot compare runs')
+                frames.update(latest)
+                if proc.returncode is not None:
+                    break
+            if proc.returncode:
+                raise RuntimeError('sustained input failed; rebuild pulse.jar')
+            start, end, moves = map(int, proc.stdout.read().split())
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+    after = thermal() if not emulated else None
+    if component == NATIVE:
+        slider(high=True)
+    elif not any(re.fullmatch(r'7\d%', node) for node in controls()):
+        raise RuntimeError('sustained input did not reach the requested position')
+    times = sorted(t for t in frames if start <= t <= end)
+    if moves != args.sustain * 120 or end <= start or len(times) < 3:
+        raise RuntimeError('incomplete input or presentation history')
+    intervals = [b - a for a, b in zip(times, times[1:])]
+    return dict(duration_ms=round((end - start) / 1e6, 2), moves=moves, frames=len(times),
+                period_ns=period, interval_p95_ms=round(statistics.quantiles(intervals, n=20, method='inclusive')[18] / 1e6, 2),
+                gaps_over_1_5_periods=sum(gap * 2 > period * 3 for gap in intervals), before=before, after=after)
+
+
 def measure(component):
     pkg = component.split('/')[0]
     out = shell(f'am force-stop {pkg}; cat /proc/uptime; am start -W -n {component}')
@@ -249,6 +303,8 @@ def measure(component):
         raise RuntimeError(f'{pkg}: no comparable Reset presentation')
     if args.power:
         print(json.dumps({'activity': component, 'power': sweep(component, down, move_to, y)}), flush=True)
+    if args.sustain:
+        print(json.dumps({'activity': component, 'sustained': sustain(component, layer, period, down, move_to, y)}), flush=True)
     return dict(period_ns=period, activity_ms=int(re.search(r'TotalTime: (\d+)', out)[1]),
                 first_surface_ms=round(initial[0] / 1e6 - start * 1000), pss_kib=pss,
                 move_present_ms=round((frames[0] - move) / 1e6, 2),
@@ -260,6 +316,8 @@ if __name__ == '__main__':
     parser.add_argument('serial')
     parser.add_argument('--runs', type=int, default=5)
     parser.add_argument('--native', action='store_true', help='include NativeActivity in the Level comparison')
+    parser.add_argument('--duel', action='store_true', help='compare just native Rattle and Kotlin Compose Level')
+    parser.add_argument('--sustain', type=int, metavar='SECONDS', help='odd count of 1-second passes, 1..599')
     parser.add_argument('--require-arm64', action='store_true', help='reject emulators, translated and non-arm64 hosts')
     parser.add_argument('--power', metavar='TRACE_PROCESSOR', help='record device power rails for a separate Level sweep')
     parser.add_argument('--catalog', action='store_true', help='filter 50,000 labels and scroll the results')
@@ -267,6 +325,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.runs < 1:
         parser.error('--runs must be positive')
+    if args.sustain is not None and (args.sustain not in range(1, 600, 2) or args.catalog or args.index or args.power):
+        parser.error('--sustain requires an odd number of seconds from 1 to 599, Level only, separately from --power')
     if args.power and (args.catalog or args.index):
         parser.error('--power is only available for Level')
     apps = CATALOGS[:1] if args.index else CATALOGS if args.catalog else APPS
@@ -274,6 +334,10 @@ if __name__ == '__main__':
         if args.catalog or args.index:
             parser.error('--native is only available for Level')
         apps = (*APPS, NATIVE)
+    if args.duel:
+        if args.native or args.catalog or args.index:
+            parser.error('--duel selects two Level apps; do not combine with --native, --catalog or --index')
+        apps = (NATIVE, APPS[-1])
     props = ('ro.product.model', 'ro.build.version.sdk', 'ro.product.cpu.abi',
              'ro.kernel.qemu', 'ro.boot.qemu', 'ro.dalvik.vm.native.bridge')
     device = {key: shell(f'getprop {key}').strip() for key in props}

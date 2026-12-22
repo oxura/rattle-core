@@ -54,7 +54,9 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
                 raise ValueError('install qemu-aarch64-static for --hosted on a non-ARM64 host')
             box.extend(['--ro-bind', qemu, '/qemu'])
             emulator = ['/qemu', '-cpu', 'cortex-a53']
-    box.extend(['--ro-bind', frontend, '/front', '--ro-bind', linker, '/link', *emulator])
+    if not combined:
+        box.extend(['--ro-bind', frontend, '/front'])
+    box.extend(['--ro-bind', linker, '/link', *emulator])
     libs = [dev.CORE]
     if any(dep in dev.SDK_LIBS and dep != dev.CORE for _, _, deps in units for dep in deps):
         libs = list(dev.SDK_LIBS)

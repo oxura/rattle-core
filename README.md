@@ -4,11 +4,32 @@
 [![Rattle revision](https://img.shields.io/badge/Rattle-3237c14-187b75)](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56)
 [![License](https://img.shields.io/badge/license-Apache--2.0-555)](LICENSE)
 
-A language server and semantic toolkit for Rattle, written in Rattle. Compiler-backed code intelligence, structural editing, and formal verification for developers and AI agents.
+Write a native Android app in Rattle, check it with the same compiler frontend your editor uses, and build an ARM64 APK without a Gradle project. This repository includes the [language](language/rattle/), [UI library](sdk/ui/), Android cross-compiler and a language server written in Rattle.
 
 Use [LSP](docs/lsp.md) for completion, navigation and diagnostics as you type. Use [JSON or MCP](docs/agents.md) to trace a dependency, preview alternatives and request a checked edit plan. **The client decides whether to apply it.**
 
-## Quick start
+## Android · release candidate
+
+<img src="docs/studio.png" width="420" alt="Print studio running on Android in light and dark modes, showing two live palette and eclipse settings">
+
+The Android kit is **experimental**. Build the [candidate](docs/installation.md#move-the-android-sdk-to-another-machine) from source or use a trusted copy of the two matching release files. It is separate from the published language server below.
+
+```sh
+bash install-android.sh rattle-android-sdk-0.2.0-rc.1-linux-x86_64.tar.gz
+export PATH="$HOME/.local/bin:$PATH"
+rattle doctor --install-android
+rattle new poster --template studio
+cd poster
+rattle check
+rattle build apk
+rattle run android --hot
+```
+
+Edit the [print studio](examples/studio.rt) while it runs: change the sky, move the eclipse and switch palettes. Try [Atlas](examples/atlas/) for a multi-file app with SQLite and device integration. [UI composition](docs/platforms.md#designing-a-scene) · [Signing and hot reload](docs/installation.md#create-an-android-app) · [Platform limits](docs/platforms.md#android-apps-experimental).
+
+Build host: Linux x86-64 with AVX2, Python 3.11+, bubblewrap and JDK 17+. `doctor` can install missing Google packages through `sdkmanager`. Only `run` needs an authorized ARM64 device (Android 8+). No device or Android tools are needed for `check` or `rattle lsp`.
+
+## Language server · v0.1.0
 
 **Linux x86-64 with AVX2**, Python 3.11+, curl, Bash and bubblewrap with working user namespaces. The [installer](docs/installation.md) checks the archive and runs a compiler probe. No compiler download or proof cache is needed for everyday analysis.
 

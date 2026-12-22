@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // One running request and one replaceable pending request per active lane.
-// Database operations are serialized independently of page-scoped work.
+// Database operations and their acknowledgements form a separate FIFO.
 #include "activity.h"
 #include "jobs.h"
 #include "http.h"
@@ -15,12 +15,28 @@
 #endif
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
-enum { WORK = 17 };
+enum { WORK = 17, ATTACH = 1 << 8, DB_BACKLOG = 8 };
+#define CANCEL_JOB (UINT32_C(1) << 28)
+#define CANCEL_GROUP (CANCEL_JOB | (6u << 24))
+
+struct task {
+    _Alignas(16) uint8_t scratch[2 * JOB_CAP];
+    _Atomic uint32_t cancelled;
+};
+_Static_assert(offsetof(struct task, cancelled) == 2 * JOB_CAP, "WORK attachment offset");
+
+struct waiting {
+    struct waiting *next;
+    uint32_t id, size;
+    uint8_t bytes[];
+};
 
 struct jobs {
     pthread_mutex_t lock;
@@ -42,7 +58,10 @@ struct jobs {
     uint64_t generation;
     uint32_t running, pending, size, completed, length;
     uint8_t *queued;
-    _Alignas(16) uint8_t scratch[2 * JOB_CAP];
+    uint32_t group; // only the looper changes membership, on submission
+    struct waiting *first, *last;
+    unsigned backlog;
+    struct task task;
 };
 
 static void dispose(struct jobs *q) {
@@ -69,7 +88,7 @@ static void complete(struct jobs *q, uint32_t n) {
 void jobs_timeout(struct jobs *q) {
     q->http.cancelled = true;
     ++q->generation;
-    q->scratch[JOB_CAP] = HTTP_TIMEOUT;
+    q->task.scratch[JOB_CAP] = HTTP_TIMEOUT;
     complete(q, 1);
 }
 #endif
@@ -77,17 +96,34 @@ void jobs_timeout(struct jobs *q) {
 static void *worker(void *arg) {
     struct jobs *q = arg;
     pthread_mutex_lock(&q->lock);
-    while (!q->stop || (q->pending & DB_JOB)) {
+    uint8_t *scratch = q->task.scratch;
+    while (!q->stop || (q->pending & DB_JOB) || q->first) {
+        // A DB response owns the output half until the looper takes it.
+        // On shutdown there are no more callbacks; drain accepted writes.
+        if (q->first && !q->pending && (!q->completed || q->stop)) {
+            struct waiting *next = q->first;
+            q->first = next->next;
+            if (!q->first) q->last = NULL;
+            --q->backlog;
+            q->pending = next->id;
+            q->size = next->size;
+            memcpy(scratch, next->bytes, next->size);
+            free(next);
+        }
         if (!q->pending) { pthread_cond_wait(&q->work, &q->lock); continue; }
         uint64_t current = q->generation;
         uint32_t id = q->pending, n = q->size;
         q->pending = 0;
         if (q->queued) {
-            memcpy(q->scratch, q->queued, n);
+            memcpy(scratch, q->queued, n);
             free(q->queued);
             q->queued = NULL;
         }
         q->running = id;
+        // Only the worker resets this flag, after the previous invocation
+        // has returned. Even a replacement with the same id is distinct.
+        if (!(id & (DB_JOB | DEVICE_JOB | HTTP_JOB)))
+            atomic_store_explicit(&q->task.cancelled, 0, memory_order_relaxed);
 #ifdef RATTLE_HTTP
         if (id & HTTP_JOB) q->http.cancelled = false;
 #endif
@@ -100,23 +136,23 @@ static void *worker(void *arg) {
         uint32_t length;
         if (id & DB_JOB) {
 #ifdef RATTLE_SQLITE
-            length = database_run(q->vm, q->database, q->scratch, n);
+            length = database_run(q->vm, q->database, scratch, n);
 #else
-            q->scratch[JOB_CAP] = 2;
+            scratch[JOB_CAP] = 2;
             length = 1;
 #endif
         } else if (id & DEVICE_JOB) {
-            q->scratch[JOB_CAP] = 7; // device::Error::Disabled
+            scratch[JOB_CAP] = 7; // device::Error::Disabled
             length = 1;
         } else if (id & HTTP_JOB) {
 #ifdef RATTLE_HTTP
-            length = http_run(&q->http, q->scratch, n);
+            length = http_run(&q->http, scratch, n);
 #else
-            q->scratch[JOB_CAP] = HTTP_DISABLED;
+            scratch[JOB_CAP] = HTTP_DISABLED;
             length = 1;
 #endif
         } else {
-            uint64_t result = entry(q->scratch, WORK, id, n);
+            uint64_t result = entry((uint8_t *)&q->task, WORK | ATTACH, id, n);
             length = result && result <= JOB_CAP + 1 ? (uint32_t)result - 1 : UINT32_MAX;
         }
         pthread_mutex_lock(&q->lock);
@@ -143,7 +179,8 @@ static int deliver(int fd, int events, void *opaque) {
     pthread_mutex_lock(&q->lock);
     uint32_t id = q->completed, n = q->length;
     q->completed = 0;
-    if (id && n <= JOB_CAP) memcpy(h->model, q->scratch + JOB_CAP, n);
+    if (id && n <= JOB_CAP) memcpy(h->model, q->task.scratch + JOB_CAP, n);
+    if (q->first) pthread_cond_signal(&q->work);
     pthread_mutex_unlock(&q->lock);
     if (id) job_result(h, id, n);
     return 1;
@@ -167,12 +204,16 @@ static struct jobs *open_jobs(struct host *h) {
 #else
     if (pthread_cond_init(&q->work, NULL)) goto mutex;
 #endif
-    ALooper *looper = ALooper_forThread();
     q->host = h;
+#ifndef RATTLE_MANUAL_POLL
+    ALooper *looper = ALooper_forThread();
     if (ALooper_addFd(looper, q->ready, ALOOPER_POLL_CALLBACK, ALOOPER_EVENT_INPUT, deliver, q) != 1) goto cond;
+#endif
     if (!pthread_create(&q->thread, NULL, worker, q)) return q;
+#ifndef RATTLE_MANUAL_POLL
     ALooper_removeFd(looper, q->ready);
 cond:
+#endif
     pthread_cond_destroy(&q->work);
 mutex:
     pthread_mutex_destroy(&q->lock);
@@ -183,14 +224,41 @@ failed:
     return NULL;
 }
 
+static void cancel_running(struct jobs *q) {
+#ifdef RATTLE_HTTP
+    if (q->running & HTTP_JOB) q->http.cancelled = true;
+#endif
+    if (q->running && !(q->running & (DB_JOB | DEVICE_JOB | HTTP_JOB)))
+        atomic_store_explicit(&q->task.cancelled, 1, memory_order_release);
+}
+
 // Zero invalidates pending work when the owning page is replaced. A stale
 // eventfd wakeup is harmless: it cannot claim an old result after this lock.
-static uint32_t schedule(struct host *h, unsigned lane, uint32_t id, uint32_t n) {
+static uint32_t schedule(struct host *h, unsigned lane, uint32_t id, uint32_t n, uint32_t group) {
     if (!h->jobs[lane] && !id) return 1;
     if (!h->jobs[lane]) h->jobs[lane] = open_jobs(h);
     struct jobs *q = h->jobs[lane];
     if (!q) return 0;
     pthread_mutex_lock(&q->lock);
+    if ((id & DB_JOB) && (q->pending || q->running || q->completed || q->first)) {
+        // Never apply latest-wins to a transaction or its acknowledgement.
+        struct waiting *next = q->backlog < DB_BACKLOG ? malloc(sizeof *next + n) : NULL;
+        if (!next) {
+            pthread_mutex_unlock(&q->lock);
+            ERROR("Database queue full; wait for completed before submitting another transaction");
+            return 0;
+        }
+        next->next = NULL;
+        next->id = id;
+        next->size = n;
+        memcpy(next->bytes, h->model, n);
+        if (q->last) q->last->next = next;
+        else q->first = next;
+        q->last = next;
+        ++q->backlog;
+        pthread_mutex_unlock(&q->lock);
+        return 1;
+    }
 #ifdef RATTLE_SQLITE
     if ((id & DB_JOB) && !q->database && !q->running && database_open(h)) {
         q->vm = h->app->activity->vm;
@@ -207,8 +275,8 @@ static uint32_t schedule(struct host *h, unsigned lane, uint32_t id, uint32_t n)
         free(q->queued);
         q->queued = NULL;
     }
+    cancel_running(q);
 #ifdef RATTLE_HTTP
-    if (q->running & HTTP_JOB) q->http.cancelled = true;
     // Publish these once, before the first HTTP request. Even a failed
     // path allocation must not race the worker with a later assignment.
     if ((id & HTTP_JOB) && !q->http.vm) {
@@ -218,42 +286,49 @@ static uint32_t schedule(struct host *h, unsigned lane, uint32_t id, uint32_t n)
 #endif
     ++q->generation;
     q->completed = 0;
+    q->group = group;
     q->pending = id;
     q->size = n;
     if (id) {
 #ifdef RATTLE_HOT
         q->entry = (id & (HTTP_JOB | DB_JOB | DEVICE_JOB)) ? NULL : reload_entry(h);
 #endif
-        if (n) memcpy(q->running ? q->queued : q->scratch, h->model, n);
+        if (n) memcpy(q->running ? q->queued : q->task.scratch, h->model, n);
     }
     if (id || (q->running & HTTP_JOB)) pthread_cond_signal(&q->work);
     pthread_mutex_unlock(&q->lock);
     return 1;
 }
 
-uint32_t rattle_schedule(struct host *h, uint32_t command, uint32_t n) {
+uint32_t rattle_schedule(struct host *h, uint64_t command, uint32_t n) {
+    uint32_t group = command >> 32, op = command;
     if (n > JOB_CAP) return 0;
-    if (!command) {
-        for (unsigned i = 0; i < 4; ++i) schedule(h, i, 0, 0);
+    if (!command || (op == CANCEL_GROUP && group)) {
+        // Membership follows the newest submission, not a retiring worker.
+        // Cancelling its old group must not remove an unrelated replacement.
+        for (unsigned i = 0; i < 4; ++i)
+            if (h->jobs[i] && (!group || h->jobs[i]->group == group)) schedule(h, i, 0, 0, 0);
+        if (group) return 1;
 #ifdef RATTLE_DEVICE
         return device_request(h, 0, 0);
 #else
-        return schedule(h, 5, 0, 0);
+        return schedule(h, 5, 0, 0, 0);
 #endif
     }
-    unsigned lane = (command >> 24) & 7;
-    uint32_t kind = command & (HTTP_JOB | DEVICE_JOB | DB_JOB);
-    uint32_t id = command & JOB_TOKEN;
-    if (!id) return lane < 4 && schedule(h, lane, 0, 0);
-    if (kind == DEVICE_JOB) {
+    unsigned lane = (op >> 24) & 7;
+    uint32_t kind = op & (HTTP_JOB | DEVICE_JOB | DB_JOB);
+    uint32_t id = op & JOB_TOKEN;
+    if (!id) return !group && lane < 4 && (op & CANCEL_JOB) && schedule(h, lane, 0, 0, 0);
+    if (op & CANCEL_JOB) return 0;
+    if (kind == DEVICE_JOB && !group) {
 #ifdef RATTLE_DEVICE
         return device_request(h, id, n);
 #else
-        return schedule(h, 5, kind | id, n);
+        return schedule(h, 5, kind | id, n, 0);
 #endif
     }
-    if (kind == DB_JOB) return schedule(h, 4, kind | id, n);
-    return lane < 4 && (kind == 0 || kind == HTTP_JOB) && schedule(h, lane, kind | id, n);
+    if (kind == DB_JOB && !group) return schedule(h, 4, kind | id, n, 0);
+    return lane < 4 && (kind == 0 || kind == HTTP_JOB) && schedule(h, lane, kind | id, n, group);
 }
 
 #ifdef RATTLE_HOT
@@ -265,7 +340,7 @@ bool jobs_busy(struct host *h) {
         struct jobs *q = h->jobs[i];
         if (!q) continue;
         pthread_mutex_lock(&q->lock);
-        bool busy = q->pending || q->running || q->completed;
+        bool busy = q->pending || q->running || q->completed || q->first;
         if (!busy) q->entry = NULL;
         pthread_mutex_unlock(&q->lock);
         if (busy) return true;
@@ -274,30 +349,38 @@ bool jobs_busy(struct host *h) {
 }
 #endif
 
-static void close_lane(struct jobs *q) {
+static bool stop_lane(struct jobs *q) {
+#ifndef RATTLE_MANUAL_POLL
     ALooper_removeFd(ALooper_forThread(), q->ready);
+#endif
     pthread_mutex_lock(&q->lock);
     q->stop = true;
+    cancel_running(q);
     pthread_cond_signal(&q->work);
 #ifdef RATTLE_HTTP
     // Android waits for this looper on destruction. A resolver or Java I/O
     // call may outlive cancellation. Only the HTTP path is self-contained:
     // it owns a copy of the files path and never executes a hot module.
     if (q->running & HTTP_JOB) {
-        q->http.cancelled = true;
         pthread_detach(q->thread);
         pthread_mutex_unlock(&q->lock);
-        return;
+        return false;
     }
 #endif
     pthread_mutex_unlock(&q->lock);
-    pthread_join(q->thread, NULL);
-    dispose(q);
+    return true;
 }
 
 void jobs_close(struct host *h) {
+    // Signal every child before waiting for any of them. Compute workers
+    // must be joined before their model code can be unloaded.
+    for (unsigned i = 0; i < 6; ++i)
+        if (h->jobs[i] && !stop_lane(h->jobs[i])) h->jobs[i] = NULL;
     for (unsigned i = 0; i < 6; ++i) {
-        if (h->jobs[i]) close_lane(h->jobs[i]);
+        struct jobs *q = h->jobs[i];
+        if (!q) continue;
+        pthread_join(q->thread, NULL);
+        dispose(q);
         h->jobs[i] = NULL;
     }
 }

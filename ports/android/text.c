@@ -244,7 +244,7 @@ uint64_t text_mask(struct host *h, const uint8_t *bytes, unsigned n, int style, 
             t->faces[i] = NULL;
         }
     }
-    AFontMatcher_setStyle(t->matcher, style == 2 ? 400 : 500, false);
+    AFontMatcher_setStyle(t->matcher, style == 2 ? 400 : style == 6 ? 700 : 500, false);
     SBCodepointSequence seq = {SBStringEncodingUTF16, chars, length};
     struct line line;
     line.count = 0;

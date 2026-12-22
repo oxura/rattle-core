@@ -37,6 +37,22 @@ public final class Pulse {
         int start = Integer.parseInt(args[0]), end = Integer.parseInt(args[1]);
         int y = Integer.parseInt(args[2]);
         long down = SystemClock.uptimeMillis();
+        if (args.length == 5 && args[3].equals("sustain")) {
+            // One pass per second. Synchronous injection can run late; report
+            // the actual interval, not a fictitious 120 Hz input stream.
+            int moves = 120 * Integer.parseInt(args[4]);
+            long startTime = System.nanoTime();
+            send(down, MotionEvent.ACTION_DOWN, start, y);
+            for (int i = 1; i <= moves; i++) {
+                long delay = down + i * 1000L / 120 - SystemClock.uptimeMillis();
+                if (delay > 0) SystemClock.sleep(delay);
+                int distance = 120 - Math.abs(i % 240 - 120);
+                send(down, MotionEvent.ACTION_MOVE, start + (end - start) * distance / 120, y);
+            }
+            send(down, MotionEvent.ACTION_UP, end, y);
+            System.out.println(startTime + " " + System.nanoTime() + " " + moves);
+            return;
+        }
         if (args.length == 4 && args[3].equals("sweep")) {
             // Match Perfetto's BOOTTIME clock, not uptime since last wake.
             System.out.println(SystemClock.elapsedRealtimeNanos());

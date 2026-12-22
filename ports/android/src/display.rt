@@ -15,11 +15,20 @@ unsafe extern "C" {
 }
 
 struct Mask {
-    style: u32, width: i32, offset: usize, len: usize, xy: u32, size: u32, advance: u32,
+    style: u32, width: i32, offset: usize, len: usize, xy: u32, size: u32, advance: u32, next: u16,
 }
+
+// One-based indices stay valid when the mask vector grows. Numeric
+// fragments keep their direct slots; other buckets compare the full key.
+const DIGITS: usize = 60;
+const HEADS: usize = DIGITS + 256;
 
 const HEADER: usize = 7;
 const BATCH: usize = 512;
+
+// Shapes never sample the bound texture. A batch only needs to split
+// when two instances really sample different textures.
+enum Sample { Shape, Mask(u32, u32), Photo(u32) }
 
 // Slot zero holds an overscanned page; slots 1..8 hold explicit groups.
 #[derive(Clone, Copy)]
@@ -30,8 +39,8 @@ struct Retained {
 
 pub struct Display {
     renderer: scene_gpu::Renderer,
-    commands: Vec<u32>, start: usize, basis: [u32; 11], need_basis: bool,
-    masks: Vec<Mask>, keys: Vec<u8>, digits: [u16; 60],
+    commands: Vec<u32>, start: usize, source: Option<u32>, basis: [u32; 11], need_basis: bool,
+    masks: Vec<Mask>, keys: Vec<u8>, heads: [u16; HEADS],
     generation: u32, skyline: [u16; 64], width: i32, height: i32,
     transition: Option<Spring>, retained: [Option<Retained>; 9],
     images: *mut u8, pending: bool,
@@ -40,8 +49,9 @@ pub struct Display {
 impl Display {
     pub fn new() -> Self {
         Self { renderer: scene_gpu::Renderer::new(),
-            commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, basis: [0; 11], need_basis: true,
-            masks: Vec::new(), keys: Vec::new(), digits: [0; 60],
+            commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, source: None,
+            basis: [0; 11], need_basis: true,
+            masks: Vec::new(), keys: Vec::new(), heads: [0; HEADS],
             generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, retained: [None; 9],
             images: core::ptr::null_mut(), pending: false }
     }
@@ -99,7 +109,7 @@ impl Display {
         self.generation = self.generation.wrapping_add(1);
         self.masks.clear();
         self.keys.clear();
-        self.digits = [0; 60];
+        self.heads = [0; HEADS];
         self.skyline = [0; 64];
     }
     // The atlas is at most 2048 px wide. A 32-pixel column holds the
@@ -133,6 +143,12 @@ impl Display {
     }
     fn seal(&mut self) {
         if self.start != 0 {
+            if let Some(texture) = self.source {
+                if texture != 0 {
+                    self.commands[self.start - 3] = 12;
+                    self.commands[self.start - 2] = texture;
+                }
+            }
             let size = (self.commands.len() - self.start) * 4;
             let records = self.commands[self.start..].as_mut_ptr() as *mut u8;
             let used = unsafe { scene_gpu::geometry::pack(records, size as u32) };
@@ -157,17 +173,22 @@ impl Display {
         let width = available.clamp(1, self.width - 2);
         // Fragments always use the full atlas width. A decimal digit can
         // therefore be addressed by font and value alone within a generation.
-        let digit = if (128..134).contains(&style) && text.len() == 1 && text[0].is_ascii_digit() {
-            let k = (style - 128) as usize * 10 + (text[0] - b'0') as usize;
-            if self.digits[k] != 0 { return Some(self.digits[k] as usize - 1); }
-            Some(k)
+        let bucket = if (128..134).contains(&style) && text.len() == 1 && text[0].is_ascii_digit() {
+            (style - 128) as usize * 10 + (text[0] - b'0') as usize
         } else {
-            for (i, old) in self.masks.iter().enumerate().rev() {
-                if old.style == style && old.width == width && old.len == text.len()
-                    && &self.keys[old.offset..old.offset + old.len] == text { return Some(i); }
-            }
-            None
+            let mut hash = style.wrapping_mul(0x9e3779b1) ^ width as u32;
+            for &byte in text { hash = (hash ^ byte as u32).wrapping_mul(16777619); }
+            DIGITS + (hash >> 24) as usize
         };
+        let mut hit = self.heads[bucket];
+        while hit != 0 {
+            let i = hit as usize - 1;
+            if bucket < DIGITS { return Some(i); }
+            let old = &self.masks[i];
+            if old.style == style && old.width == width && old.len == text.len()
+                && &self.keys[old.offset..old.offset + old.len] == text { return Some(i); }
+            hit = old.next;
+        }
         let metrics = unsafe { rattle_mask(h, text.as_ptr(), text.len() as u32, style, width) };
         let size = metrics as u32;
         if size == 0 { return None; }
@@ -195,8 +216,9 @@ impl Display {
         let index = self.masks.len();
         let offset = self.keys.len();
         self.keys.extend_from_slice(text);
-        self.masks.push(Mask { style, width, offset, len: text.len(), xy, size, advance: (metrics >> 32) as u32 });
-        if let Some(k) = digit { self.digits[k] = index as u16 + 1; }
+        self.masks.push(Mask { style, width, offset, len: text.len(), xy, size,
+            advance: (metrics >> 32) as u32, next: self.heads[bucket] });
+        self.heads[bucket] = index as u16 + 1;
         Some(index)
     }
 
@@ -243,7 +265,7 @@ impl Display {
             let i = if generation == self.generation { parts[k] }
                 else { self.mask(h, fragment(k), font + 128, self.width - 2)? };
             let part = &self.masks[i];
-            let pixels = (part.xy, part.size);
+            let pixels = Sample::Mask(part.xy, part.size);
             let mut glyph = rect;
             glyph[0] += offset / scale;
             offset += part.advance as f32 / 64.0;
@@ -254,31 +276,40 @@ impl Display {
 
     fn label(&mut self, h: &Host, text: &[u8], font: u32, align: u32, color: u32,
              rect: [f32; 4], scale: f32) -> Option<()> {
-        if !self.number(h, text, font, align, color, rect, scale)? {
+        if font >= 512 || !self.number(h, text, font, align, color, rect, scale)? {
             let i = self.mask(h, text, font, (scale * rect[2] + 0.5) as i32)?;
             let mask = &self.masks[i];
-            self.draw(6 + align, rect, color, color, 0.0, 0.0, (mask.xy, mask.size))?;
+            self.draw(6 + align, rect, color, color, 0.0, 0.0, Sample::Mask(mask.xy, mask.size))?;
         }
         Some(())
     }
     fn draw(&mut self, kind: u32, rect: [f32; 4], color: u32, end: u32, radius: f32, shadow: f32,
-            mask: (u32, u32)) -> Option<()> {
-        let extra = if self.need_basis && kind != 0 { 22 } else { 11 };
-        if self.start != 0 && self.commands.len() - self.start + extra > BATCH * 11 { self.flush()?; }
+            sample: Sample) -> Option<()> {
+        let (source, xy, size) = match sample {
+            Sample::Shape => (None, 0, 0),
+            Sample::Mask(xy, size) => (Some(0), xy, size),
+            Sample::Photo(texture) => (Some(texture), 0, 0),
+        };
+        if self.start != 0 {
+            let extra = if self.need_basis && kind != 0 { 22 } else { 11 };
+            if self.commands.len() - self.start + extra > BATCH * 11 { self.flush()?; }
+            else if source.is_some() && self.source.is_some() && self.source != source { self.seal(); }
+        }
         if self.start == 0 {
             self.command(9, 0, &[]);
             self.start = self.commands.len();
-        }
+            self.source = source;
+        } else if self.source.is_none() { self.source = source; }
         if self.need_basis && kind != 0 {
             self.commands.extend_from_slice(&self.basis);
             self.need_basis = false;
         }
         self.commands.extend_from_slice(&[kind, rect[0].to_bits(), rect[1].to_bits(), rect[2].to_bits(),
-            rect[3].to_bits(), mask.0, mask.1, color, end, radius.to_bits(), shadow.to_bits()]);
+            rect[3].to_bits(), xy, size, color, end, radius.to_bits(), shadow.to_bits()]);
         Some(())
     }
     fn solid(&mut self, rect: [f32; 4], color: u32, radius: f32) -> Option<()> {
-        self.draw(0, rect, color, color, radius, 0.0, (0, 0))
+        self.draw(0, rect, color, color, radius, 0.0, Sample::Shape)
     }
     fn row(&mut self, h: &Host, y: i32, column: u32, columns: u32, width: u32, height: u32) -> f32 {
         let content = (h.width - 2 * h.gutter()) as f32 / columns as f32;
@@ -326,11 +357,11 @@ impl Display {
                 let (amount, color, running) = page.meter(r, h);
                 self.pending |= running;
                 let bg = if inverse { 0x52ffffff } else { (h.ink() & 0xffffff) | 0x26000000 };
-                self.draw(4, rect, bg, bg, 0.0, 0.0, (0, 0))?;
+                self.draw(4, rect, bg, bg, 0.0, 0.0, Sample::Shape)?;
                 if amount > 0 {
                     let mut fill = rect;
                     fill[2] *= amount as f32 / 10000.0;
-                    self.draw(4, fill, color, color, 0.0, 0.0, (0, 0))?;
+                    self.draw(4, fill, color, color, 0.0, 0.0, Sample::Shape)?;
                 }
             } else if op == 50 {
                 let radius = word(p.get(..4)?) as f32;
@@ -346,25 +377,20 @@ impl Display {
                     self.pending |= texture == 0;
                     self.label(h, &p[end..], 2, 1, h.muted(), rect, scale)?;
                 } else {
-                    // Preserve paint order with the surrounding mask/shape batches.
-                    self.seal();
-                    self.draw(2, rect, 0xffffffff, 0xffffffff, radius, -1.0, (0, 0))?;
-                    self.commands[self.start - 3] = 12;
-                    self.commands[self.start - 2] = texture as u32;
-                    self.seal();
+                    self.draw(2, rect, 0xffffffff, 0xffffffff, radius, -1.0, Sample::Photo(texture as u32))?;
                 }
             } else if op == 32 {
                 if p.len() != 12 { return None; }
                 let effect = word(&p[8..]);
                 let radius = (effect & 65535) as f32;
                 if effect >> 16 != 0 {
-                    self.draw(3, rect, 0x35061723, 0x35061723, radius, (effect >> 16) as f32, (0, 0))?;
+                    self.draw(3, rect, 0x35061723, 0x35061723, radius, (effect >> 16) as f32, Sample::Shape)?;
                 }
-                self.draw(2, rect, word(p), word(&p[4..]), radius, 0.0, (0, 0))?;
+                self.draw(2, rect, word(p), word(&p[4..]), radius, 0.0, Sample::Shape)?;
             } else if op == 30 || op == 31 {
                 let color = if op == 30 { if inverse { 0x52ffffff } else { (h.ink() & 0xffffff) | 0x26000000 } }
                     else if inverse { 0xff86ebc9 } else { h.accent() };
-                self.draw(4, rect, color, color, 0.0, 0.0, (0, 0))?;
+                self.draw(4, rect, color, color, 0.0, 0.0, Sample::Shape)?;
             } else {
                 inverse = (36..=38).contains(&op);
                 let (style, align, color, text) = if op == 39 {
@@ -373,7 +399,7 @@ impl Display {
                     if spec & 65536 != 0 {
                         let index = self.mask(h, &[], 256 + (spec & 255), h.px(26))?;
                         let mask = &self.masks[index];
-                        self.draw(5, rect, word(p), word(p), 0.0, 0.0, (mask.xy, mask.size))?;
+                        self.draw(5, rect, word(p), word(p), 0.0, 0.0, Sample::Mask(mask.xy, mask.size))?;
                         continue;
                     }
                     (spec & 255, spec >> 8, word(p), &p[8..])
@@ -384,14 +410,16 @@ impl Display {
                     (style as u32, if op == 29 && r.kind != 34 { 2 } else { 0 }, color, p)
                 };
                 if text.is_empty() { continue; }
-                let font = if style >= 7 { style - 3 } else if style >= 4 { style - 4 } else { style };
+                // Keep custom type separate from digit fragments (128) and icons (256).
+                let font = if style >= 9 { 512 + style - 9 } else if style >= 7 { style - 3 }
+                    else if style >= 4 { style - 4 } else { style };
                 self.label(h, text, font, align, color, rect, scale)?;
             }
         }
         if r.kind == 24 || selected {
             let rect = [0.0, 0.0, r.width as f32, r.height as f32];
             let c = (h.accent() & 0xffffff) | 0x35000000;
-            self.draw(if selected { 9 } else { 10 }, rect, c, c, 0.0, 0.0, (0, 0))?;
+            self.draw(if selected { 9 } else { 10 }, rect, c, c, 0.0, 0.0, Sample::Shape)?;
         }
         Some(())
     }

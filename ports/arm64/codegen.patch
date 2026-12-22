@@ -208,7 +208,7 @@
          }
      }
  
-@@ -430,18 +532,76 @@
+@@ -430,18 +532,77 @@
              self.add_const(X15, base, off as u64);
              self.emit(str_uoff(w, rt, X15, 0));
          } else {
@@ -232,7 +232,8 @@
 +            return;
 +        }
 +        let addr = if off == 0 { base } else {
-+            self.sub_const(X12, base, 0i64.wrapping_sub(off) as u64);
++            if off < 0 { self.sub_const(X12, base, 0i64.wrapping_sub(off) as u64); }
++            else { self.add_const(X12, base, off as u64); }
 +            X12
 +        };
 +        let mode = op | (addr << 5);
@@ -281,7 +282,7 @@
          }
 +        // Keep small records visible to scalar promotion. Read the
 +        // entire source before writing any possibly overlapping bytes.
-+        if size >= 32 && size <= 64 && dst_off <= 0 && src_off <= 0 {
++        if size >= 32 && size <= 64 {
 +            self.record(src, src_off, size, true);
 +            self.record(dst, dst_off, size, false);
 +            return;
@@ -289,7 +290,7 @@
          if size <= 64 {
              let mut done: u64 = 0;
              while done < size {
-@@ -478,39 +638,86 @@
+@@ -478,39 +639,153 @@
          } else {
              self.sub_const(X11, src_reg, (0i64.wrapping_sub(src_off)) as u64);
          }
@@ -299,6 +300,73 @@
      }
  
 -    /// Forward copy loop: `dst` (clobbered), `src` (clobbered), `count` (clobbered); scratch X9.
++    // Adjacent Load -> Store/Return. Unlike a copy between private
++    // homes, these places can partially overlap in either direction.
++    // X11 = source, X10 = destination. No temporary frame allocation.
++    #[partial]
++    pub fn move_fixed(&mut self, size: u64) {
++        if size <= 128 {
++            self.snapshot(X11, size, true);
++            self.snapshot(X10, size, false);
++            return;
++        }
++        let down = self.new_label();
++        let done = self.new_label();
++        self.emit(cmp_reg(X10, X11));
++        self.b_cond(Cond::Hi, down);
++        self.copy_blocks(size, true);
++        self.b(done);
++        self.bind(down);
++        // Save the partial head before the high-to-low loop. Rewriting
++        // its last few bytes is safe: both stores use the original data.
++        let head = size & 31;
++        if head != 0 { self.emit(0xad40_757c); } // LDP Q28,Q29,[X11]
++        self.add_const(X10, X10, size);
++        self.add_const(X11, X11, size);
++        self.load_imm(X12, size / 32);
++        let lp = self.new_label();
++        self.bind(lp);
++        self.emit(0xadff_7d7e); // LDP Q30,Q31,[X11,#-32]!
++        self.emit(0xadbf_7d5e); // STP Q30,Q31,[X10,#-32]!
++        self.emit(subs_imm(X12, X12, 1));
++        self.b_cond(Cond::Ne, lp);
++        if head != 0 {
++            self.emit(sub_imm(X10, X10, head as u32));
++            self.emit(0xad00_755c); // STP Q28,Q29,[X10]
++        }
++        self.bind(done);
++    }
++
++    // Snapshot exactly 9..128 bytes into caller-saved V24..V31 before
++    // the first store. The last chunk ends at the record boundary.
++    #[partial]
++    fn snapshot(&mut self, base: u32, size: u64, load: bool) {
++        let op = if load { 1 << 22 } else { 0 };
++        if size < 32 {
++            let (word, width) = if size < 16 { (0xfc00_0000, 8) } else { (0x3c80_0000, 16) };
++            let mode = word | op | (base << 5);
++            self.emit(mode | 28);
++            if size > width { self.emit(mode | 29 | (((size - width) as u32) << 12)); }
++        } else if size <= 64 {
++            self.record(base, 0, size, load);
++        } else {
++            let mut off = 0;
++            let mut reg = 24;
++            loop {
++                let address = if off & 15 == 0 {
++                    (base << 5) | ((off as u32) << 11)
++                } else {
++                    self.emit(add_imm(X12, base, off as u32));
++                    X12 << 5
++                };
++                self.emit(0xad00_0000 | op | address | reg | ((reg + 1) << 10));
++                if off + 32 == size { break; }
++                off = (off + 32).min(size - 32);
++                reg += 2;
++            }
++        }
++    }
++
 +    // Fixed forward transfer X11 -> X10. For array repetition the input
 +    // grows with each store: pair loads only if at least 32 bytes are ready.
 +    #[partial]
@@ -392,7 +460,7 @@
      pub fn emit_memmove(&mut self, dst: u32, src: u32, count: u32) {
          let l_down = self.new_label();
          let l_down_loop = self.new_label();
-@@ -525,53 +732,74 @@
+@@ -525,53 +800,74 @@
          self.bind(l_down);
          self.emit(add_reg(dst, dst, count));
          self.emit(add_reg(src, src, count));
@@ -1449,13 +1517,15 @@
      Statement, Ty, UnaryOp, VectorOp,
  };
  use std::collections::HashMap;
-@@ -27,8 +28,31 @@
+@@ -27,8 +28,34 @@
      align: u64,
      ty: Concrete,
      is_word: bool,
-+    // A direct result goes to the next Store or Return, not a local slot.
++    // Direct results feed their sole consumer without a frame slot.
 +    direct: bool,
 +    call_only: bool,
++    // A read-only by-value parameter can keep its incoming pointer.
++    indirect: bool,
  }
  
 +#[derive(Clone, Copy)]
@@ -1465,6 +1535,7 @@
 +    mentions: u32,
 +    call: bool,
 +    direct: bool,
++    indirect: bool,
 +}
 +
 +fn integer_test(op: BinaryOp, signed: bool) -> Option<Cond> {
@@ -1481,20 +1552,28 @@
  fn neg_off(d: u64) -> i64 {
      0i64.wrapping_sub(d as i64)
  }
-@@ -43,6 +67,116 @@
+@@ -43,6 +70,170 @@
      }
  }
  
++fn internal_call(fref: &FunctionRef<'_>, foreign: &HashMap<u64, Crossing>) -> bool {
++    match fref {
++        FunctionRef::Function(id, _) => !foreign.contains_key(&id.to_bits()),
++        FunctionRef::Method(GenericArg::Known(_), ..) => true,
++        _ => false,
++    }
++}
++
 +// MIR values are copied, not addressable storage. Pointers refer to
-+// WithStorage (measured separately); a non-word argument is copied by
-+// the callee before it executes. Share large homes and records passed
++// WithStorage (measured separately). The caller passes a private value
++// home, never the address of a Load's source. Share large homes and records passed
 +// by address, which are already excluded from register promotion.
 +// Treat a loop as one point, including all loop-carried values.
 +#[partial]
-+fn compact(func: &Function<'_>, homes: &mut [Home], original: u64) -> u64 {
++fn compact(func: &Function<'_>, homes: &mut [Home], original: u64, foreign: &HashMap<u64, Crossing>) -> u64 {
 +    if !matches!(func.entry, Entry::Start) || !homes.iter().any(|h| h.size > 8) { return original; }
 +    let mut spans = vec![Lifetime {
-+        first: usize::MAX, last: 0, mentions: 0, call: false, direct: false,
++        first: usize::MAX, last: 0, mentions: 0, call: false, direct: false, indirect: true,
 +    }; homes.len()];
 +    let mut bodies = mir::BodyList::new();
 +    let mut rest = func.body.clone();
@@ -1516,20 +1595,58 @@
 +        }
 +        // Look only within this body, never through an exit or into the
 +        // other arm. The count below also rules out self-use and reuse.
-+        if let Statement::Assign(to, Rvalue::Construct(..) | Rvalue::Intrinsic(Intrinsic::Repeat(_), _))
++        if let Statement::Assign(to, Rvalue::Construct(..) | Rvalue::Intrinsic(Intrinsic::Repeat(_), _)
++            | Rvalue::Operand(_) | Rvalue::Extract(..) | Rvalue::Load(_))
 +            | Statement::Call(to, _, _) = &stmt
 +            && let Some(span) = spans.get_mut(*to as usize)
 +            && let Some(Statement::Store(_, Operand::Copy(l)) | Statement::Return(Operand::Copy(l))) = rest.clone().next()
 +            && l == *to {
 +            span.direct = true;
 +        }
++        // A private value copied only to pass it by address can use
++        // the original home. Only cross scalar assignments: none can
++        // redefine the aggregate, and these lookaheads never overlap.
++        if let Statement::Assign(to, Rvalue::Operand(Operand::Copy(from))) = &stmt
++            && homes.get(*to as usize).is_some_and(|h| h.size > 8) {
++            let mut end = point;
++            for next in rest.clone() {
++                if !in_loop { end = end.wrapping_add(1); }
++                match next {
++                    Statement::Assign(i, _) if homes.get(i as usize).is_some_and(|h| h.size <= 8) => continue,
++                    Statement::Call(result, fref, mut args) if result != *from && internal_call(&fref, foreign) => {
++                        if !args.any(|op| op == Operand::Copy(*to)) { break; }
++                        if let Some(span) = spans.get_mut(*to as usize) { span.direct = true; }
++                        // Keep the source live through the call even if
++                        // the copy was its last textual mention.
++                        if let Some(span) = spans.get_mut(*from as usize) {
++                            span.last = end;
++                            span.call = true;
++                        }
++                    }
++                    _ => {}
++                }
++                break;
++            }
++        }
 +        let call = matches!(&stmt, Statement::Call(..));
++        // Only these uses can consume an incoming pointer. In particular,
++        // do not defer a constructor's field reads across a write to X8:
++        // the caller may be replacing the argument with the return value.
++        let by_address = matches!(&stmt,
++            Statement::Assign(_, Rvalue::Operand(_) | Rvalue::Extract(..) | Rvalue::VariantOf(_))
++            | Statement::Store(..) | Statement::Return(_))
++            || matches!(&stmt, Statement::Call(_, fref, _) if internal_call(fref, foreign));
++        let definition = match &stmt {
++            Statement::Assign(to, _) | Statement::Call(to, ..) => Some(*to),
++            _ => None,
++        };
 +        let mut touch = |op: Operand| {
 +            if let Operand::Copy(local) = op && let Some(span) = spans.get_mut(local as usize) {
 +                span.first = span.first.min(point);
-+                span.last = point;
++                span.last = span.last.max(point);
 +                span.mentions = span.mentions.wrapping_add(1);
 +                span.call |= call;
++                span.indirect &= by_address && definition != Some(local);
 +            }
 +        };
 +        // Place bases and indices, generic tables and indirect callees
@@ -1577,6 +1694,14 @@
 +        h.call_only = span.call && temporary;
 +        h.direct = span.direct && temporary;
 +        if h.size == 0 || h.direct { h.depth = 0; continue; }
++        // A parameter slot contains either the entire value or a single
++        // immutable pointer, never both. Keep pointer slots promotable.
++        if i < params && h.size > 8 && span.indirect {
++            h.indirect = true;
++            cursor = cursor.wrapping_add(8);
++            h.depth = cursor;
++            continue;
++        }
 +        if h.size > 64 || (span.call && h.size > 8) {
 +            let (first, last) = (span.first, span.last);
 +            if i >= params && let Some(&(end, depth)) = previous.get(&h.size)
@@ -1598,7 +1723,7 @@
  /// Measure peak `WithStorage` stack usage and maximum outgoing call stack args in a MIR body.
  #[partial]
  fn measure_body(
-@@ -127,6 +261,7 @@
+@@ -127,6 +318,7 @@
      result_is_word: bool,
      b: CodeBuf,
      exits: Vec<usize>,
@@ -1606,16 +1731,53 @@
      resume_labels: Vec<usize>,
      /// Scratch slot below FP for temporary evaluations (16 bytes at `[FP - scratch_depth]`).
      scratch_depth: u64,
-@@ -173,6 +308,8 @@
+@@ -173,6 +365,9 @@
                  align: 8,
                  ty: Concrete::scalar(Ty::Usize),
                  is_word: true,
 +                direct: false,
 +                call_only: false,
++                indirect: false,
              })
      }
  
-@@ -308,6 +445,16 @@
+@@ -254,8 +449,22 @@
+             .store_at(Width::B64, hi, FP, neg_off(h.depth).wrapping_add(8));
+     }
+ 
+-    /// Copy any operand `op` into memory at `[dst_reg + dst_off]`.
+-    /// Clobbers X9, X10, X11, X12, X15 (does NOT clobber `dst_reg` unless it is in that set).
++    fn argument_address(&mut self, h: Home, reg: u32) {
++        if h.indirect {
++            self.b.load_at(Width::B64, reg, FP, neg_off(h.depth));
++        } else {
++            self.b.sub_const(reg, FP, h.depth);
++        }
++    }
++
++    // An indirect home is only read, never used as a destination.
++    fn source(&mut self, h: Home) -> (u32, i64) {
++        if !h.indirect { return (FP, neg_off(h.depth)); }
++        self.argument_address(h, X11);
++        (X11, 0)
++    }
++
++    /// Copy an operand. X9..X13, X15 and V28..V31 are scratch.
+     fn write_operand_to(&mut self, op: Operand, dst_reg: u32, dst_off: i64) -> Result<(), String> {
+         let ty = self.operand_ty(op)?;
+         let sz = self
+@@ -269,8 +478,8 @@
+         match op {
+             Operand::Copy(l) => {
+                 let h = self.home(l);
+-                self.b
+-                    .copy_fixed(dst_reg, dst_off, FP, neg_off(h.depth), sz);
++                let (base, off) = self.source(h);
++                self.b.copy_fixed(dst_reg, dst_off, base, off, sz);
+             }
+             Operand::Constant(_, bits) => {
+                 if sz <= 8 {
+@@ -308,6 +517,16 @@
          Ok(())
      }
  
@@ -1632,7 +1794,7 @@
      /// Compute address of `Place` into `dst_reg`, returning the final concrete `Concrete` type at that place.
      /// Clobbers X9, X11, X12, X15 (not `dst_reg` if `dst_reg` is X0..X7 or X10).
      #[partial]
-@@ -344,10 +491,7 @@
+@@ -344,10 +563,7 @@
                          .layout(elem_ty)
                          .map_err(|_| String::from("arm64: elem layout failed"))?
                          .size();
@@ -1644,7 +1806,7 @@
                      cur_ty = elem_ty;
                  }
                  Projection::Further(idx_op) => {
-@@ -356,10 +500,7 @@
+@@ -356,10 +572,7 @@
                          .layout(cur_ty)
                          .map_err(|_| String::from("arm64: Further layout failed"))?
                          .size();
@@ -1656,7 +1818,16 @@
                  }
                  Projection::Unaligned => {}
              }
-@@ -735,6 +876,51 @@
+@@ -701,7 +914,7 @@
+         let h = self.home(to);
+         match rvalue {
+             Rvalue::Operand(op) => {
+-                self.write_operand_to(*op, FP, neg_off(h.depth))?;
++                self.write_operand_to(*op, if h.direct { X14 } else { FP }, neg_off(h.depth))?;
+             }
+             Rvalue::Unary(op, ty, a) => {
+                 let c = self.resolve_ty(*ty)?;
+@@ -735,6 +948,51 @@
              Rvalue::Binary(op, ty, a, b_op) => {
                  let c = self.resolve_ty(*ty)?;
                  let st = self.scalar_ty_of(c);
@@ -1708,7 +1879,7 @@
                  match st {
                      Ty::Int(IntTy::U128) => {
                          self.load_128(*a, X0, X1);
-@@ -778,8 +964,71 @@
+@@ -778,8 +1036,71 @@
                      }
                      _ => {
                          self.load_word(*a, X0);
@@ -1782,7 +1953,7 @@
                          self.store_word(to, X0);
                      }
                  }
-@@ -835,6 +1084,7 @@
+@@ -835,6 +1156,7 @@
                  self.write_operand_to(*a, FP, neg_off(h.depth))?;
              }
              Rvalue::Construct(ty, variant, fields) => {
@@ -1790,7 +1961,7 @@
                  let c = self.resolve_ty(*ty)?;
                  let _ = self
                      .types
-@@ -842,7 +1092,7 @@
+@@ -842,7 +1164,7 @@
                      .map_err(|_| String::from("arm64: Construct layout failed"))?;
                  if let View::MaybeUninit(_) = self.types.view(c) {
                      for fop in fields.clone() {
@@ -1799,7 +1970,7 @@
                          break;
                      }
                      return Ok(());
-@@ -868,8 +1118,8 @@
+@@ -868,8 +1190,8 @@
                      if let Some(&foff) = field_offs.get(fi) {
                          self.write_operand_to(
                              fop,
@@ -1810,7 +1981,7 @@
                          )?;
                      }
                      fi = fi.wrapping_add(1);
-@@ -880,8 +1130,8 @@
+@@ -880,8 +1202,8 @@
                          self.b.store_at(
                              Width::from_bytes(tag_sz),
                              X9,
@@ -1821,7 +1992,50 @@
                          );
                      }
                  }
-@@ -1327,29 +1577,54 @@
+@@ -899,22 +1221,17 @@
+                     .unwrap_or(0);
+                 if h.size > 0 {
+                     if let Operand::Copy(src_l) = *src_op {
+-                        let sh = self.home(src_l);
+-                        self.b.copy_fixed(
+-                            FP,
+-                            neg_off(h.depth),
+-                            FP,
+-                            neg_off(sh.depth).wrapping_add((foff as i64)),
+-                            h.size,
+-                        );
++                        let (base, off) = self.source(self.home(src_l));
++                        self.b.copy_fixed(if h.direct { X14 } else { FP }, neg_off(h.depth),
++                                          base, off.wrapping_add(foff as i64), h.size);
+                     }
+                 }
+             }
+             Rvalue::VariantOf(src_op) => {
+                 let src_ty = self.operand_ty(*src_op)?;
+                 if let Operand::Copy(src_l) = *src_op {
+-                    let sh = self.home(src_l);
+-                    self.emit_read_variant(src_ty, FP, neg_off(sh.depth))?;
++                    let (base, off) = self.source(self.home(src_l));
++                    self.emit_read_variant(src_ty, base, off)?;
+                     self.store_word(to, X0);
+                 } else {
+                     self.b.emit(movz(X0, 0, 0));
+@@ -923,7 +1240,13 @@
+             }
+             Rvalue::Load(place) => {
+                 let _pty = self.eval_place(place, X10)?;
+-                if h.size > 0 {
++                if h.direct {
++                    // Both the source and the final destination may be
++                    // arbitrary places. Preserve the Load's snapshot.
++                    self.b.emit(mov_reg(X11, X10));
++                    self.b.emit(mov_reg(X10, X14));
++                    self.b.move_fixed(h.size);
++                } else if h.size > 0 {
+                     self.b.copy_fixed(FP, neg_off(h.depth), X10, 0, h.size);
+                 }
+             }
+@@ -1327,29 +1650,54 @@
                  }
              }
              Intrinsic::Repeat(_) => {
@@ -1892,7 +2106,7 @@
                              }
                          }
                      }
-@@ -1665,6 +1940,112 @@
+@@ -1665,6 +2013,112 @@
          Ok(())
      }
  
@@ -2005,7 +2219,7 @@
      #[partial]
      fn emit_vector(&mut self, to: Local, vop: &VectorOp<'_>) -> Result<(), String> {
          let h = self.home(to);
-@@ -1699,6 +2080,15 @@
+@@ -1699,6 +2153,15 @@
                  let mty = self.operand_ty(*mask_op)?;
                  if let View::Simd(lane_ty, count) = self.types.view(mty) {
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
@@ -2021,7 +2235,7 @@
                      let is_bool = matches!(self.types.view(lane_ty), View::Scalar(Ty::Bool));
                      let sign_shift = if is_bool {
                          0
-@@ -1709,15 +2099,9 @@
+@@ -1709,15 +2172,9 @@
                      let mut i: u64 = 0;
                      while i < count {
                          self.load_lane(*mask_op, i, X9)?;
@@ -2040,7 +2254,7 @@
                          i = i.wrapping_add(1);
                      }
                      self.store_word(to, X0);
-@@ -1743,6 +2127,11 @@
+@@ -1743,6 +2200,11 @@
              VectorOp::EachLane(inner) | VectorOp::AllOnesIf(inner) => {
                  let all_ones = matches!(vop, VectorOp::AllOnesIf(_));
                  if let View::Simd(lane_ty, count) = self.types.view(h.ty) {
@@ -2052,7 +2266,7 @@
                      let lsz = self.types.layout(lane_ty).map(|l| l.size()).unwrap_or(1);
                      let lw = Width::from_bytes(lsz);
                      let mut i: u64 = 0;
-@@ -2184,9 +2573,7 @@
+@@ -2184,9 +2646,7 @@
              }
              Mask::SetBits(op) => {
                  self.load_word(op, X0);
@@ -2063,15 +2277,120 @@
              }
              Mask::FirstLanes(op) => {
                  self.load_word(op, X0);
-@@ -2198,18 +2585,97 @@
+@@ -2198,18 +2658,208 @@
          Ok(())
      }
  
++    // The *entire* body must be a single result (or a transparent
++    // forwarding call). No intervening storage, effects or control flow.
++    // Read the actual ABI inputs before any prologue changes SP.
+     #[partial]
++    fn frameless(&mut self, func: &Function<'_>) -> Result<bool, String> {
++        if !matches!(func.entry, Entry::Start) { return Ok(false); }
++        let mut body = func.body.clone();
++        let first = body.next();
++        let count = func.parameters.len();
++        let value = match first {
++            Some(Statement::Return(op)) if body.is_empty() => Rvalue::Operand(op),
++            Some(Statement::Assign(to, v))
++                if matches!(body.next(), Some(Statement::Return(Operand::Copy(i))) if i == to)
++                    && body.is_empty() => v,
++            Some(Statement::Call(to, fref, args))
++                if matches!(body.next(), Some(Statement::Return(Operand::Copy(i))) if i == to)
++                    && body.is_empty() && args.len() <= count && self.home(to).ty == self.result_ty
++                    && args.clone().enumerate().all(|(i, a)| a == Operand::Copy(i as Local)) => {
++                // Preserve X0..X5, stack slots, hidden X8 and the original
++                // LR. Never jump to a C adapter or through a descriptor.
++                if !internal_call(&fref, self.foreign_adapters) { return Ok(false); }
++                if let Some(key) = self.resolve_callee(&fref)? {
++                    self.b.jump_item(key);
++                    return Ok(true);
++                }
++                return Ok(false);
++            }
++            _ => return Ok(false),
++        };
++        let size = self.result_size;
++        match value {
++            Rvalue::Operand(Operand::Constant(ty, bits))
++                if self.result_is_word && self.resolve_ty(ty)? == self.result_ty => {
++                self.b.load_imm(X0, bits);
++            }
++            Rvalue::Operand(Operand::Copy(l)) | Rvalue::Extract(Operand::Copy(l), ..)
++                if (l as usize) < count && size != 0 => {
++                let h = self.home(l);
++                let offset = if let Rvalue::Extract(_, variant, field) = value {
++                    let Some((off, ty)) = self.types.try_shape(h.ty)
++                        .and_then(|s| s.field(variant, field as u64)) else { return Ok(false); };
++                    if ty != self.result_ty || size > h.size || off > h.size - size { return Ok(false); }
++                    off
++                } else {
++                    if h.ty != self.result_ty { return Ok(false); }
++                    0
++                };
++                // A small field can be taken directly from a register or
++                // spill. A non-word parameter holds an address in that slot.
++                let spill = (l as i64 - 6) * 8;
++                if h.is_word {
++                    if !self.result_is_word { return Ok(false); }
++                    if l >= 6 {
++                        self.b.load_at(Width::from_bytes(size), X0, SP, spill + offset as i64);
++                    } else if size != 8 || offset != 0 {
++                        self.b.emit(ubfm64(X0, arg_reg(l as usize), (offset * 8) as u32,
++                                           ((offset + size) * 8 - 1) as u32));
++                    } else if l != 0 {
++                        self.b.emit(mov_reg(X0, arg_reg(l as usize)));
++                    }
++                } else {
++                    let src = if l < 6 { arg_reg(l as usize) } else {
++                        self.b.load_at(Width::B64, X11, SP, spill);
++                        X11
++                    };
++                    if self.result_is_word {
++                        self.b.load_at(Width::from_bytes(size), X0, src, offset as i64);
++                    } else {
++                        self.b.copy_fixed(RES_REG, 0, src, offset as i64, size);
++                    }
++                }
++            }
++            Rvalue::Binary(op, ty, Operand::Copy(a), b)
++                if (a as usize) < count.min(6) && self.resolve_ty(ty)? == self.result_ty
++                    && matches!(self.types.view(self.result_ty), View::Scalar(
++                        Ty::Int(IntTy::U32 | IntTy::I32 | IntTy::U64 | IntTy::I64) | Ty::Usize | Ty::Isize)) => {
++                let left = arg_reg(a as usize);
++                let word = match b {
++                    Operand::Copy(i) if (i as usize) < count.min(6) => {
++                        let right = arg_reg(i as usize);
++                        match op {
++                            BinaryOp::Add(Mode::Wrapping) => add_reg(X0, left, right),
++                            BinaryOp::Sub(Mode::Wrapping) => sub_reg(X0, left, right),
++                            BinaryOp::Mul(Mode::Wrapping) => mul(X0, left, right),
++                            BinaryOp::BitAnd => and_reg(X0, left, right),
++                            BinaryOp::BitOr => orr_reg(X0, left, right),
++                            BinaryOp::BitXor => eor_reg(X0, left, right),
++                            _ => return Ok(false),
++                        }
++                    }
++                    Operand::Constant(_, n) if n < 4096 => match op {
++                        BinaryOp::Add(Mode::Wrapping) => add_imm(X0, left, n as u32),
++                        BinaryOp::Sub(Mode::Wrapping) => sub_imm(X0, left, n as u32),
++                        _ => return Ok(false),
++                    }
++                    _ => return Ok(false),
++                };
++                self.b.emit(if size == 4 { word & 0x7fff_ffff } else { word });
++            }
++            _ => return Ok(false),
++        }
++        self.b.emit(RET);
++        Ok(true)
++    }
++
 +    // After inlining, a bounds check often constructs its diagnostic argument
 +    // on the fast path. Build a record only on the edge that passes it. Its
 +    // definition and this call must be its only two mentions. Only cross a
 +    // comparison and optional scalar load that cannot overwrite a field.
-     #[partial]
++    #[partial]
 +    fn conditional_argument(&mut self, to: Local, value: &Rvalue<'_>, rest: &mut Body<'_>,
 +                            depth: u64) -> Result<bool, String> {
 +        let Rvalue::Construct(_, _, fields) = value else { return Ok(false); };
@@ -2128,15 +2447,21 @@
      fn emit_body(&mut self, body: &Body<'_>, cur_depth: u64) -> Result<(), String> {
 -        for stmt in body.clone() {
 +        let mut rest = body.clone();
++        let mut forwarded = None;
 +        while let Some(stmt) = rest.next() {
              match stmt {
                  Statement::Assign(to, rval) => {
 +                    let h = self.home(to);
++                    // Only copies proven to feed the next call are both
++                    // direct and call-only. Scalar setup cannot nest one.
++                    if h.direct && h.call_only && let Rvalue::Operand(from) = &rval {
++                        forwarded = Some((to, *from));
++                        continue;
++                    }
 +                    if h.call_only && self.conditional_argument(to, &rval, &mut rest, cur_depth)? {
 +                        continue;
 +                    }
-+                    // Only MIR value operands are read by a constructor.
-+                    // X14 survives all field copies, including large ones.
++                    // X14 survives place evaluation and all field copies.
 +                    let returning = h.direct && self.destination(&mut rest, X14)?;
                      self.emit_assign(to, &rval)?;
 +                    if returning { self.finish_return(); }
@@ -2162,7 +2487,7 @@
                      self.emit_vector(to, &vop)?;
                  }
                  Statement::Bulk(to, bop, args) => {
-@@ -2234,8 +2700,12 @@
+@@ -2234,8 +2884,12 @@
                              {
                                  self.load_word(dst, X10);
                                  self.load_word(src, X11);
@@ -2177,7 +2502,40 @@
                              }
                          }
                          BulkOp::FillBytes => {
-@@ -2326,7 +2796,8 @@
+@@ -2264,9 +2918,13 @@
+                 Statement::Call(to, fref, args) => {
+                     // Prepare arguments; place constant non-word args in temp stack above `cur_depth`
+                     let mut tmp_depth = cur_depth;
+-                    let mut arg_ops: Vec<Operand> = Vec::new();
++                    let replacement = forwarded.take();
++                    let mut arg_ops: Vec<Operand> = Vec::with_capacity(args.len());
+                     for a in args.clone() {
+-                        arg_ops.push(a);
++                        arg_ops.push(match replacement {
++                            Some((to, from)) if a == Operand::Copy(to) => from,
++                            _ => a,
++                        });
+                     }
+                     // Pre-materialize any non-word constant args into stack slots
+                     let mut const_depths: Vec<Option<u64>> = Vec::with_capacity(arg_ops.len());
+@@ -2300,7 +2958,7 @@
+                         } else if let Some(Some(cd)) = const_depths.get(ai).copied() {
+                             self.b.sub_const(X9, FP, cd);
+                         } else if let Operand::Copy(l) = op {
+-                            self.b.sub_const(X9, FP, self.home(l).depth);
++                            self.argument_address(self.home(l), X9);
+                         }
+                         self.b
+                             .store_at(Width::B64, X9, SP, ((ai.wrapping_sub(6)) as i64).wrapping_mul(8));
+@@ -2319,14 +2977,15 @@
+                         } else if let Some(Some(cd)) = const_depths.get(ai).copied() {
+                             self.b.sub_const(reg, FP, cd);
+                         } else if let Operand::Copy(l) = op {
+-                            self.b.sub_const(reg, FP, self.home(l).depth);
++                            self.argument_address(self.home(l), reg);
+                         }
+                         ai = ai.wrapping_add(1);
+                     }
  
                      // Hidden indirect-return pointer in X8 (RES_REG)
                      let rh = self.home(to);
@@ -2187,7 +2545,7 @@
                          self.b.sub_const(RES_REG, FP, rh.depth);
                      }
                      if let Some(key) = direct {
-@@ -2334,6 +2805,7 @@
+@@ -2334,6 +2993,7 @@
                      } else {
                          self.b.emit(blr(X16));
                      }
@@ -2195,7 +2553,7 @@
                      if rh.is_word && rh.size > 0 {
                          self.store_word(to, X0);
                      }
-@@ -2383,7 +2855,7 @@
+@@ -2383,7 +3043,7 @@
                          let other = self.b.new_label();
                          self.b.test(false, other);
                          self.emit_body(&t_body, cur_depth)?;
@@ -2204,7 +2562,7 @@
                          self.b.bind(other);
                          self.emit_body(&f_body, cur_depth)?;
                      }
-@@ -2421,8 +2893,16 @@
+@@ -2421,8 +3081,16 @@
                                      self.b.b_cond(Cond::Eq, albl);
                                      self.b.bind(skip);
                                  } else {
@@ -2223,7 +2581,7 @@
                                      self.b.b_cond(Cond::Eq, albl);
                                  }
                              }
-@@ -2432,14 +2912,14 @@
+@@ -2432,14 +3100,14 @@
  
                      // Fall through to `otherwise`
                      self.emit_body(&otherwise, cur_depth)?;
@@ -2240,7 +2598,7 @@
                          }
                          ai = ai.wrapping_add(1);
                      }
-@@ -2458,12 +2938,12 @@
+@@ -2458,12 +3126,12 @@
                      self.exits.push(l_top);
                      self.emit_body(&inner, cur_depth)?;
                      let _ = self.exits.pop();
@@ -2255,7 +2613,7 @@
                      }
                  }
                  Statement::Return(op) => {
-@@ -2473,9 +2953,7 @@
+@@ -2473,9 +3141,7 @@
                          self.b.load_at(Width::B64, X14, FP, -8);
                          self.write_operand_to(op, X14, 0)?;
                      }
@@ -2266,30 +2624,32 @@
                  }
                  Statement::Label(n) => {
                      if let Some(&lbl) = self.resume_labels.get(n as usize) {
-@@ -2555,6 +3033,8 @@
+@@ -2555,6 +3221,9 @@
              align: al,
              ty: c,
              is_word: is_word_type(types, c),
 +            direct: false,
 +            call_only: false,
++            indirect: false,
          });
      }
      for vty in func.variables.clone() {
-@@ -2573,9 +3053,13 @@
+@@ -2573,9 +3242,14 @@
              align: al,
              ty: c,
              is_word: is_word_type(types, c),
 +            direct: false,
 +            call_only: false,
++            indirect: false,
          });
      }
  
-+    cursor = compact(func, &mut homes, cursor);
++    cursor = compact(func, &mut homes, cursor, foreign_adapters);
 +
      // Reserve 16-byte scratch slot right after homes
      cursor = align_up(cursor.wrapping_add(16), 16);
      let scratch_depth = cursor;
-@@ -2601,6 +3085,7 @@
+@@ -2601,6 +3275,7 @@
          result_is_word,
          b: CodeBuf::new(),
          exits: Vec::new(),
@@ -2297,7 +2657,27 @@
          resume_labels: Vec::new(),
          scratch_depth,
          armv80_atomics,
-@@ -2674,9 +3159,16 @@
+@@ -2608,6 +3283,10 @@
+ 
+     // ---- Prologue: stack limit check, frame setup, then arguments directly to homes.
+     ctx.b.short_branches = short_branches;
++    if ctx.frameless(func)? {
++        ctx.b.resolve_labels();
++        return Ok(ctx.b);
++    }
+     let ok_stack = ctx.b.new_label();
+     ctx.b.sub_const(X9, SP, frame_total.wrapping_add(16));
+     ctx.b.emit(cmp_reg(X9, LIMIT_REG));
+@@ -2636,7 +3315,7 @@
+                 ctx.b.load_at(Width::B64, X11, FP, off);
+                 X11
+             };
+-            if h.is_word {
++            if h.is_word || h.indirect {
+                 ctx.b.store_at(Width::from_bytes(h.size), source, FP, neg_off(h.depth));
+             } else {
+                 ctx.b.copy_fixed(FP, neg_off(h.depth), source, 0, h.size);
+@@ -2674,9 +3353,16 @@
      }
  
      ctx.emit_body(&func.body, cursor)?;
@@ -2311,7 +2691,7 @@
 +        ctx.b.emit(RET);
 +    }
 +    let ranges: Vec<(u64, u64)> = ctx.homes.iter()
-+        .map(|h| (h.depth, if h.direct { 0 } else { h.size })).collect();
++        .map(|h| (h.depth, if h.direct { 0 } else if h.indirect { 8 } else { h.size })).collect();
 +    let ends = ctx.b.promote(entry, &ranges);
 +    ctx.b.simplify_copies(&ends);
      ctx.b.resolve_labels();

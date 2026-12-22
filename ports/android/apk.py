@@ -157,27 +157,13 @@ def runtime_digest(obj):
     return digest.hexdigest()
 
 
-def ui_digest(dest, graph):
-    dev = arm64.dev
-    digest = hashlib.sha256(repr(graph).encode())
-    # android-crate uses the combined frontend inside arm64-link. Neither
-    # the standalone frontend nor the standard library bodies are inputs.
-    inputs = [Path(__file__), Path(arm64.__file__), arm64.OUT / 'arm64-link',
-              *sorted((dev.SDK / 'lib').glob('*.rt[ic]')), *sorted((ROOT / 'sdk/ui').rglob('*.rt'))]
-    for label, _, _ in graph:
-        inputs.extend(dest / (label.name + ext) for ext in ('.rti', '.rtc', '.rtb'))
-    for path in inputs:
-        digest.update(os.fsencode(path.relative_to(ROOT)) + b'\0' + incremental.digest(path))
-    return digest.hexdigest()
-
-
 def ui_prefix(folder, graph):
     dest = ROOT / 'sdk/android'
     stamp = dest / 'ui.sha256'
     if not stamp.is_file():
         return 0
     try:
-        if stamp.read_text().strip() != ui_digest(dest, graph):
+        if stamp.read_text().strip() != arm64.dev.android_ui_digest():
             return 0
     except FileNotFoundError:
         return 0
@@ -200,7 +186,15 @@ def package_runtimes():
         for label, _, _ in graph:
             for suffix in ('.rti', '.rtc', '.rtb'):
                 (stage / (label.name + suffix)).replace(dest / (label.name + suffix))
-    (dest / 'ui.sha256').write_text(ui_digest(dest, graph) + '\n')
+    (dest / 'ui.sha256').write_text(arm64.dev.android_ui_digest() + '\n')
+    # Compile Android callbacks once per kit, not once per user's first build.
+    # The bridge has no generated resources, project name or app permissions.
+    OUT.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=dest) as folder:
+        dex = runtime_dex(Path(folder))
+    (dest / 'device.dex').write_bytes(dex)
+    (dest / 'device.sha256').write_text(bridge_digest(dex) + '\n')
+    (OUT / 'device.cache').unlink()
     for backend in ('gpu', 'vulkan'):
         obj = dest / (backend + '.o')
         with TemporaryDirectory(dir=dest) as folder:
@@ -502,10 +496,19 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
             shared('libscene.so', compile_units([renderer], draw), *adapters, PORT / 'gpu.c')]
 
 
+def bridge_digest(data):
+    return hashlib.sha256(incremental.digest(PORT / 'src/DeviceActivity.java') + data).hexdigest()
+
+
 def runtime_dex(work, resources=None):
     # The widget host and the optional NativeActivity callback bridge
     # are disjoint. Ordinary native apps include neither.
     bridge = PORT / 'src/DeviceActivity.java'
+    packaged = ROOT / 'sdk/android/device.dex'
+    if resources is None and packaged.is_file() and packaged.with_suffix('.sha256').is_file():
+        data = packaged.read_bytes()
+        if bridge_digest(data) == packaged.with_suffix('.sha256').read_text().strip():
+            return data
     sources = [bridge] if resources is None else [
         *sorted(p for p in (PORT / 'src').glob('*.java') if p != bridge), resources]
     compiler = shutil.which('javac')
@@ -647,7 +650,7 @@ def link_resources(work, unsigned, name, package_id, activity, native_text, vulk
 
 
 @contextmanager
-def debug_session(cache, *, watch=False):
+def debug_session(cache, *, watch=False, single=False):
     """Overlap keystore loading with compilation. Only local debug builds use this JVM."""
     javac = shutil.which('javac')
     if not javac:
@@ -703,7 +706,19 @@ def debug_session(cache, *, watch=False):
             return session.enter_context(subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
 
         def sign(work):
-            worker = ready.result()
+            # A single-entry cache in the trusted SDK, never in the app tree.
+            # Validate the full unsigned ZIP, signing inputs and signed bytes;
+            # never consult the previous APK supplied by a project.
+            if reuse:
+                with signed.compiling(work / 'signed.apk', tools=[java, jar], flags=[],
+                                      inputs=[work / 'unsigned.apk', OUT / 'debug.p12']) as needed:
+                    if needed:
+                        request(work)
+            else:
+                request(work)
+
+        def request(work):
+            worker = ready.result() if ready else start()
             worker.stdin.write(base64.b64encode(os.fsencode(work)) + b'\n')
             worker.stdin.flush()
             if worker.stdout.readline() != b'verified\n':
@@ -712,7 +727,18 @@ def debug_session(cache, *, watch=False):
         # A clean build must not wait for javac before starting native code.
         # Join the starter before closing the child's pipes, even on compile errors.
         with ThreadPoolExecutor(max_workers=1) as starter:
-            ready = starter.submit(start)
+            reuse = single and cache
+            defer = False
+            if reuse:
+                java = Path(shutil.which('java') or 'java').resolve()
+                helper = PORT / 'DebugSigner.jar'
+                signed = incremental.Objects(OUT / 'objects', [Path(__file__), helper if helper.is_file() else source])
+                previous = signed.directory / 'signed.apk.cache'
+                # Only predict whether to overlap startup. A hit always requires
+                # matching bytes, even for nested modules and restored mtimes.
+                defer = previous.is_file() and Path('main.rt').is_file() and (
+                    Path('main.rt').stat().st_ctime_ns <= previous.stat().st_mtime_ns)
+            ready = None if defer else starter.submit(start)
             yield sign
 
 

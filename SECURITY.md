@@ -4,6 +4,10 @@ Report vulnerabilities through [GitHub private vulnerability reporting](https://
 
 The current release and `main` are the review targets. There is no long-term support branch or guaranteed response time.
 
+## Android kits
+
+Authenticate the installer as well as the archive. Keep the installation private: it contains a disposable debug identity and may cache the last signed debug APK. Never distribute the installation directory; distribute only artifacts produced by `ports/android/package.sh`. Use a separate protected release keystore. Hot reload gives an authorized ADB host permission to replace native code in a debug process; use only trusted hosts and devices. No Android binary or renderer is covered by an AnTT proof.
+
 ## Use with trusted inputs only
 
 Rattle and AnTT are research software. Upstream documents [known holes and assumptions](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md). Do not use rattle-lsp to run or verify hostile code, or as the sole approval gate for production or safety-critical changes. The server itself is built without proofs.

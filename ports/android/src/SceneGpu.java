@@ -53,7 +53,7 @@ final class SceneGpu {
         R.drawable.ic_arrow_back_ios_new, R.drawable.ic_chevron_right
     };
     private final Mask[] icons = new Mask[ICONS.length];
-    private final TextPaint[] fonts = new TextPaint[SIZES.length];
+    private final TextPaint[] fonts = new TextPaint[SIZES.length + 65 * 3];
     private final HashMap<String, Mask>[] cache;
     private int nextX, nextY, line;
     private Bitmap scratch;
@@ -85,9 +85,12 @@ final class SceneGpu {
         if (fonts[i] != null) return fonts[i];
         cache[i] = new HashMap<>();
         TextPaint font = fonts[i] = new TextPaint(Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
-        font.setTextSize(sp(SIZES[i]));
+        int custom = i - SIZES.length;
+        int weight = custom < 0 ? (i == 2 ? 0 : 1) : custom % 3;
+        font.setTextSize(sp(custom < 0 ? SIZES[i] : 8 + custom / 3));
         font.setColor(Color.WHITE);
-        if (i != 2) font.setTypeface(Typeface.create("sans-serif-medium", 0));
+        if (weight == 1) font.setTypeface(Typeface.create("sans-serif-medium", 0));
+        if (weight == 2) font.setTypeface(Typeface.DEFAULT_BOLD);
         if (i == 4) font.setLetterSpacing(-.035f);
         return font;
     }

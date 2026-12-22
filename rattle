@@ -3,6 +3,7 @@
 """Create, build and run native Rattle applications for Android."""
 
 import argparse
+import json
 import fcntl
 import os
 import re
@@ -23,12 +24,56 @@ def app_name(name):
     return name
 
 
-def new(folder):
+def doctor(install):
+    """Check a build host without creating a project or signing key."""
+    if not (apk.arm64.OUT / 'arm64-link').is_file():
+        raise ValueError('missing ARM64 compiler; run ./ports/arm64/setup.sh or reinstall the SDK')
+    kit = ROOT / 'sdk/android'
+    if kit.is_dir() and (kit / 'ui.sha256').read_text().strip() != apk.arm64.dev.android_ui_digest():
+        raise ValueError('the UI library does not match this SDK; reinstall it')
+    subprocess.run(['bwrap', '--unshare-all', '--die-with-parent', '--ro-bind', '/', '/', '--', '/bin/true'], check=True)
+    for command in ('java', 'javac', 'keytool'):
+        if not shutil.which(command):
+            raise ValueError(f'missing {command}; install a JDK (17 or later) and add its bin directory to PATH')
+    for command in ('java', 'javac'):
+        version = subprocess.check_output([command, '--version'], text=True).splitlines()[0]
+        match = re.search(r'\b(\d+)', version)
+        if not match or int(match[1]) < 17:
+            raise ValueError(f'{command}: JDK 17 or newer required, found {version}')
+    packages = {
+        'platform-tools': [apk.SDK / 'platform-tools/adb'],
+        'platforms;android-36': [apk.ANDROID],
+        f'build-tools;{apk.TOOLS.name}': [apk.TOOLS / file for file in ('aapt2', 'zipalign', 'apksigner',
+                                                                         'lib/apksigner.jar', 'd8', 'lib/d8.jar')],
+        f'ndk;{apk.NDK_ROOT.name}': [apk.clang(apk.ARM), apk.NDK / 'clang', apk.NDK / 'ld.lld',
+                                     apk.NDK_ROOT / 'sources/android/native_app_glue/android_native_app_glue.c'],
+    }
+
+    def missing():
+        return [name for name, paths in packages.items() if not all(p.is_file() for p in paths)]
+
+    needed = missing()
+    if needed and install:
+        manager = apk.SDK / 'cmdline-tools/latest/bin/sdkmanager'
+        if not manager.is_file():
+            manager = shutil.which('sdkmanager')
+        if not manager:
+            raise ValueError('install Android command-line tools and put sdkmanager on PATH')
+        subprocess.run([manager, f'--sdk_root={apk.SDK}', *needed], check=True)
+        needed = missing()
+    if needed:
+        raise ValueError(f'missing under {apk.SDK}: {", ".join(needed)}; check ANDROID_HOME or run '
+                         '`rattle doctor --install-android`')
+    print(f'{version}; Android SDK: {apk.SDK}; NDK: {apk.NDK_ROOT.name}')
+    print('Ready to build ARM64 APKs. Use `rattle new my-app` to get started.')
+
+
+def new(folder, template):
     name = app_name(folder.name)
     package = 'com.example.' + name.replace('-', '_')
-    template = (ROOT / 'examples/reading.rt').read_bytes()
+    source = (ROOT / 'examples' / (template + '.rt')).read_bytes()
     folder.mkdir()
-    (folder / 'main.rt').write_bytes(template)
+    (folder / 'main.rt').write_bytes(source)
     (folder / 'rattle.toml').write_text(f'name = "{name}"\npackage = "{package}"\n'
                                         'version_code = 1\nversion_name = "1.0"\n')
     (folder / '.gitignore').write_text('/build/\n*.jks\n*.p12\n')
@@ -152,9 +197,15 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--version', action='version', version='rattle ' + (ROOT / 'ports/android/VERSION').read_text().strip())
     commands = parser.add_subparsers(dest='command', required=True)
     create = commands.add_parser('new', help='create a project in a new directory')
     create.add_argument('folder', type=Path)
+    create.add_argument('--template', choices=['reading', 'studio'], default='reading', help='starter application')
+    health = commands.add_parser('doctor', help='check the Android build environment')
+    health.add_argument('--install-android', action='store_true', help='request missing packages through sdkmanager')
+    commands.add_parser('check', help='check this app with the Rattle compiler, without Android tools')
+    commands.add_parser('lsp', help='serve the current project over LSP on stdio')
     build = commands.add_parser('build', allow_abbrev=False, help='package an APK in build/')
     build.add_argument('format', choices=['apk'])
     build.add_argument('--abi', choices=apk.TRIPLES, default=apk.ARM)
@@ -169,7 +220,7 @@ def main():
     run.set_defaults(release=False, keystore=None, alias=None)
     for command in (run, build):
         command.add_argument('--watch', action='store_true', help='rebuild debug APK on source, manifest or image saves')
-        command.add_argument('--no-cache', action='store_true', help='recompile all native objects without using the cache')
+        command.add_argument('--no-cache', action='store_true', help='skip mutable native object and signature caches')
         command.add_argument('--llvm', type=Path, help='path to the patched Android rattle-arm64 translator')
         command.add_argument('--vulkan', action='store_true', help='use Vulkan instead of GLES 3')
         command.add_argument('--native-text', action='store_true', help='use the optional API 29+ text libraries')
@@ -178,7 +229,21 @@ def main():
     os.umask(0o077)
     try:
         if args.command == 'new':
-            new(args.folder)
+            new(args.folder, args.template)
+        elif args.command == 'doctor':
+            doctor(args.install_android)
+        elif args.command == 'lsp':
+            server = ROOT / 'lsp/dev.py'
+            os.execv(server, [str(server), '--stdio', '--workspace', str(Path.cwd())])
+        elif args.command == 'check':
+            project()
+            report = subprocess.run([ROOT / 'lsp/dev.py', 'diagnostics', '--workspace', Path.cwd()], stdout=subprocess.PIPE)
+            sys.stdout.buffer.write(report.stdout)
+            if report.returncode:
+                sys.exit(1)
+            result = json.loads(report.stdout)
+            if result['status'] != 'checked' or result['coverage']['errors']:
+                sys.exit(1)
         else:
             if args.watch and args.release:
                 parser.error('--watch is only for debug builds')
@@ -189,7 +254,7 @@ def main():
             elif args.release:
                 android(args, signing)
             else:
-                with apk.debug_session(not args.no_cache) as sign:
+                with apk.debug_session(not args.no_cache, single=True) as sign:
                     android(args, None, sign)
     except KeyboardInterrupt:
         sys.exit(130)

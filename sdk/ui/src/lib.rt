@@ -21,6 +21,25 @@ pub use gesture::{Direction, Gesture, GesturePhase, Gestures};
 pub use navigation::{Changes, Navigator};
 pub use text_list::TextList;
 
+/// Borrowed only for one worker invocation, never a handle to the application.
+pub struct Task<'a> {
+    id: u32,
+    cancel: Option<&'a core::sync::atomic::AtomicU32>,
+}
+
+impl<'a> Task<'a> {
+    pub fn id(&self) -> u32 { self.id }
+
+    /// Poll between chunks of CPU work. On cancellation return immediately;
+    /// neither a partial result nor a late successful one will be delivered.
+    pub fn cancelled(&self) -> bool {
+        match self.cancel {
+            Some(flag) => flag.load(core::sync::atomic::Ordering::Acquire) != 0,
+            None => false,
+        }
+    }
+}
+
 /// The model lives in place between events. Only save/restore crosses a process boundary.
 pub trait Application: Drop {
     type Message: Copy;
@@ -45,8 +64,11 @@ pub trait Application: Drop {
     /// Called after a SQLite-backed model has opened or been reattached.
     fn database_open(&mut self) -> Reply { Reply::QUIET }
     /// Snapshot on the UI thread, compute on an isolated worker, then
-    /// deliver only the newest result in each lane on the UI thread.
+    /// deliver only the newest result in each replaceable lane on the UI thread.
     fn request(&self, _id: u32, _out: &mut Writer) {}
+    /// Override this instead of work for cooperative cancellation. The host
+    /// cancels on lane replacement, explicit cancellation, page exit or shutdown.
+    fn task(task: &Task, input: &mut Reader, out: &mut Writer) { Self::work(task.id(), input, out); }
     fn work(_id: u32, _input: &mut Reader, _out: &mut Writer) { panic!("missing Application::work"); }
     fn completed(&mut self, _id: u32, _result: &mut Reader) -> Reply { panic!("missing Application::completed"); }
 
@@ -79,7 +101,7 @@ pub enum Event<'a, M: Copy> {
 pub struct Reply {
     pub(crate) flags: u32,
     pub(crate) dirty: u32,
-    pub(crate) commands: [u32; 4],
+    pub(crate) commands: [u64; 4],
 }
 
 impl Reply {
@@ -113,34 +135,51 @@ impl Reply {
         self
     }
     // The four ordinary lanes and the serial storage/device lanes have
-    // independent lifetimes. One frame may submit up to four commands.
-    fn queue(mut self, lane: u32, kind: u32, id: u32) -> Self {
+    // independent lifetimes. Lane 6 encodes a group cancellation, not a
+    // worker. One frame may submit up to four commands, in order.
+    fn queue(mut self, lane: u32, kind: u32, id: u32, group: u32) -> Self {
         assert!(id <= 0x00ff_ffff && (id != 0 || kind == 1 << 28));
         assert!(self.flags & 0x00ff_ffff == 0 && (self.flags & (1 << 29) == 0 || self.commands[0] != 0));
         for command in &mut self.commands {
             if *command == 0 {
-                *command = kind | (lane << 24) | id;
+                *command = ((group as u64) << 32) | (kind | (lane << 24) | id) as u64;
                 self.flags |= (1 << 29) | (1 << 27);
                 return self;
             }
-            assert!((*command >> 24) & 7 != lane);
+            assert!(lane == 6 || (*command >> 24) & 7 != lane as u64);
         }
         panic!("too many commands")
     }
     pub fn run_on(self, lane: u32, id: u32) -> Self {
         assert!(lane < 4);
-        self.queue(lane, 0, id)
+        self.queue(lane, 0, id, 0)
     }
     pub fn http_on(self, lane: u32, id: u32) -> Self {
         assert!(lane < 4);
-        self.queue(lane, 1 << 31, id)
+        self.queue(lane, 1 << 31, id, 0)
     }
     pub fn cancel_on(self, lane: u32) -> Self {
         assert!(lane < 4);
-        self.queue(lane, 1 << 28, 0)
+        self.queue(lane, 1 << 28, 0, 0)
     }
-    pub fn database(self, id: u32) -> Self { self.queue(4, 1 << 30, id) }
-    pub fn device(self, id: u32) -> Self { self.queue(5, 1 << 29, id) }
+    /// Give related compute and HTTP jobs a shared, nonzero cancellation key.
+    /// Reusing a lane still supersedes only that lane's previous job.
+    pub fn run_in(self, group: u32, lane: u32, id: u32) -> Self {
+        assert!(group != 0 && lane < 4);
+        self.queue(lane, 0, id, group)
+    }
+    pub fn http_in(self, group: u32, lane: u32, id: u32) -> Self {
+        assert!(group != 0 && lane < 4);
+        self.queue(lane, 1 << 31, id, group)
+    }
+    /// Cancel current members only. Chain new work after this command to
+    /// replace a whole group. Database and device requests never belong to it.
+    pub fn cancel_group(self, group: u32) -> Self {
+        assert!(group != 0);
+        self.queue(6, 1 << 28, 0, group)
+    }
+    pub fn database(self, id: u32) -> Self { self.queue(4, 1 << 30, id, 0) }
+    pub fn device(self, id: u32) -> Self { self.queue(5, 1 << 29, id, 0) }
     pub fn clear(mut self, key: u32) -> Self {
         assert!(key > 0 && key <= 0x00ff_ffff && self.flags & (1 << 29) == 0);
         self.flags = (self.flags & 0xff00_0000) | key;

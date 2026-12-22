@@ -76,9 +76,9 @@ with TemporaryDirectory() as tmp:
     (project / 'logic.rt').write_text('pub mod slider;\n')
     slider = project / 'logic' / 'slider.rt'
     slider.parent.mkdir()
-    slider.write_text('pub fn reset() -> u32 { 25 }\n')
+    slider.write_text('pub fn reset() -> u32 { 2500 }\n')
     original = original.replace('pub struct App', 'mod logic;\npub struct App').replace(
-        'Press(2) => 25', 'Press(2) => logic::slider::reset()')
+        'Press(2) => 2500', 'Press(2) => logic::slider::reset()')
     source.write_text(original)
     cmd = [cli, 'run', 'android', '--hot', '--serial', args.serial]
     if args.llvm:
@@ -100,9 +100,9 @@ with TemporaryDirectory() as tmp:
             change(new + '\npub fn broken() -> bool { 7u32 }\n', 'bool')
             change(original)
             change('pub fn reset() -> u32 { false }\n', 'bool', file=slider)
-            change('pub fn reset() -> u32 { 25 }\n', file=slider)
-            change(new.replace('VERSION: u32 = 1', 'VERSION: u32 = 2'), 'incompatible snapshot')
-            change(new.replace('level <= 100', 'level <= 10'), 'incompatible snapshot')
+            change('pub fn reset() -> u32 { 2500 }\n', file=slider)
+            change(new.replace('VERSION: u32 = 2', 'VERSION: u32 = 3'), 'incompatible snapshot')
+            change(new.replace('level <= 10000', 'level <= 1000'), 'incompatible snapshot')
             change(new.replace('scene_only() -> bool { true }', 'scene_only() -> bool { false }'),
                    'configuration changed')
             if screen(True, True) != dragged:
@@ -114,7 +114,7 @@ with TemporaryDirectory() as tmp:
             previous, button = screen(True, True)
             # The in-memory layout changes; only the serialized contract is stable.
             extended = (new.replace('App { level:', 'App { extra: u64, level:')
-                        .replace('Self { level: 25 }', 'Self { extra: 1, level: 25 }')
+                        .replace('Self { level: 2500 }', 'Self { extra: 100, level: 2500 }')
                         .replace('Some(Self { level })', 'Some(Self { extra: 1, level })')
                         .replace('logic::slider::reset()', 'logic::slider::reset() + self.extra as u32'))
             change(extended)
@@ -125,11 +125,11 @@ with TemporaryDirectory() as tmp:
             # installed SDK. Its lock must not block an in-process update.
             with (cli.parent / 'build/android/.lock').open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                change('pub fn reset() -> u32 { 69 }\n', file=slider)
+                change('pub fn reset() -> u32 { 6900 }\n', file=slider)
             shell('input tap 375 478')
             changed, _ = screen(True, False)
             change(original)
-            change('pub fn reset() -> u32 { 25 }\n', file=slider)
+            change('pub fn reset() -> u32 { 2500 }\n', file=slider)
             if screen(True, False) != (changed, button):
                 raise AssertionError('second generation failed to restore')
             shell('input tap 375 478')

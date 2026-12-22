@@ -209,6 +209,11 @@ static const char *replace(struct host *h, const char *path, long expected) {
     // publishes it only after validating all rows, controls and overlays.
     h->model = next->bytes;
     if (!rattle_entry((uint8_t *)h, ADOPT, (uint32_t)frame, 0)) {
+        // database_open may have submitted part of a command batch before
+        // a later request failed. No old jobs were live at the busy gate.
+        // Retire the candidate's callbacks and code before dlclose.
+        rattle_schedule(h, 0, 0);
+        jobs_close(h);
         h->model = old->bytes;
         goto reject;
     }

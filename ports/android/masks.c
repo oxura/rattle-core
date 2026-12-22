@@ -106,8 +106,13 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
     jclass paint = CLASS("android/graphics/Paint");
     VOID(h->paint, METHOD(paint, "setTextSize", "(F)V"), (double)px);
     VOID(h->paint, METHOD(paint, "setLetterSpacing", "(F)V"), style == 4 ? -0.035 : 0.0);
-    OBJ(h->paint, METHOD(paint, "setTypeface", "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;"),
-        style == 2 ? NULL : h->medium);
+    jobject face = style == 2 ? NULL : h->medium;
+    if (style == 6) {
+        jclass family = CLASS("android/graphics/Typeface");
+        face = (*e)->GetStaticObjectField(e, family,
+            (*e)->GetStaticFieldID(e, family, "DEFAULT_BOLD", "Landroid/graphics/Typeface;"));
+    }
+    OBJ(h->paint, METHOD(paint, "setTypeface", "(Landroid/graphics/Typeface;)Landroid/graphics/Typeface;"), face);
     float measured = (*e)->CallFloatMethod(e, h->paint, METHOD(paint, "measureText", "(Ljava/lang/String;)F"), text);
     if (measured + 3 < *width) *width = (int)measured + 3;
     // measureText rounds each run up. Preserve fractional positions when
@@ -148,11 +153,17 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     uint32_t advance = 0;
     bool fragment = style >= 128 && style < 134;
     if (fragment) style -= 128;
-    if (style >= 6 && style < 256) return 0;
     float px = 0;
-    if (style < 6) {
+    if (style >= 512) {
+        if (style >= 512 + 65 * 3) return 0;
+        static const int weights[] = {2, 1, 6}; // regular, medium, bold
+        px = (8 + (style - 512) / 3) * h->dpi * h->font / 16000.f;
+        style = weights[(style - 512) % 3];
+    } else if (style < 6) {
         static const int sizes[] = {30, 18, 14, 16, 40, 12};
         px = sizes[style] * h->dpi * h->font / 16000.f;
+    } else if (style < 256) return 0;
+    if (style < 256) {
 #ifdef RATTLE_NATIVE_TEXT
         uint64_t mask = text_mask(h, bytes, n, style, px, width);
         if (mask) return mask;

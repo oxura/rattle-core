@@ -6,34 +6,7 @@ use crate::arm64::*;
 use crate::buf::{CodeBuf, Fixup, FixupKind, ItemKey, KIND_FOREIGN_ADAPTER, KIND_FUNCTION,
     KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
 use crate::data::EncodedData;
-use mir::{Entry, IntTy, Operand, PackedFunction, Rvalue, Statement, Ty};
 use std::collections::HashMap;
-
-// Debug builds skip the whole-program MIR optimizer. Summarize only
-// literal returns with no other effects and an unambiguous X0 ABI.
-// The emitter still checks each body. Keep a small leaf for tail jumps.
-fn immediate(body: &PackedFunction) -> Option<u32> {
-    let f = body.get();
-    if !matches!(f.entry, Entry::Start)
-        || !matches!(f.result, Ty::Unit | Ty::Bool | Ty::Usize | Ty::Int(IntTy::U32 | IntTy::U64)) {
-        return None;
-    }
-    let mut code = f.body;
-    let (ty, value) = match code.next()? {
-        Statement::Return(Operand::Constant(ty, bits)) => (ty, bits),
-        Statement::Assign(local, Rvalue::Operand(Operand::Constant(ty, bits))) => {
-            if !matches!(code.next()?, Statement::Return(Operand::Copy(i)) if i == local) { return None; }
-            (ty, bits)
-        }
-        _ => return None,
-    };
-    if ty != f.result || !code.is_empty() { return None; }
-    for lane in 0..4u32 {
-        let part = (value >> (16 * lane)) & 65535;
-        if part << (16 * lane) == value { return Some(movz(X0, part as u32, lane)); }
-    }
-    None
-}
 
 const HEADER: usize = 64;
 const TEXT: u32 = 1;
@@ -41,6 +14,7 @@ const TEXT: u32 = 1;
 const RODATA: usize = 0;
 const DATA: usize = 1;
 const RELRO: usize = 2;
+const BSS: usize = 3;
 
 const ABS64: u32 = 257;
 const ADR_PREL_PG_HI21: u32 = 275;
@@ -127,18 +101,34 @@ impl Data {
     }
 }
 
+// These facts are about the final monomorphized instructions, not
+// source names or MIR syntax. Recompute them even on a cache hit.
+#[derive(Clone, Copy)]
+enum Summary {
+    Body,
+    Leaf(u32),
+    Forward(ItemKey),
+}
+
+#[derive(Clone, Copy)]
+struct Label {
+    address: usize,
+    summary: Summary,
+}
+
 #[derive(Drop)]
 pub(super) struct Writer {
     // The text section starts immediately after the ELF header and grows
     // in place. All instruction positions below are relative to .text.
     image: Vec<u8>,
     split: bool,
-    labels: HashMap<ItemKey, (usize, Option<u32>)>,
-    leaf: Option<u32>,
+    labels: HashMap<ItemKey, Label>,
+    pending: Option<ItemKey>,
     branches: Vec<(usize, ItemKey, bool)>,
     text_relocs: Vec<Relocation>,
     statics: HashMap<u64, (usize, u64)>,
-    data: [Data; 3],
+    data: [Data; 4],
+    bss_size: usize,
     names: Vec<u8>,
     globals: Vec<u8>,
     imports: HashMap<String, u32>,
@@ -159,14 +149,16 @@ impl Writer {
         symbol(&mut globals, string(&mut names, export), 0x12, 2, TEXT, trap as u64);
         let mut labels = HashMap::new();
         for id in [RT_OVERFLOW, RT_PANIC] {
-            labels.insert(ItemKey { kind: KIND_RUNTIME, id, extra: 0 }, (trap, None));
+            labels.insert(ItemKey { kind: KIND_RUNTIME, id, extra: 0 },
+                          Label { address: trap, summary: Summary::Body });
         }
         image.extend_from_slice(&brk(1).to_le_bytes());
         // The split Android host owns its own .text and .rodata. Keep the
         // replaceable model sections separate all the way through LLD.
         let split = matches!(export, "rattle_model" | "rattle_startup");
-        Writer { image, split, labels, leaf: None, branches: Vec::new(), text_relocs: Vec::new(), statics: HashMap::new(),
-            data: [Data::new(), Data::new(), Data::new()], names, globals, imports: HashMap::new() }
+        Writer { image, split, labels, pending: None, branches: Vec::new(), text_relocs: Vec::new(),
+            statics: HashMap::new(), data: [Data::new(), Data::new(), Data::new(), Data::new()],
+            bss_size: 0, names, globals, imports: HashMap::new() }
     }
 
     pub(super) fn instruction(&mut self, word: u32) {
@@ -186,30 +178,18 @@ impl Writer {
         self.instruction(if link { bl_rel(0) } else { b_rel(0) });
     }
 
-    pub(super) fn label(&mut self, key: ItemKey, body: Option<&PackedFunction>) {
-        let value = if self.split { body.and_then(immediate) } else { None };
-        self.labels.insert(key, (self.image.len() - HEADER, value));
-        self.leaf = value;
-    }
-
-    fn literal_leaf(&mut self, fixups: &[Fixup]) -> bool {
-        if let Some(word) = self.leaf.take() && fixups.is_empty() {
-            self.instruction(word);
-            self.instruction(RET);
-            return true;
-        }
-        false
+    pub(super) fn label(&mut self, key: ItemKey) {
+        self.labels.insert(key, Label { address: self.image.len() - HEADER, summary: Summary::Body });
+        if self.split && key.kind == KIND_FUNCTION { self.pending = Some(key); }
     }
 
     pub(super) fn function(&mut self, code: &CodeBuf) -> Result<(), String> {
-        if self.literal_leaf(&code.fixups) { return Ok(()); }
         let start = self.image.len() - HEADER;
         words(&mut self.image, &code.words)?;
         self.fixups(start, &code.fixups)
     }
 
     pub(super) fn cached(&mut self, bytes: &[u8], fixups: &[Fixup]) -> Result<(), String> {
-        if self.literal_leaf(fixups) { return Ok(()); }
         let start = self.image.len() - HEADER;
         self.image.extend_from_slice(bytes);
         self.fixups(start, fixups)
@@ -217,6 +197,22 @@ impl Writer {
 
     #[partial]
     fn fixups(&mut self, start: usize, fixups: &[Fixup]) -> Result<(), String> {
+        if let Some(key) = self.pending.take() {
+            // The frameless emitter produces position-independent leaves.
+            // A complete body of one operation and RET can replace a BL
+            // in its original slot; even a spilled input is at the same SP.
+            let (ops, _) = self.image[HEADER + start..].as_chunks::<4>();
+            let summary = match ops {
+                [ret] if fixups.is_empty() && u32::from_le_bytes(*ret) == RET => Summary::Leaf(NOP),
+                [op, ret] if fixups.is_empty() && u32::from_le_bytes(*ret) == RET =>
+                    Summary::Leaf(u32::from_le_bytes(*op)),
+                [_] if fixups.len() == 1 && fixups[0].target.kind == KIND_FUNCTION
+                    && matches!(fixups[0].kind, FixupKind::Branch { link: false }) =>
+                    Summary::Forward(fixups[0].target),
+                _ => Summary::Body,
+            };
+            if let Some(label) = self.labels.get_mut(&key) { label.summary = summary; }
+        }
         let mut end = start;
         for fix in fixups {
             let at = start + fix.word_idx * 4;
@@ -251,9 +247,16 @@ impl Writer {
     pub(super) fn data(&mut self, id: u64, data: EncodedData) {
         // Immutable tables with pointers are writable only until the
         // dynamic loader has applied R_AARCH64_RELATIVE relocations.
-        let section = if data.writable { DATA } else if data.relocs.is_empty() { RODATA } else { RELRO };
+        let section = if super::zero_fill(&data) { BSS } else if data.writable { DATA }
+            else if data.relocs.is_empty() { RODATA } else { RELRO };
         let dest = &mut self.data[section];
         dest.alignment = dest.alignment.max(data.align as usize);
+        if section == BSS {
+            let base = crate::align_up(self.bss_size as u64, data.align);
+            self.statics.insert(id, (BSS, base));
+            self.bss_size = base as usize + data.bytes.len();
+            return;
+        }
         pad(&mut dest.bytes, data.align as usize);
         let base = dest.bytes.len();
         self.statics.insert(id, (section, base as u64));
@@ -266,16 +269,28 @@ impl Writer {
     #[partial]
     pub(super) fn finish(mut self, stats: &mut String) -> Result<Vec<u8>, String> {
         let mut folded = 0usize;
-        for (at, target, link) in self.branches {
-            let Some(&(address, value)) = self.labels.get(&target) else { return Err(String::from("scalar: unresolved branch")); };
+        let mut path = Vec::new();
+        for (at, mut target, link) in self.branches {
+            // Collapse each chain once. Removing the edge before following
+            // it also terminates on a cycle of non-returning tail calls.
+            let resolved = loop {
+                let Some(label) = self.labels.get_mut(&target) else {
+                    return Err(String::from("scalar: unresolved branch"));
+                };
+                let Summary::Forward(next) = label.summary else { break *label; };
+                label.summary = Summary::Body;
+                path.push(target);
+                target = next;
+            };
+            while let Some(key) = path.pop() { self.labels.insert(key, resolved); }
             // Decide at final fixup, not when caching a caller: editing just
             // the callee must undo or change the substitution immediately.
-            if link && let Some(word) = value {
+            if link && let Summary::Leaf(word) = resolved.summary {
                 patch(&mut self.image, HEADER + at, word);
                 folded += 1;
                 continue;
             }
-            let delta = (address as i64 - at as i64) / 4;
+            let delta = (resolved.address as i64 - at as i64) / 4;
             if delta < -(1 << 25) || delta >= 1 << 25 {
                 return Err(String::from("scalar: branch outside signed 26-bit range"));
             }
@@ -288,12 +303,17 @@ impl Writer {
         let code = if self.split { ".rtcode" } else { ".text" };
         let constants = if self.split { ".rtconst" } else { ".rodata" };
         section(&mut headers, string(names, code), 1, 6, HEADER, file.len() - HEADER, 0, 0, 4, 0);
-        let mut indices = [0u32; 3];
-        for (i, name) in [constants, ".data", ".data.rel.ro"].iter().enumerate() {
+        let mut indices = [0u32; 4];
+        for (i, name) in [constants, ".data", ".data.rel.ro", ".bss"].iter().enumerate() {
             let data = &self.data[i];
             // A referenced zero-sized static still needs a section symbol.
             if data.alignment == 0 { continue; }
             indices[i] = (headers.len() / 64) as u32;
+            if i == BSS {
+                // SHT_NOBITS reserves aligned memory, never file contents.
+                section(&mut headers, string(names, name), 8, 3, file.len(), self.bss_size, 0, 0, data.alignment, 0);
+                continue;
+            }
             pad(file, data.alignment);
             section(&mut headers, string(names, name), 1, if i == RODATA { 2 } else { 3 }, file.len(),
                     data.bytes.len(), 0, 0, data.alignment, 0);

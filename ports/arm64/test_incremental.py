@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from build import ROOT, dev, prepare_link
+from build import OUT, ROOT, dev, prepare_link
 
 
 SOURCE = '''#![dialect(Rust)]
@@ -80,6 +80,54 @@ def exercise(work, linker, target):
     print(f'{target}: edited functions, generic calls, imports, constants, statics and layout match clean links')
 
 
+def resident(work, linker):
+    # Only the private leaf changes. Cached wrappers must not retain its
+    # old instruction, or replace a side-effecting call with a constant.
+    app = work / 'main.rt'
+    (work / 'entry.rt').write_text('''#![dialect(Rust)]
+pub fn rattle_entry(p: *mut u8, n: u64, a: u32, _b: u32) -> u64 {
+    app::forward(p, n) ^ (a as u64)
+}
+''')
+    box = dev.SANDBOX + ['--ro-bind', dev.SDK, '/sdk', '--ro-bind', linker or OUT / 'arm64-link', '/link',
+                         '--bind', work, '/work', '--ro-bind', work, '/app', '--chdir', '/work']
+    core = dev.SDK_LIBS[dev.CORE]
+    common = ['bodies', '--library-crates', dev.LIBS, '--interface', core + '.rti',
+              '--codegen-interface', core + '.rtc', '--crate-name']
+    session = [*box, '/link', 'android-session', core + '.rtb', *common, 'app', '--output', 'app.rtb', '/app/main.rt']
+    with subprocess.Popen(session, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
+        def request(command):
+            process.stdin.write(command)
+            process.stdin.flush()
+            response = process.stdout.readline()
+            assert response == b'ok\n', response
+
+        def edit(body):
+            app.write_text('''#![dialect(Rust)]
+pub fn forward(p: *mut u8, n: u64) -> u64 { next(p, n) }
+fn next(p: *mut u8, n: u64) -> u64 { leaf(p, n) }
+fn leaf(p: *mut u8, n: u64) -> u64 { ''' + body + ' }\n')
+            request(b'F')
+            subprocess.run([*box, '/sdk/bin/rattle', *common, 'android_entry', '--interface', 'app.rti',
+                            '--codegen-interface', 'app.rtc', '--output', 'android_entry.rtb', 'entry.rt'], check=True)
+            request(b'L')
+            stats = dict(line.split() for line in (work / 'codegen.stats').read_text().splitlines())
+            program = (work / 'program').read_bytes()
+            subprocess.run([*box, '/link', 'aarch64-model', 'android_entry', 'clean', core + '.rtb',
+                            'app.rtb', 'android_entry.rtb'], check=True)
+            assert program == (work / 'clean').read_bytes(), body
+            return program, int(stats['reused']), int(stats['folded'])
+
+        original, _, initial = edit('n')
+        constant, hits, folded = edit('37')
+        assert original != constant and hits and initial and folded
+        changed, hits, folded = edit('unsafe { *p = n as u8; } 37')
+        assert changed != constant and hits and not folded
+        restored, hits, folded = edit('n')
+        assert restored == original and hits and folded
+    print('aarch64-model: edited leaf behind cached tail calls matches clean links')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--linker', type=Path, help='private test build of arm64-link')
@@ -87,3 +135,5 @@ if __name__ == '__main__':
     for target in ('aarch64-scalar', 'aarch64-obj'):
         with TemporaryDirectory() as folder:
             exercise(Path(folder), args.linker, target)
+    with TemporaryDirectory() as folder:
+        resident(Path(folder), args.linker)

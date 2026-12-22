@@ -256,7 +256,7 @@ def platform_key(translator):
     ui = apk.ROOT / 'sdk/ui'
     paths = [*port.glob('*.c'), *port.glob('*.h'), *(port / 'src').rglob('*.rt'), port / 'src/DeviceActivity.java',
              ui / 'BUILD.bazel', *(ui / 'src').rglob('*.rt'), apk.arm64.OUT / 'arm64-link',
-             apk.arm64.OUT / 'listings.rt', apk.arm64.dev.SDK / 'bin/rattle', apk.NDK / 'clang', apk.NDK / 'ld.lld',
+             apk.arm64.OUT / 'listings.rt', apk.NDK / 'clang', apk.NDK / 'ld.lld',
              *(apk.arm64.dev.SDK / 'lib').glob('*.rt?')]
     if translator:
         paths.append(translator)

@@ -4,17 +4,19 @@ use ui::{Application, Event, Reader, Reply, Screen, Writer};
 use ui::controls::Button;
 use ui::scene::{Align::Center, Element::Text, Style};
 
+// Track the continuous position in hundredths of a percent. Rounding before
+// layout coalesces distinct pointer positions on high-refresh displays.
 pub struct App { level: u32 }
 
 impl Application for App {
     type Message = u32;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
     fn scene_only() -> bool { true }
-    fn init() -> Self { Self { level: 25 } }
+    fn init() -> Self { Self { level: 2500 } }
     fn update(&mut self, event: Event<u32>) -> Reply {
         let next = match event {
             Event::Slide(1, value) => value,
-            Event::Press(2) => 25,
+            Event::Press(2) => 2500,
             _ => return Reply::QUIET,
         };
         if next == self.level { return Reply::QUIET; }
@@ -27,9 +29,9 @@ impl Application for App {
             ui.themed_page(1, t);
             ui.panel(1, ui.scaled(56), &Text(Style::Title, Center, t.ink, "Level"));
         }
-        let text = ui::Text::<4>::number("", self.level, "%").unwrap();
+        let text = ui::Text::<4>::number("", (self.level + 50) / 100, "%").unwrap();
         ui.panel(2, ui.scaled(64), &Text(Style::Amount, Center, t.ink, text.as_str()));
-        ui.slider(3, 1, t, "Level control", self.level, 100);
+        ui.slider(3, 1, t, "Level control", self.level, 10000);
         if !matches!(ui.changed_control(), Some(1)) {
             ui.action_button(4, 2, t, Button::Primary, "Reset");
         }
@@ -37,6 +39,6 @@ impl Application for App {
     fn save(&self, out: &mut Writer) { out.word(self.level); }
     fn restore(input: &mut Reader) -> Option<Self> {
         let level = input.word()?;
-        if level <= 100 { Some(Self { level }) } else { None }
+        if level <= 10000 { Some(Self { level }) } else { None }
     }
 }

@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A live print designer. Everything, including the illustration, is Rattle.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use ui::controls::{solid, Theme};
+use ui::scene::{Align::*, Cell, Element, Element::*, Layer, Material, Weight::*};
+
+pub struct App { palette: u8, eclipse: u32, ripples: bool }
+
+#[derive(Clone, Copy)]
+pub enum Edit { Palette(u8), Eclipse, Ripples, Reset }
+
+struct Ink { sky: u32, haze: u32, sun: u32, glow: u32, moon: u32, sea: u32, accent: u32 }
+
+fn wash(from: u32, to: u32, radius: u16) -> Element<'static> {
+    Surface(Material { from, to, radius, shadow: 0 }, &Space)
+}
+
+impl App {
+    fn inks(&self) -> Ink {
+        match self.palette {
+            0 => Ink { sky: 0xff33224c, haze: 0xffda536a, sun: 0xfffff3b9, glow: 0xffff782e,
+                moon: 0xff4d274e, sea: 0xff221c40, accent: 0xffa42543 },
+            1 => Ink { sky: 0xff0a2641, haze: 0xff159d9e, sun: 0xffdfffd3, glow: 0xff45ecc5,
+                moon: 0xff103650, sea: 0xff061b36, accent: 0xff00615a },
+            _ => Ink { sky: 0xff481820, haze: 0xfffa762d, sun: 0xfffffee3, glow: 0xffffbd32,
+                moon: 0xff702133, sea: 0xff321324, accent: 0xff9a3900 },
+        }
+    }
+
+    fn theme(&self, ui: &Screen<Edit>) -> Theme {
+        let t = ui.theme();
+        if ui.dark() {
+            Theme { canvas: 0xff131319, surface: 0xff24242d, ink: 0xfff9f5ed, muted: 0xffc8c4ce,
+                accent: self.inks().glow, on_accent: 0xff161621, track: 0xff373742, radius: 14, ..t }
+        } else {
+            Theme { canvas: 0xfffaf8f4, ink: 0xff191a24, muted: 0xff525260,
+                accent: self.inks().accent, track: 0xffe9e5df, radius: 14, ..t }
+        }
+    }
+
+    fn print(&self, ui: &mut Screen<Edit>) {
+        let ink = self.inks();
+        let offset = (self.eclipse * 110 / 10000) as u16;
+        let sky = [
+            Layer(0, 0, 320, 300, wash(ink.sky, ink.haze, 0)),
+            Layer(22, 12, 276, 276, wash(0x16ffffff, 0x12ffffff, 500)),
+            Layer(46, 36, 228, 228, wash(0x16ffffff, 0x24ffffff, 500)),
+            Layer(70, 60, 180, 180, wash(ink.sun, ink.glow, 500)),
+            Layer(172 - offset, 10, 148, 148, wash(ink.moon, ink.sky, 500)),
+            Layer(37, 65, 4, 4, wash(ink.sun, ink.sun, 4)),
+            Layer(62, 36, 2, 2, wash(ink.sun, ink.sun, 2)),
+            Layer(285, 136, 3, 3, wash(ink.sun, ink.sun, 3)),
+            Layer(0, 174, 320, 126, wash(ink.sea, ink.sky, 0)),
+        ];
+        let reflection: [_; 12] = core::array::from_fn(|i| {
+            let row = i as u16;
+            let width = 154 - row * 11;
+            let wobble = if self.ripples { (row * 19 % 31) as i16 - 15 } else { 0 };
+            let x = ((160 - width / 2) as i16 + wobble) as u16;
+            Layer(x, 176 + 5 * row + row * row / 3, width, 3, wash(ink.glow, ink.sun, 3))
+        });
+        let art = [Canvas(320, 300, &sky), Canvas(320, 300, &reflection)];
+        ui.measured_panel(2, &Pin(432, 0, Center, Start, &Stack(&art)));
+    }
+
+    fn amount(&self, ui: &mut Screen<Edit>, t: Theme) {
+        let value = ui::Text::<4>::number("", (self.eclipse + 50) / 100, "%").unwrap();
+        let label = [Cell(0, Type(17, Medium, Start, t.ink, "Eclipse")),
+            Cell(ui.scaled(72), Type(17, Bold, End, t.accent, value.as_str()))];
+        ui.measured_panel(6, &Inset(0, 3, &Row(4, &label)));
+        ui.slider(7, Edit::Eclipse, t, "Eclipse", self.eclipse, 10000);
+    }
+}
+
+impl Application for App {
+    type Message = Edit;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn persistent() -> bool { true }
+    fn init() -> Self { Self { palette: 0, eclipse: 2500, ripples: true } }
+    fn update(&mut self, event: Event<Edit>) -> Reply {
+        match event {
+            Event::Slide(Edit::Eclipse, n) if n != self.eclipse => {
+                self.eclipse = n;
+                return Reply::PATCH.save();
+            }
+            Event::Press(Edit::Palette(p)) if p != self.palette => self.palette = p,
+            Event::Toggle(Edit::Ripples, value) => self.ripples = value,
+            Event::Press(Edit::Reset) => *self = Self::init(),
+            _ => return Reply::QUIET,
+        }
+        Reply::RENDER.save()
+    }
+    fn view(&self, ui: &mut Screen<Edit>) {
+        let t = self.theme(ui);
+        ui.themed_page(1, t);
+        let title = Type(29, Bold, Start, t.ink, "Print studio");
+        let wide = [Cell(0, Type(36, Bold, Start, t.ink, "Print studio")),
+            Cell(ui.scaled(100), Type(14, Regular, End, t.muted, "Solar series"))];
+        ui.measured_panel(1, &Inset(0, 16, &Adaptive(ui.scaled(380) as u16, &title, &Row(12, &wide))));
+        self.print(ui);
+        let swatch = Surface(solid(self.inks().glow, 6), &Space);
+        let caption = [Cell(16, Pin(12, 12, Start, Center, &swatch)),
+            Cell(0, Type(17, Medium, Start, t.ink, "Palette"))];
+        ui.measured_panel(3, &Inset(0, 10, &Row(4, &caption)));
+        let choices = [(Edit::Palette(0), "Dusk"), (Edit::Palette(1), "Tide"), (Edit::Palette(2), "Ember")];
+        if ui.width() >= ui.scaled(192) {
+            ui.tabs(10, t, self.palette as usize, &choices);
+        } else {
+            for (i, &(edit, name)) in choices.iter().enumerate() {
+                let fill = if i == self.palette as usize { t.accent } else { t.canvas };
+                let ink = if i == self.palette as usize { t.on_accent } else { t.ink };
+                ui.scene_action(10 + i as u32, edit, false, ui.scaled(44),
+                    &Surface(solid(fill, 12), &Type(16, Medium, Center, ink, name)));
+            }
+        }
+        ui.panel(5, 12, &Space);
+        self.amount(ui, t);
+        ui.switch(8, Edit::Ripples, t, "Ripples", self.ripples);
+        ui.scene_action(9, Edit::Reset, false, ui.scaled(30) + 30,
+            &Type(16, Medium, Center, t.accent, "Reset print"));
+    }
+    fn redraw(&self, _: Edit, ui: &mut Screen<Edit>) {
+        self.print(ui);
+        let t = self.theme(ui);
+        self.amount(ui, t);
+    }
+    fn save(&self, out: &mut Writer) {
+        out.byte(self.palette);
+        out.word(self.eclipse);
+        out.byte(self.ripples as u8);
+    }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let palette = input.byte()?;
+        let eclipse = input.word()?;
+        let ripples = input.byte()?;
+        if palette > 2 || eclipse > 10000 || ripples > 1 { return None; }
+        Some(Self { palette, eclipse, ripples: ripples == 1 })
+    }
+}

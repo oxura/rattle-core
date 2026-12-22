@@ -23,7 +23,9 @@ class Level : ComponentActivity() {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         setContent {
-            var level by rememberSaveable { mutableIntStateOf(25) }
+            // Rounding every delta feeds quantization errors back into a
+            // continuous drag. Round the visible percentage, not the input.
+            var level by rememberSaveable { mutableFloatStateOf(25f) }
             val ink = Color(0xff122925)
             val green = Color(0xff006953)
             Column(Modifier.fillMaxSize().background(Color(0xfff2f5f4)).padding(24.dp, 12.dp)) {
@@ -31,12 +33,12 @@ class Level : ComponentActivity() {
                     Text("Level", color = ink, fontSize = 30.sp)
                 }
                 Box(Modifier.fillMaxWidth().height(64.dp), Alignment.Center) {
-                    Text("$level%", color = ink, fontSize = 40.sp)
+                    Text("${level.roundToInt()}%", color = ink, fontSize = 40.sp)
                 }
-                Slider(level.toFloat(), { level = it.roundToInt() },
+                Slider(level, { level = it },
                     Modifier.fillMaxWidth().height(52.dp).semantics { contentDescription = "Level control" },
                     valueRange = 0f..100f, colors = SliderDefaults.colors(thumbColor = green, activeTrackColor = green))
-                Button(onClick = { level = 25 }, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).height(50.dp),
+                Button(onClick = { level = 25f }, modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp).height(50.dp),
                     colors = ButtonDefaults.buttonColors(backgroundColor = green), shape = RoundedCornerShape(18.dp)) {
                     Text("Reset", color = Color.White)
                 }

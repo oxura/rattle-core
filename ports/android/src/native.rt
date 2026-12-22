@@ -14,6 +14,8 @@ const PASS: u64 = 9;
 
 // Model operations, not Activity events. PAGE hands an undecided touch
 // back to the existing tap / scroll / navigation recognizer.
+const WORK: u64 = 17;
+const ATTACH: u64 = 1 << 8;
 const CAPTURE: u64 = 19;
 const DRAG: u64 = 20;
 const RELEASE: u64 = 21;
@@ -35,7 +37,7 @@ unsafe extern "C" {
     fn rattle_snapshot(host: *const Host, mode: i32, size: u32, scroll: u32) -> i64;
     fn rattle_edit(host: *const Host, token: u32, title: *const u8, title_n: u32,
         value: *const u8, value_n: u32, limit: u32, search: u32, bounds: *const i32) -> u8;
-    fn rattle_schedule(host: *const Host, id: u32, length: u32) -> u32;
+    fn rattle_schedule(host: *const Host, command: u64, length: u32) -> u32;
 }
 
 impl Host {
@@ -175,19 +177,19 @@ impl Runtime {
             let id = flags & 0x00ff_ffff;
             if id == 0 && flags & (1 << 27) != 0 {
                 for i in 0..4 {
-                    let command = h.model(27, i, 0) as u32;
+                    let command = h.model(27, i, 0);
                     if command == 0 { break; }
                     Self::schedule(h, command)?;
                 }
             } else {
                 let kind = if id == 0 { 1 << 28 } else if flags & (1 << 27) != 0 { 1u32 << 31 } else { 0 };
-                Self::schedule(h, id | kind)?;
+                Self::schedule(h, (id | kind) as u64)?;
             }
         }
         Some(())
     }
-    fn schedule(h: &Host, command: u32) -> Option<()> {
-        let id = command & 0x00ff_ffff;
+    fn schedule(h: &Host, command: u64) -> Option<()> {
+        let id = command as u32 & 0x00ff_ffff;
         let bytes = if id == 0 { 1 } else { h.model(16, id, 0) as u32 };
         if bytes == 0 || unsafe { rattle_schedule(h, command, bytes - 1) } == 0 { return None; }
         Some(())
@@ -561,7 +563,7 @@ impl Runtime {
 
 pub unsafe fn rattle_entry(data: *mut u8, op: u64, a: u32, b: u32) -> u64 {
     if op == 0 { return core::mem::size_of::<Runtime>() as u64; }
-    if op == 17 { return unsafe { android_entry::rattle_entry(data, op, a, b) }; }
+    if op & !ATTACH == WORK { return unsafe { android_entry::rattle_entry(data, op, a, b) }; }
     unsafe {
         let host = &*(data as *const Host);
         if op == 1 { host.engine.write(Runtime::new()); }

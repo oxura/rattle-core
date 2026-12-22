@@ -19,6 +19,15 @@ unsafe impl Sync for Ledger {}
 static STEPS: [u64; 2] = [17, 7];
 static VALUES: [&u64; 2] = [&STEPS[1], &STEPS[0]];
 static LEDGER: Ledger = Ledger { count: UnsafeCell::new(5), step: &STEPS[1] };
+
+// Zero-fill has a real address but takes no space in the object.
+// A writable pointer to it must still have a file-backed relocation.
+struct Scratch(UnsafeCell<[u64; 512]>);
+unsafe impl Sync for Scratch {}
+struct Pointer(UnsafeCell<&'static Scratch>);
+unsafe impl Sync for Pointer {}
+static CLEAR: Scratch = Scratch(UnsafeCell::new([0; 512]));
+static POINTER: Pointer = Pointer(UnsafeCell::new(&CLEAR));
 unsafe extern "C" {
     fn mix(a: f32, b: u64, c: f64, d: i32, e: f32, f: u32, g: f64, h: i64, i: f32,
            j: f64, k: f32, l: f32, m: f64, n: f32, o: i64, p: i64) -> f64;
@@ -36,6 +45,62 @@ fn replace(old: &Page, stamp: u8) -> Page {
 }
 #[inline(never)]
 fn forward(old: &Page, stamp: u8) -> Page { replace(old, stamp) }
+
+#[inline(never)]
+fn tail(value: Page) -> u64 { value.tail }
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Pair { first: u32, second: u32 }
+#[inline(never)]
+fn high_word(pair: Pair) -> u32 { pair.second }
+#[inline(never)]
+fn through(value: Page) -> u64 { tail(value) }
+#[inline(never)]
+fn seventh(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, page: Page) -> u64 { page.head }
+#[inline(never)]
+fn eighth(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: Page, last: u64) -> u64 { last }
+#[inline(never)]
+fn forward_spills(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, page: Page, last: u64) -> u64 {
+    eighth(a, b, c, d, e, f, page, last)
+}
+#[inline(never)]
+fn difference(a: u32, b: u32) -> u32 { a.wrapping_sub(b) }
+#[inline(never)]
+fn reverse(a: u32, b: u32) -> u32 { difference(b, a) }
+#[inline(never)]
+fn mutate(slot: &mut Page) { slot.head = 55; slot.tail = 77; }
+#[inline(never)]
+fn snapshot(value: Page, slot: &mut Page) -> u64 {
+    let before = value.head;
+    mutate(slot);
+    before.wrapping_add(through(value)).wrapping_add(value.tail)
+}
+
+#[inline(never)]
+fn transfer<const N: usize>(dest: *mut u8, src: *const u8) {
+    unsafe { *(dest as *mut [u8; N]) = *(src as *const [u8; N]); }
+}
+#[inline(never)]
+fn load<const N: usize>(src: *const u8) -> [u8; N] { unsafe { *(src as *const [u8; N]) } }
+
+fn overlap<const N: usize>(dst: usize, src: usize) -> bool {
+    let mut bytes = [0u8; 544];
+    // Both adjacent Load/Store and Load/Return through a hidden X8.
+    for returned in [false, true] {
+        for i in 0..544 { bytes[i] = i as u8; }
+        let start = bytes.as_mut_ptr();
+        unsafe {
+            if returned {
+                *(start.add(dst) as *mut [u8; N]) = load::<N>(start.add(src));
+            } else { transfer::<N>(start.add(dst), start.add(src)); }
+        }
+        for i in 0..544 {
+            let expected = if i >= dst && i < dst + N { src + (i - dst) } else { i };
+            if bytes[i] != expected as u8 { return false; }
+        }
+    }
+    true
+}
 
 fn same<T>(x: T) -> T { x }
 fn limit() -> u64 { 65535 }
@@ -59,6 +124,21 @@ pub fn rattle_entry(p: *mut u8, n: u64, a: u32, b: u32) -> u64 {
     let page = pages[i];
     if page.head != 42 || page.tail != 26 || page.bytes[0] != a as u8 || page.bytes[92] != a as u8
         || pages[1 - i].head != 17 || pages[1 - i].bytes[92] != 9 { return 0; }
+    if through(page) != 26 || seventh(0, 1, 2, 3, 4, 5, page) != 42
+        || forward_spills(0, 1, 2, 3, 4, 5, page, n) != n || reverse(0, a) != a { return 0; }
+    if high_word(Pair { first: !a, second: a }) != a { return 0; }
+    if snapshot(pages[i], &mut pages[i]) != 94 || pages[i].head != 55 || pages[i].tail != 77 { return 0; }
+    if snapshot(page, &mut pages[i]) != 94 || page.head != 42 || page.tail != 26 { return 0; }
+    if !overlap::<9>(1, 2) || !overlap::<16>(2, 1) || !overlap::<23>(3, 1)
+        || !overlap::<32>(2, 2) || !overlap::<47>(2, 1) || !overlap::<64>(1, 2)
+        || !overlap::<65>(2, 1) || !overlap::<96>(1, 2) || !overlap::<113>(2, 1)
+        || !overlap::<128>(2, 1) || !overlap::<129>(2, 1) || !overlap::<160>(2, 1)
+        || !overlap::<527>(1, 2) || !overlap::<527>(2, 1) { return 0; }
+    unsafe {
+        let scratch = &mut *(*POINTER.0.get()).0.get();
+        if scratch[511] != 1 - n { return 0; }
+        scratch[511] = n;
+    }
     let value = same(*VALUES[i]);
     let delta = value.wrapping_add(*LEDGER.step).wrapping_add(same(a) as u64);
     unsafe {
@@ -110,6 +190,9 @@ def exercise(work, linker, qemu):
     for name in ('model', 'startup', 'obj', 'obj-opt'):
         obj = emit(name)
         export = 'rattle_' + ('entry' if name.startswith('obj') else name)
+        sections = subprocess.check_output(['llvm-readelf', '-SW', obj], text=True)
+        assert any('.bss' in line and 'NOBITS' in line and int(line.split('NOBITS')[1].split()[2], 16) == 4096
+                   for line in sections.splitlines()), sections
         symbols = subprocess.check_output(['llvm-readelf', '-sW', obj], text=True)
         assert any(line.endswith(' ' + export) and 'FUNC' in line and 'GLOBAL HIDDEN' in line
                    for line in symbols.splitlines()), symbols
@@ -127,7 +210,7 @@ def exercise(work, linker, qemu):
                        cwd=work, check=True)
         subprocess.run([*dev.SANDBOX, '--ro-bind', work / 'probe', '/probe', '--ro-bind', qemu, '/qemu',
                         '/qemu', '-cpu', 'cortex-a53', '/probe'], timeout=10, check=True)
-    print('AArch64 ET_REL: identical linked PIC images, GOT/RELRO, hidden entries, C registers and spills')
+    print('AArch64 ET_REL: identical PIC images, GOT/RELRO/BSS, C ABI, spills, tail calls and overlapping records')
 
 
 if __name__ == '__main__':

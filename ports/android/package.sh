@@ -8,7 +8,8 @@ source lsp/tools/inputs.sh
 export LC_ALL=C
 unset TAR_OPTIONS GZIP
 umask 022
-read -r _ version _ < <(lsp/dev.py --version)
+read -r version < ports/android/VERSION
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]
 name=rattle-android-sdk-$version-linux-x86_64
 dest=build/android/package
 mkdir -p "$dest"
@@ -52,10 +53,9 @@ runtime=$(pack "$pkg" "$sdk/lib" notices | sha256sum)
     exit 1
 }
 
-include 755 rattle "$sdk/bin/rattle" build/arm64/arm64-link lsp/{dev.py,build/rattle-lsp,setup-proof.sh} \
+include 755 rattle build/arm64/arm64-link lsp/{dev.py,build/rattle-lsp,setup-proof.sh} \
     ports/android/setup-text.sh
-verify "$compiler_sha" "$pkg/$sdk/bin/rattle"
-include 644 LICENSE NOTICE examples/reading.rt lsp/{proof_host.py,tools/inputs.sh} \
+include 644 LICENSE NOTICE ports/android/VERSION examples/{reading,studio}.rt lsp/{proof_host.py,tools/inputs.sh} \
     ports/arm64/build.py build/arm64/listings.rt sdk/ui/BUILD.bazel \
     sdk/ui/src/{lib,controls,database,device,gesture,host,http,json,motion,navigation,scene,screen,search,state}.rt
 include 644 ports/android/{apk.py,app_files.py,incremental.py,relink.py,watch.py,DebugSigner.java,NativeManifest.xml} \
@@ -79,5 +79,9 @@ jar --create --file "$pkg/ports/android/DebugSigner.jar" --no-manifest --date=20
 
 pack "$stage" "$name" | gzip -n > "$stage/$name.tar.gz"
 (cd "$stage" && sha256sum "$name.tar.gz" > SHA256SUMS)
-mv "$stage/$name.tar.gz" "$stage/SHA256SUMS" "$dest/"
+read -r hash _ < "$stage/SHA256SUMS"
+sed -e "s/^version=.*/version='$version'/" -e "s/^sha256=.*/sha256='$hash'/" \
+    ports/android/install.sh > "$stage/install-android.sh"
+(cd "$stage" && sha256sum install-android.sh >> SHA256SUMS)
+mv "$stage/$name.tar.gz" "$stage/SHA256SUMS" "$stage/install-android.sh" "$dest/"
 cat "$dest/SHA256SUMS"

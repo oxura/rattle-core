@@ -11,6 +11,13 @@ pub enum Style { Title, Body, Note, Action, InverseTitle, InverseBody, InverseNo
 pub enum Align { Start, Center, End }
 
 #[derive(Clone, Copy)]
+pub enum Weight { Regular, Medium, Bold }
+
+/// A child in the canvas coordinate system: left, top, width, height, content.
+/// Coordinates scale with the canvas; typography and radii remain in sp and dp.
+pub struct Layer<'a>(pub u16, pub u16, pub u16, pub u16, pub Element<'a>);
+
+#[derive(Clone, Copy)]
 pub enum Symbol { Wallet, History, Tune, Plane, Camera, Shield, Back, Next }
 
 /// Linear ARGB gradient, with corner radius and shadow softness in dp.
@@ -55,6 +62,15 @@ pub enum Element<'a> {
     Flow(&'a Flex<'a>),
     Label(Style, &'a str),
     Text(Style, Align, u32, &'a str),
+    /// Single line of Android-shaped type. Sizes clamp to 8..72 sp.
+    Type(u8, Weight, Align, u32, &'a str),
+    /// Design width, height and layers in back-to-front order. Measured
+    /// canvases keep their ratio, explicitly sized canvases fill their slot.
+    Canvas(u16, u16, &'a [Layer<'a>]),
+    /// Place a child within its slot. Zero width or height means stretch.
+    Pin(u16, u16, Align, Align, &'a Element<'a>),
+    /// Select by available local width, not the device's orientation.
+    Adaptive(u16, &'a Element<'a>, &'a Element<'a>),
     Icon(Symbol, u32),
     /// NativeActivity packaged image: asset name, corner radius in dp, loading/error text.
     Image(&'a str, u16, &'a str),
@@ -163,6 +179,22 @@ impl<'a> Cursor<'a> {
         let node = match self.node {
             Element::Flow(f) => return self.flow(f),
             Element::Stack(items) => items.get(self.index)?,
+            Element::Canvas(width, height, layers) => {
+                let layer = layers.get(self.index)?;
+                let (x, w) = axis(child.w, *width, layer.0, layer.2);
+                let (y, h) = axis(child.h, *height, layer.1, layer.3);
+                child = Rect { x: child.x + x, y: child.y + y, w, h };
+                &layer.4
+            }
+            Element::Pin(w, h, x, y, inner) if self.index == 0 => {
+                let (dx, width) = pin(child.w, *w, *x);
+                let (dy, height) = pin(child.h, *h, *y);
+                child = Rect { x: child.x + dx, y: child.y + dy, w: width, h: height };
+                inner
+            }
+            Element::Adaptive(at, compact, wide) if self.index == 0 => {
+                if child.w < *at as u32 { compact } else { wide }
+            }
             Element::Row(gap, cells) | Element::Column(gap, cells) => {
                 let cell = cells.get(self.index)?;
                 let horizontal = matches!(self.node, Element::Row(_, _));
@@ -194,6 +226,19 @@ impl<'a> Cursor<'a> {
     }
 }
 
+// Map both edges, not origin and span. Adjacent layers meet even when the
+// design width is not an exact divisor of the available number of dp.
+fn axis(space: u32, basis: u16, at: u16, size: u16) -> (u32, u32) {
+    let edge = |x: u16| space * x.min(basis) as u32 / basis.max(1) as u32;
+    let first = edge(at);
+    (first, edge(at.saturating_add(size)) - first)
+}
+
+fn pin(space: u32, requested: u16, align: Align) -> (u32, u32) {
+    let span = if requested == 0 { space } else { space.min(requested as u32) };
+    (match align { Align::Start => 0, Align::Center => (space - span) / 2, Align::End => space - span }, span)
+}
+
 impl Rect {
     fn paint<M: Copy>(&self, ui: &mut Screen<M>, kind: u8, text: &str) {
         if self.w != 0 && self.h != 0 {
@@ -206,7 +251,8 @@ impl Rect {
     fn draw<M: Copy>(&self, ui: &mut Screen<M>, root: &Element) {
         // Simple rows don't need a traversal stack.
         if !matches!(root, Element::Surface(..) | Element::Inset(..) | Element::Row(..)
-            | Element::Column(..) | Element::Stack(..) | Element::Flow(..)) {
+            | Element::Column(..) | Element::Stack(..) | Element::Flow(..)
+            | Element::Canvas(..) | Element::Pin(..) | Element::Adaptive(..)) {
             self.leaf(ui, root);
             return;
         }
@@ -228,7 +274,8 @@ impl Rect {
                     let y = (*dy).min(rect.h / 2);
                     Some(Cursor::new(Rect { x: rect.x + x, y: rect.y + y, w: rect.w - 2*x, h: rect.h - 2*y }, inner))
                 }
-                Element::Stack(_) | Element::Row(..) | Element::Column(..) | Element::Flow(..) => current.next(),
+                Element::Stack(_) | Element::Row(..) | Element::Column(..) | Element::Flow(..)
+                | Element::Canvas(..) | Element::Pin(..) | Element::Adaptive(..) => current.next(),
                 _ => { rect.leaf(ui, current.node); None }
             };
             if let Some(child) = next {
@@ -251,6 +298,12 @@ impl Rect {
             }
             Element::Icon(symbol, color) => {
                 ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color, 0x10000 | *symbol as u32, "");
+            }
+            Element::Type(sp, weight, align, color, text) => {
+                // Styles 0..8 are the named presets. Three weights per integer sp.
+                let style = 9 + ((*sp).clamp(8, 72) - 8) as u32 * 3 + *weight as u32;
+                ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color,
+                    style | ((*align as u32) << 8), text);
             }
             Element::Text(style, align, color, text) => {
                 ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color,
@@ -308,6 +361,19 @@ impl<'a, M: Copy> Screen<'a, M> {
                 Style::Amount => 54,
                 Style::Caption => 18,
             }),
+            Element::Type(sp, ..) => self.scaled(((*sp).clamp(8, 72) as u32 * 4 + 2) / 3),
+            Element::Canvas(w, h, _) => {
+                let base = (*w).max(1) as u32;
+                (width * *h as u32 + base - 1) / base
+            }
+            Element::Pin(w, h, _, _, inner) => {
+                if *h != 0 { *h as u32 } else {
+                    self.preferred(if *w == 0 { width } else { width.min(*w as u32) }, inner, next)
+                }
+            }
+            Element::Adaptive(at, compact, wide) => {
+                self.preferred(width, if width < *at as u32 { compact } else { wide }, next)
+            }
             Element::Space => 0,
             Element::Icon(..) => 24,
             Element::Image(..) => width,
