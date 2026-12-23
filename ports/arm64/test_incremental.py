@@ -102,12 +102,20 @@ pub fn rattle_entry(p: *mut u8, n: u64, a: u32, _b: u32) -> u64 {
             response = process.stdout.readline()
             assert response == b'ok\n', response
 
-        def edit(body, declarations='', *, reindex=False, startup=False):
+        def edit(body, declarations='', *, reindex=False, startup=False, rejected=False):
             app.write_text('''#![dialect(Rust)]
 pub fn forward(p: *mut u8, n: u64) -> u64 { next(p, n) }
 fn next(p: *mut u8, n: u64) -> u64 { leaf(p, n) }
 fn leaf(p: *mut u8, n: u64) -> u64 { ''' + body + ' }\n' + declarations)
+            if rejected:
+                process.stdin.write(b'F')
+                process.stdin.flush()
+                assert process.stdout.readline() == b'failed\n'
+                return
             request(b'F')
+            # Compare against a fresh compiler, not just a fresh link of
+            # potentially stale incremental MIR, including after diagnostics.
+            subprocess.run([*box, '/sdk/bin/rattle', *common, 'app', '--output', 'clean.rtb', '/app/main.rt'], check=True)
             subprocess.run([*box, '/sdk/bin/rattle', *common, 'android_entry', '--interface', 'app.rti',
                             '--codegen-interface', 'app.rtc', '--output', 'android_entry.rtb', 'entry.rt'], check=True)
             request(b'H' if startup else b'L')
@@ -116,13 +124,16 @@ fn leaf(p: *mut u8, n: u64) -> u64 { ''' + body + ' }\n' + declarations)
             program = (work / 'program').read_bytes()
             target = 'aarch64-startup' if startup else 'aarch64-model'
             subprocess.run([*box, '/link', target, 'android_entry', 'clean', core + '.rtb',
-                            'app.rtb', 'android_entry.rtb'], check=True)
+                            'clean.rtb', 'android_entry.rtb'], check=True)
             assert program == (work / 'clean').read_bytes(), body
             return program, int(stats['reused']), int(stats['folded'])
 
         original, _, initial = edit('n', reindex=True)
         constant, hits, folded = edit('37')
         assert original != constant and hits and initial and folded
+        edit('false', rejected=True)
+        edit('missing(n)', rejected=True)
+        assert edit('37')[0] == constant
         changed, hits, folded = edit('unsafe { *p = n as u8; } 37')
         assert changed != constant and hits and not folded
         restored, hits, folded = edit('n')

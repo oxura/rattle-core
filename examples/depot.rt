@@ -3,7 +3,7 @@
 //! assignments occupy storage. The editor works on a separate draft.
 #![dialect(Rust)]
 use ui::{Application, Changes, Event, Navigator, Reader, Reply, Screen, Text, Writer};
-use ui::controls::{solid, Button, Field, Theme};
+use ui::controls::{solid, Button, Field, Theme, Tile};
 use ui::scene::{Align::*, Brush, Cell, Element::*, Panel as Finish, Symbol, Weight::*};
 
 const COUNT: usize = 50000;
@@ -32,6 +32,7 @@ impl App {
         let item = self.shipment(index);
         let number = Text::<24>::number("Freight / ", 10000 + index as u32, "").unwrap();
         let amount = Text::<24>::number("", item.boxes, if item.boxes == 1 { " box" } else { " boxes" }).unwrap();
+        ui.carousel(if index == 0 { 0 } else { 6 }, if index + 1 == COUNT { 0 } else { 7 });
         ui.action_button(1, 1, t, Button::Cancel, "All shipments");
         let fill = Finish::new(22, Brush::Linear(NAVY, 0xff246889));
         let glass = Finish::glass(14, 12, 0x5510243d).outline(1, Brush::Vertical(0xaaffffff, 0x44ffffff));
@@ -47,11 +48,16 @@ impl App {
         if self.saved.iter().any(|row| row.index == index) {
             ui.action_button(5, 8, t, Button::Secondary, "Reset assignment");
         }
+        let previous = Type(16, Medium, Center, t.accent, "Previous");
+        let next = Type(16, Medium, Center, t.accent, "Next");
+        let actions = [Tile { key: 6, message: 10, content: Surface(solid(t.surface, t.radius), &previous) },
+            Tile { key: 7, message: 11, content: Surface(solid(t.surface, t.radius), &next) }];
+        ui.grid(120, 8, &actions[(index == 0) as usize..2 - (index + 1 == COUNT) as usize]);
         if self.editing {
             ui.bottom_sheet(20, t, 52 + ui.scaled(84));
             ui.section(20, t, "Assignment", "Pull up or tap to edit", 1);
             ui.form_field(21, 3, t, "Destination", &self.city);
-            ui.form_field(22, 4, t, "Boxes", &self.boxes);
+            ui.number_field(22, 4, t, "Boxes", &self.boxes);
             ui.action_button(23, 5, t, Button::Primary, "Save changes");
             ui.action_button(24, 7, t, Button::Cancel, "Cancel");
         }
@@ -81,7 +87,7 @@ impl Application for App {
                 let labels = [Cell(0, count), Cell(ui.scaled(94), Type(15, Medium, End, t.accent, note.as_str()))];
                 ui.panel(2, ui.scaled(36), &Row(8, &labels));
             }
-            ui.virtual_list(COUNT, ui.scaled(64) + 16);
+            ui.virtual_grid(COUNT, 256, ui.scaled(64) + 16);
         } else if self.route.current() == 2 {
             let row = self.shipment((self.route.path()[1] - 100) as usize);
             let label = Text::<24>::number("Shipment ", 10000 + row.index as u32, "").unwrap();
@@ -98,7 +104,7 @@ impl Application for App {
             Cell(0, Type(19, Bold, Start, t.ink, item.city.as_str()))];
         let columns = [Cell(0, Column(0, &labels)), Cell(66, Type(18, Medium, End, t.accent, qty.as_str())),
             Cell(24, Icon(Symbol::Next, t.muted))];
-        draw(&Inset(0, 4, &Surface(solid(t.surface, 16), &Inset(16, 8, &Row(8, &columns)))));
+        draw(&Inset(4, 4, &Surface(solid(t.surface, 16), &Inset(16, 8, &Row(8, &columns)))));
     }
     fn select_item(&mut self, index: usize) -> Reply {
         if index >= COUNT || self.route.current() != 1 { return Reply::QUIET; }
@@ -112,6 +118,8 @@ impl Application for App {
             Event::Press(1) => { self.route.pop(&mut change); return change.finish(); }
             Event::Press(6) => { self.route.push(2, &mut change); return change.finish(); }
             Event::Press(9) => { self.route.pop_to(1, &mut change); return change.finish(); }
+            Event::Press(10) => { self.route.replace(self.route.current() - 1, &mut change); return change.finish(); }
+            Event::Press(11) => { self.route.replace(self.route.current() + 1, &mut change); return change.finish(); }
             Event::Press(2) => {
                 let row = self.shipment((self.route.current() - 100) as usize);
                 self.city = Field::new(row.city);

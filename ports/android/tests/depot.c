@@ -9,7 +9,9 @@ static int exercise(void) {
     CHECK(send_event(OPEN, phone, 0) && has("50,000 shipments") && !has("FR-10000"));
     CHECK(send_event(28, 0, 80) && has("FR-10000"));
     CHECK(send_event(28, 49999, 80) && has("FR-59999"));
-    CHECK(send_event(29, 49999, 0) && has("Freight / 59999"));
+    CHECK(send_event(29, 49999, 0) && has("Freight / 59999") && has("Previous") && !has("Next"));
+    CHECK(tap(6) && has("Freight / 59998") && has("Next"));
+    CHECK(tap(7) && has("Freight / 59999"));
     CHECK(tap(3) && has("Destination"));
     CHECK(submit(token_for(21), "  "));
     CHECK(submit(token_for(22), "4294967296"));
@@ -28,5 +30,11 @@ static int exercise(void) {
     CHECK(tap(3) && has("1 edited"));
     CHECK(send_event(28, 49999, 80) && has("Zürich"));
     CHECK(send_event(29, 49999, 0) && tap(5) && !has("Zürich"));
+    CHECK(send_event(OPEN, (100 << 16) | 580, 0));
+    CHECK(send_event(28, 49999, (1 << 16) | 80) && word(session+1) == (290 | 1<<16 | 1<<24));
+    CHECK(!send_event(28, 1, (8 << 16) | 80));
+    CHECK(send_event(29, 0, 0) && !has("Previous") && has("Next"));
+    CHECK(tap(7) && has("Freight / 10001"));
+    CHECK(tap(1) && has("50,000 shipments"));
     return 0;
 }

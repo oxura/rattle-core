@@ -37,6 +37,40 @@ class Weather(BaseHTTPRequestHandler):
         Weather.requests += 1
 
 
+def process_time(package):
+    # /proc/<pid>/stat wraps comm in parentheses; it can contain spaces.
+    info = measure.shell(f'pid=$(pidof {package}); cat /proc/$pid/stat /proc/uptime; getconf CLK_TCK')
+    stat, uptime, hz = info.splitlines()
+    fields = stat.rsplit(')', 1)[1].split()
+    return (stat.split()[0], fields[19]), (int(fields[11]) + int(fields[12])) / int(hz), float(uptime.split()[0])
+
+
+def scroll(package, layer, period):
+    args = measure.args
+    gpu, power = [], []
+    sensor = args.host_gpu
+    meter = next(sensor.glob('hwmon/hwmon*/power1_average'), None) if sensor else None
+
+    def sample():
+        if sensor:
+            gpu.append(int((sensor / 'gpu_busy_percent').read_text()))
+        if meter:
+            power.append(int(meter.read_text()))
+
+    app, cpu, start = process_time(package)
+    command = f'CLASSPATH=/data/local/tmp/pulse.jar app_process /system/bin Pulse 1050 850 370 scroll {args.scroll_seconds}'
+    stats = measure.presentations(command, layer, period, args.scroll_seconds, sample)
+    current, total, stop = process_time(package)
+    if current != app or total < cpu or stop <= start:
+        raise RuntimeError('application restarted or CPU counter reset')
+    stats['cpu_pct_one_core'] = round(100 * (total - cpu) / (stop - start), 2)
+    if gpu:
+        stats['host_gpu_busy_pct'] = round(sum(gpu) / len(gpu), 2)
+    if power:
+        stats['host_gpu_watts'] = round(sum(power) / len(power) / 1e6, 2)
+    return stats
+
+
 def compare(work, component, adb, run):
     native = component == APPS[0]
     package = component.split('/')[0]
@@ -63,7 +97,11 @@ def compare(work, component, adb, run):
     sample = dict(activity_ms=int(re.search(r'TotalTime: (\d+)', launch)[1]),
                   first_buffer_ms=round(initial[0] / 1e6 - float(launch.split()[0]) * 1000),
                   home_pss_kib=measure.pss_kib(package))
-    moved = screen('input swipe 370 1200 370 320 420')
+    if measure.args.scroll_seconds:
+        sample.update(scroll(package, layer, period))
+        moved = screen('true')
+    else:
+        moved = screen('input swipe 370 1200 370 320 420')
     save('scroll', moved)
     _, frames = measure.timings(layer)
     if moved == home or len([t for t in frames if t > initial[-1]]) < 3:
@@ -109,8 +147,14 @@ def main():
     parser.add_argument('serial')
     parser.add_argument('work', type=Path)
     parser.add_argument('--runs', type=int, default=3)
+    parser.add_argument('--scroll-seconds', type=int, help='odd number of full vertical passes, one per second')
+    parser.add_argument('--host-gpu', type=Path, help='optional Linux host DRM device directory, not Android GPU data')
     args = parser.parse_args()
     measure.args = args
+    if args.scroll_seconds is not None and args.scroll_seconds not in range(1, 600, 2):
+        parser.error('use an odd number of seconds from 1 to 599')
+    if args.host_gpu and (not args.scroll_seconds or not (args.host_gpu / 'gpu_busy_percent').is_file()):
+        parser.error('--host-gpu needs --scroll-seconds and a device with gpu_busy_percent')
     if not re.fullmatch(r'emulator-\d+', args.serial) or args.runs < 1:
         parser.error('use a disposable emulator and a positive run count')
     shell = measure.shell

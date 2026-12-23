@@ -21,6 +21,10 @@ impl Application for App {
         Reply::PATCH
     }
     fn update(&mut self, event: Event<u32>) -> Reply {
+        if let Event::Press(n) = event && (20..=21).contains(&n) {
+            self.page = n;
+            return Reply::RENDER;
+        }
         if let Event::Press(1) = event {
             self.open = !self.open;
             Reply::PATCH
@@ -30,8 +34,26 @@ impl Application for App {
         self.page = id;
         Reply::RENDER
     }
+    fn list_item(&self, index: usize, _: ui::controls::Theme, draw: impl FnOnce(&ui::scene::Element)) {
+        draw(&Surface(solid(0xff660000 + index as u32, 0), &Space));
+    }
+    fn select_item(&mut self, index: usize) -> Reply {
+        self.page = 100 + index as u32;
+        Reply::RENDER
+    }
     fn view(&self, ui: &mut Screen<u32>) {
         let linear = Animation::tween(200, Easing::Linear);
+        if self.page >= 19 {
+            ui.transition_page(self.page, Transition::SlideLeft, Animation::SNAP);
+            if self.page == 19 { ui.virtual_grid(51, 256, 80); }
+            else if self.page == 20 || self.page == 21 {
+                let next = self.page == 20;
+                ui.carousel(if next { 0 } else { 1 }, if next { 1 } else { 0 });
+                ui.scene_action(1, if next { 21 } else { 20 }, false, 64,
+                    &Surface(solid(0xff440000 + self.page, 0), &Space));
+            } else { ui.panel(1, 48, &Surface(solid(0xff440000 + self.page, 0), &Space)); }
+            return;
+        }
         if self.page == 18 {
             ui.transition_page(18, Transition::SlideLeft, Animation::SNAP);
             let glass = ui::scene::Panel::glass(8, 10, 0x88ffffff);

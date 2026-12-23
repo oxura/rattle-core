@@ -127,10 +127,12 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         return if out.failed { 0 } else { out.used as u64 + 1 };
     }
     if op == LIST_ITEM {
-        if token >= 1 << 24 || !(48..=65535).contains(&value) { return 0; }
+        let columns = (value >> 16) + 1;
+        let height = value & 65535;
+        if token >= 1 << 24 || columns > 8 || height < 48 { return 0; }
         // Offscreen rows have no entries in the page's fixed binding table.
         let mut item = Screen::parts(bytes, &mut session.bindings, session.viewport);
-        session.app.list_item(token as usize, item.theme(), |root| item.contents(value, root));
+        session.app.list_item(token as usize, item.theme(), |root| item.cell(token % columns, columns, height, root));
         return item.finish();
     }
     if op == LIST_ROWS {

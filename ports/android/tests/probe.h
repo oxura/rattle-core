@@ -69,7 +69,8 @@ static uint32_t word(const uint8_t *p) {
 
 static uint32_t token_for(uint32_t key) {
     for (unsigned i = 0; i + 11 <= frame && session[i]; ) {
-        if (word(session + i + 1) == key && session[i] != 10 && session[i] != 52)
+        // Layer and carousel metadata share the key field with controls.
+        if (word(session + i + 1) == key && session[i] != 10 && session[i] != 52 && session[i] != 67)
             return word(session + i + 5);
         i += 11 + session[i + 9] + 256 * session[i + 10];
     }

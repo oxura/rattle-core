@@ -245,7 +245,9 @@ static int32_t input(struct android_app *app, AInputEvent *event) {
     if (h->editor.draft) return 1;
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
         h->now = AKeyEvent_getEventTime(event) / 1000000;
-        return dispatch(h, KEY, AKeyEvent_getKeyCode(event), AKeyEvent_getAction(event));
+        int action = AKeyEvent_getAction(event);
+        if (AKeyEvent_getMetaState(event) & AMETA_SHIFT_ON) action |= 1 << 8;
+        return dispatch(h, KEY, AKeyEvent_getKeyCode(event), action);
     }
     if (AInputEvent_getType(event) != AINPUT_EVENT_TYPE_MOTION) return 0;
     int raw = AMotionEvent_getAction(event);

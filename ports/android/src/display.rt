@@ -45,6 +45,7 @@ pub struct Display {
     masks: Vec<Mask>, keys: Vec<u8>, heads: [u16; HEADS],
     generation: u32, skyline: [u16; 64], width: i32, height: i32,
     transition: Option<(Transition, Travel)>, retained: [Option<Retained>; 9],
+    turn: Option<(Page, Travel, i32)>,
     shared: Vec<(u32, Option<Transform>)>,
     images: *mut u8, pending: bool,
     background: Option<(u64, i32, i32, i32)>,
@@ -58,7 +59,7 @@ impl Display {
             viewport: [0; 5], shift: 0.0,
             masks: Vec::new(), keys: Vec::new(), heads: [0; HEADS],
             generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, retained: [None; 9],
-            shared: Vec::new(),
+            shared: Vec::new(), turn: None,
             images: core::ptr::null_mut(), pending: false, background: None }
     }
     pub fn live(&self) -> bool { self.renderer.live() }
@@ -568,9 +569,15 @@ impl Display {
         self.scene(h, shift);
         let origin = p.origin(h) + pull;
         let view = p.view(h);
-        let cache = p.layer == 35 && p.bar == 0 && selected == 0 && p.images == 0
+        // A virtual cell is a single static action. Its focus mark is a
+        // separate overlay, so Tab, press and release can reuse packed glyphs.
+        let overlay = selected >= 0x0100_0000 && p.step != 0;
+        let cache = p.layer == 35 && p.bar == 0 && (selected == 0 || overlay) && p.images == 0
             && p.groups.is_empty() && self.shared.is_empty();
-        if cache && self.reuse(h, 0, p.revision, p.scroll) { return Some(()); }
+        if cache && self.reuse(h, 0, p.revision, p.scroll) {
+            if overlay { self.highlight(h, p, selected)?; }
+            return Some(());
+        }
         let base = self.commands.len();
         // Populate changes the revision before a row outside the prefetched
         // window can enter the viewport. Reuse that window for sub-row moves.
@@ -599,7 +606,7 @@ impl Display {
                 if (row.bottom <= p.scroll - slack || row.top >= p.scroll + view + slack) && !p.transformed(row) { continue; }
                 origin + row.top - p.scroll
             };
-            self.item(h, p, row, top, selected == row.key, slack)?;
+            self.item(h, p, row, top, !overlay && selected == row.key, slack)?;
         }
         let mut start = 0;
         for (i, &end) in p.labels.iter().enumerate() {
@@ -614,7 +621,16 @@ impl Display {
         // never at the original position following the page setup command.
         // Only the final sample may be retained, never an intermediate pose.
         if cache && !self.pending { self.retain(h, base, 0, p.revision, p.scroll, slack); }
+        if overlay { self.highlight(h, p, selected)?; }
         if p.layer != 35 { self.command(8, 0, &[]); }
+        Some(())
+    }
+    fn highlight(&mut self, h: &Host, p: &Page, selected: u32) -> Option<()> {
+        if let Some(row) = p.rows.iter().find(|r| r.key == selected) {
+            self.row(h, row.top - p.scroll, row.column, row.columns, row.width, row.height);
+            let rect = [0.0, 0.0, row.width as f32, row.height as f32];
+            self.draw(scene_gpu::geometry::PANEL, rect, h.accent(), h.accent(), 16.0, 2.0, Sample::Paint(1))?;
+        }
         Some(())
     }
     fn origin(&self, key: u32) -> Option<Transform> {
@@ -680,9 +696,18 @@ impl Display {
         self.transition = Some((style, Travel::new(h.now, from, animation)));
         Some(())
     }
+    // Keep the two pages at native resolution. The outgoing edge stays
+    // attached to the incoming edge from the release position to rest.
+    pub fn turn(&mut self, h: &Host, previous: Page, direction: i32, drag: i32) {
+        let span = direction * h.width;
+        let remaining = span + drag;
+        if remaining != 0 {
+            self.turn = Some((previous, Travel::new(h.now, remaining, Animation::NAVIGATION), span));
+        }
+    }
     pub fn present(&mut self, h: &Host, page: &Page, modal: Option<&Page>, selected: u32, pull: i32, drag: i32) -> Option<u64> {
         self.pending = false;
-        if modal.is_some() || h.animate == 0 || drag > 0 { self.interrupt(); }
+        if modal.is_some() || h.animate == 0 || drag != 0 { self.interrupt(); }
         // Modal frames only change the scrim and sheet. Keep a sharp, full
         // resolution background in the otherwise idle transition target.
         // Never freeze an animation or a not-yet-decoded photograph.
@@ -731,6 +756,12 @@ impl Display {
             self.command(3, 0, &[0, 2]);
             incoming = false;
         } else if self.transition.is_none() { self.command(6, 1, &[]); }
+        if let Some((previous, travel, span)) = self.turn.take()
+            && span.abs() == h.width && let Some(left) = travel.sample(h.now) {
+            shift = left;
+            self.page(h, &previous, 0, shift - span as f32, 0)?;
+            self.turn = Some((previous, travel, span));
+        }
         if incoming { self.page(h, page, if modal.is_some() { 0 } else { selected }, shift, 0)?; }
         else { self.scene(h, 0.0); }
         if clip { self.command(8, 0, &[]); }
@@ -743,6 +774,6 @@ impl Display {
         if !self.images.is_null() { unsafe { rattle_images_presented(self.images); } }
         Some(self.renderer.present())
     }
-    pub fn interrupt(&mut self) { self.transition = None; self.shared.clear(); }
-    pub fn animating(&self) -> bool { self.transition.is_some() || self.pending }
+    pub fn interrupt(&mut self) { self.transition = None; self.turn = None; self.shared.clear(); }
+    pub fn animating(&self) -> bool { self.transition.is_some() || self.turn.is_some() || self.pending }
 }

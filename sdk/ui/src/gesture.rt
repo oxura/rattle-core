@@ -84,6 +84,7 @@ impl Touch {
                 Phase::Press => command(3, 0),
                 Phase::Scroll if elapsed <= 80 => command(2, self.speed),
                 Phase::Swipe if dx >= threshold * 8 && dx > dy.abs() * 2 => command(4, 0),
+                Phase::Swipe if -dx >= threshold * 8 && -dx > dy.abs() * 2 => command(6, 0),
                 _ => 0,
             };
         }

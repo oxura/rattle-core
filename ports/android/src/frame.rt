@@ -307,6 +307,7 @@ pub struct Row {
 pub struct Page {
     pub id: u32, pub color: u32, pub layer: u8, pub rows: Vec<Row>,
     pub back: Option<usize>, pub bar: i32, pub scroll: i32, pub extent: i32,
+    pub carousel: [u32; 2],
     pub padding: i32, pub peek: i32, pub count: u32, pub step: i32, pub list_top: i32,
     pub first: u32, pub labels: Vec<usize>, pub text: Vec<u8>,
     rich: u32, prefix: usize,
@@ -320,7 +321,7 @@ impl Page {
         Self { id: 0, color: 0, layer: 35, rows: Vec::new(), back: None, bar: 0, scroll: 0,
                extent: 0, padding: 0, peek: 0, count: 0, step: 0, list_top: 0, first: 0,
                labels: Vec::new(), text: Vec::new(), commands: Vec::new(), revision: 0, images: 0,
-               rich: 0, prefix: 0,
+               rich: 0, prefix: 0, carousel: [0; 2],
                groups: Vec::new(), meters: Tracks::new(), motions: Tracks::new() }
     }
 
@@ -366,6 +367,12 @@ impl Page {
             self.motions.begin(changed);
             self.bar = 0;
             self.back = None;
+            self.carousel = [0; 2];
+            if self.layer == 35 && data.first() == Some(&67) {
+                let (_, prev, next, extra) = record(data)?;
+                if prev == next || prev.max(next) >= 1 << 24 || !extra.is_empty() { return None; }
+                self.carousel = [prev, next];
+            }
             self.count = 0;
             self.step = 0;
             self.rich = 0;
@@ -426,14 +433,12 @@ impl Page {
             if !self.groups.is_empty() && matches!(kind, 45 | 48 | 65) { return None; }
             if kind == 48 || kind == 65 {
                 if kind == 65 {
-                    if token < 48 { return None; }
+                    if token & 65535 < 48 || token >> 16 >= 8 { return None; }
                     self.prefix = self.rows.len();
                     self.rich = token;
-                    // Per-item content can switch between text, glass and photos.
-                    self.images += 1;
-                }
-                if patch || self.layer != 35 || self.bar != 0 || key >= 1 << 24 || token == 0 || token > 65535 { return None; }
-                self.step = h.px(token).max(1);
+                } else if token > 65535 { return None; }
+                if patch || self.layer != 35 || self.bar != 0 || key >= 1 << 24 || token == 0 { return None; }
+                self.step = h.px(token & 65535).max(1);
                 self.count = key;
                 continue;
             }
@@ -540,7 +545,11 @@ impl Page {
         }
         if col != 0 { return None; }
         self.list_top = y;
-        let end = y as i64 + self.count as i64 * self.step as i64;
+        for &key in &self.carousel {
+            if key != 0 && !self.rows.iter().any(|row| row.key == key && row.kind == 33) { return None; }
+        }
+        let lines = (self.count + self.columns() - 1) / self.columns();
+        let end = y as i64 + lines as i64 * self.step as i64;
         if end > 2147418111 { return None; }
         self.extent = end as i32 + self.padding;
         self.scroll = self.scroll.min(self.limit(h));
@@ -574,27 +583,44 @@ impl Page {
         None
     }
 
+    fn columns(&self) -> u32 { (self.rich >> 16) + 1 }
+
     // The prefix contains ordinary controls. Recycle overlapping rows by
     // logical index; no token or model pointer survives a new full view.
     fn items(&mut self, h: &Host, begin: u32, end: u32) -> Option<()> {
         let old = self.first;
         let limit = old + (self.rows.len() - self.prefix) as u32;
-        self.rows.retain(|r| r.kind != 65 || (begin..end).contains(&(r.token - 1)));
+        let columns = self.columns();
+        // Only actual photos and live backdrops prevent retaining the batch.
+        // Count them while validating input, not on each presentation.
+        let mut images = self.images;
+        self.rows.retain(|r| {
+            let keep = r.kind != 65 || (begin..end).contains(&(r.token - 1));
+            if !keep && r.image { images -= 1; }
+            keep
+        });
+        self.images = images;
         for i in begin..end {
             if i >= old && i < limit { continue; }
             let mut data = h.bytes(h.model(28, i, self.rich) as usize)?;
-            let (kind, width, height, _) = record(&mut data)?;
-            if kind != 25 || width == 0 || width > 65535 || height != self.rich { return None; }
+            let (kind, size, height, _) = record(&mut data)?;
+            let column = i % columns;
+            let width = size & 65535;
+            if kind != 25 || width == 0 || height != self.rich & 65535
+                || size >> 16 != (column | ((columns - 1) << 8)) { return None; }
             let parts = data.strip_suffix(&[0])?;
             let mut check = parts;
+            let mut image = false;
             while !check.is_empty() {
                 let (op, _, _, _) = record(&mut check)?;
+                image |= matches!(op, 50 | 59);
                 if !matches!(op, 26..=32 | 36..=41 | 50 | 55 | 59..=61) { return None; }
             }
-            let top = self.list_top + i as i32 * self.step;
+            if image { self.images += 1; }
+            let top = self.list_top + (i / columns) as i32 * self.step;
             self.rows.push(Row { kind: 65, key: 0x0100_0000 + i, token: i + 1, checked: false,
-                value: 0, max: 0, width, height, column: 0, columns: 1, top, bottom: top + self.step,
-                image: true, shared: false, meter: NONE, motion: NONE, parts: Parts::Edited(parts.to_vec()) });
+                value: 0, max: 0, width, height, column, columns, top, bottom: top + self.step,
+                image, shared: false, meter: NONE, motion: NONE, parts: Parts::Edited(parts.to_vec()) });
         }
         if begin < old { self.rows[self.prefix..].sort_unstable_by_key(|r| r.token); }
         self.first = begin;
@@ -610,10 +636,12 @@ impl Page {
         let stop = (((self.scroll + h.height - self.list_top).max(0) + self.step - 1) / self.step) as u32;
         let stop = stop.min(self.count);
         if self.rich != 0 {
-            if begin >= stop || begin >= self.first && stop <= self.first + (self.rows.len()-self.prefix) as u32 {
-                return Some(());
-            }
-            return self.items(h, begin.saturating_sub(4), (stop + 4).min(self.count));
+            let columns = self.columns();
+            // A focused row can end exactly at the viewport boundary.
+            // Keep its keyboard neighbours reachable before the next frame.
+            if begin.saturating_sub(1) * columns >= self.first && ((stop + 1) * columns).min(self.count)
+                <= self.first + (self.rows.len()-self.prefix) as u32 { return Some(()); }
+            return self.items(h, begin.saturating_sub(4) * columns, ((stop + 4) * columns).min(self.count));
         }
         if begin >= stop || begin >= self.first && stop <= self.first + self.labels.len() as u32 { return Some(()); }
         self.revision = self.revision.wrapping_add(1);

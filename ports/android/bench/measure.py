@@ -187,19 +187,31 @@ def thermal():
 def sustain(component, layer, period, down, move_to, y):
     before = thermal() if not emulated else None
     command = f'CLASSPATH=/data/local/tmp/pulse.jar app_process /system/bin Pulse {down} {move_to} {y} sustain {args.sustain}'
+    result = presentations(command, layer, period, args.sustain)
+    after = thermal() if not emulated else None
+    if component == NATIVE:
+        slider(high=True)
+    elif not any(re.fullmatch(r'7\d%', node) for node in controls()):
+        raise RuntimeError('sustained input did not reach the requested position')
+    return dict(**result, before=before, after=after)
+
+
+def presentations(command, layer, period, seconds, sample=None):
     shell('dumpsys SurfaceFlinger --latency-clear')
     frames = set()
     # Read the bounded presentation history during the gesture. Require an
     # overlap between full buffers instead of silently undercounting frames.
     with subprocess.Popen(['adb', '-s', args.serial, 'shell', command], stdout=subprocess.PIPE, text=True) as proc:
         try:
-            deadline = time.monotonic() + args.sustain * 2 + 10
+            deadline = time.monotonic() + seconds * 2 + 10
             while True:
                 try:
                     proc.wait(timeout=0.4)
                 except subprocess.TimeoutExpired:
                     if time.monotonic() > deadline:
                         raise RuntimeError('sustained input timed out')
+                if sample is not None and proc.returncode is None:
+                    sample()
                 refresh, latest = timings(layer)
                 if refresh != period:
                     raise RuntimeError('refresh rate changed during sustained input')
@@ -214,18 +226,18 @@ def sustain(component, layer, period, down, move_to, y):
         finally:
             if proc.returncode is None:
                 proc.kill()
-    after = thermal() if not emulated else None
-    if component == NATIVE:
-        slider(high=True)
-    elif not any(re.fullmatch(r'7\d%', node) for node in controls()):
-        raise RuntimeError('sustained input did not reach the requested position')
     times = sorted(t for t in frames if start <= t <= end)
-    if moves != args.sustain * 120 or end <= start or len(times) < 3:
+    if moves != seconds * 120 or end <= start or len(times) < 3:
         raise RuntimeError('incomplete input or presentation history')
     intervals = [b - a for a, b in zip(times, times[1:])]
+    quantiles = statistics.quantiles(intervals, n=100, method='inclusive')
+    # A missing presentation need not be a missed deadline: the app might
+    # not have requested a frame, or the input driver may have stalled.
     return dict(duration_ms=round((end - start) / 1e6, 2), moves=moves, frames=len(times),
-                period_ns=period, interval_p95_ms=round(statistics.quantiles(intervals, n=20, method='inclusive')[18] / 1e6, 2),
-                gaps_over_1_5_periods=sum(gap * 2 > period * 3 for gap in intervals), before=before, after=after)
+                fps=round(len(times) * 1e9 / (end - start), 2), period_ns=period,
+                interval_p95_ms=round(quantiles[94] / 1e6, 2), interval_p99_ms=round(quantiles[98] / 1e6, 2),
+                gaps_over_1_5_periods=sum(gap * 2 > period * 3 for gap in intervals),
+                empty_intervals=sum(max(0, (gap + period // 2) // period - 1) for gap in intervals))
 
 
 def measure(component):

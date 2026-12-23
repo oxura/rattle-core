@@ -104,6 +104,17 @@ impl<'a, M: Copy> Screen<'a, M> {
 
     /// A visible label and an inline error share the editor's hit target.
     pub fn form_field<const N: usize>(&mut self, key: u32, message: M, t: Theme, title: &str, field: &Field<N>) {
+        self.draft_field(key, message, t, title, field, 0);
+    }
+
+    /// Request the numeric IME. Validate the whole draft with Field::number
+    /// before committing it; paste and hardware keys still accept arbitrary text.
+    pub fn number_field<const N: usize>(&mut self, key: u32, message: M, t: Theme, title: &str, field: &Field<N>) {
+        self.draft_field(key, message, t, title, field, 3);
+    }
+
+    fn draft_field<const N: usize>(&mut self, key: u32, message: M, t: Theme, title: &str, field: &Field<N>, mode: u32) {
+        assert!(N > 0 && N <= 16384 && !title.is_empty() && title.len() <= 1024);
         let issue = field.error.unwrap_or("");
         let color = if self.dark() { 0xffffb4ab } else { t.danger };
         let error = Paragraph(14, crate::scene::Weight::Medium, Start, color, 2, issue);
@@ -113,7 +124,8 @@ impl<'a, M: Copy> Screen<'a, M> {
         let count = if reserve == 0 { 2 } else { 3 };
         let lines = Column(0, &labels[..count]);
         let bg = if t.surface == self.theme().surface { t.canvas } else { t.surface };
-        self.scene_editor(key, message, title, &field.value, false, self.scaled(22) + self.scaled(28) + reserve + 28,
+        self.editor_data(key, message, title, field.value.as_str(), N as u32, mode);
+        self.contents(self.scaled(22) + self.scaled(28) + reserve + 28,
             &Inset(0, 4, &Surface(solid(bg, t.radius), &Inset(14, 10, &lines))));
     }
 

@@ -12,7 +12,7 @@
 struct draft {
     uint32_t token, title_n, value_n, limit;
     int x, y, width, height, padding, action_width, font;
-    bool search, multiline, dark;
+    bool search, multiline, numeric, dark;
     uint8_t bytes[];
 };
 
@@ -49,7 +49,7 @@ bool rattle_edit(struct host *h, uint32_t token, const uint8_t *title, uint32_t 
                  const uint8_t *value, uint32_t value_n, uint32_t limit, uint32_t mode,
                  const int32_t *bounds) {
     struct editor *ed = &h->editor;
-    if (mode > 2 || limit > MAX_BYTES || value_n > limit || title_n > INT32_MAX || ed->draft ||
+    if (mode > 3 || limit > MAX_BYTES || value_n > limit || title_n > INT32_MAX || ed->draft ||
         bounds[2] <= 0 || bounds[3] <= 0) return false;
     size_t size = (size_t)title_n + value_n;
     struct draft *d = malloc(sizeof *d + (size > limit ? size : limit));
@@ -60,7 +60,8 @@ bool rattle_edit(struct host *h, uint32_t token, const uint8_t *title, uint32_t 
         .x = bounds[0], .y = bounds[1] < 0 ? 0 : bounds[1],
         .width = bounds[2], .height = bounds[3], .padding = (8 * h->dpi + 80) / 160,
         .action_width = button < bounds[2] / 4 ? button : bounds[2] / 4,
-        .font = (14 * h->font + 50) / 100, .search = mode == 1, .multiline = mode == 2, .dark = h->dark
+        .font = (14 * h->font + 50) / 100, .search = mode == 1, .multiline = mode == 2,
+        .numeric = mode == 3, .dark = h->dark
     };
     if (title_n) memcpy(d->bytes, title, title_n);
     if (value_n) memcpy(d->bytes + title_n, value, value_n);
@@ -154,6 +155,9 @@ static void show(struct host *h, JNIEnv *e) {
         CHECK(VOID(field, METHOD(view, "setVerticalScrollBarEnabled", "(Z)V"), JNI_TRUE));
     } else {
         CHECK(VOID(field, METHOD(edit, "setSingleLine", "()V")));
+        // Set the keyboard hint only. A DigitsKeyListener would silently
+        // turn an invalid paste such as "-7" into a different valid number.
+        if (d->numeric) CHECK(VOID(field, METHOD(edit, "setRawInputType", "(I)V"), 2));
     }
     jobjectArray filters;
     CHECK(filters = (*e)->NewObjectArray(e, 0, CLASS("android/text/InputFilter"), NULL));

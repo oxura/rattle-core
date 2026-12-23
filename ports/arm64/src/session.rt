@@ -7,13 +7,15 @@ use arm64_macos::scalar::{self, Tables};
 use cli::arguments::Arguments;
 use cli::{disk, exports, header::Kind, messages, render, steps};
 use codegen::Unit;
-use driver::{Change, Loaded, Session};
+use driver::{Change, KeptBodies, Key, Loaded, Session};
 use engine::Mode;
 use files::Disk;
 use limits::CompilationConfig;
 use link_versions::Versions;
 use mir_library::{Bodies, Visible};
 use pool::Pool;
+use resolve::Interface;
+use std::sync::Arc;
 use std::io::{self, Read, Write};
 
 fn open(args: &Arguments) -> Result<(Session, Versions), String> {
@@ -44,7 +46,15 @@ fn open(args: &Arguments) -> Result<(Session, Versions), String> {
     Ok((session, used))
 }
 
-fn compile(session: &mut Session, args: &Arguments, versions: Versions, pool: &Pool) -> Result<(), String> {
+// One compiler session, one immutable SDK and a private output directory.
+// Keep the driver's batches, never a second source-level dependency graph.
+struct History {
+    kept: KeptBodies,
+    published: Option<(Interface, Arc<Unit>)>,
+}
+
+fn compile(session: &mut Session, args: &Arguments, versions: Versions, pool: &Pool,
+           history: &mut History) -> Result<(), String> {
     let root = "/app/main.rt";
     // A new sibling can change resolution even if the module itself did
     // not change. Ask the driver's resolver before reusing the old graph.
@@ -59,8 +69,22 @@ fn compile(session: &mut Session, args: &Arguments, versions: Versions, pool: &P
     }
     session.load_asked(&Disk, root, pool).map_err(|(path, error)| messages::load_error(&path, &error))?;
     session.take_news();
-    emit(session, args, versions, pool)?;
-    disk::write("front.stats", format!("queries {}\n", session.executed().len()).as_bytes())
+    let result = session.bodies_again(&mut history.kept, pool);
+    steps::check_layouts(args, session)?;
+    let edited = result.map_err(|errors| render::errors(session, &errors))?;
+    let (functions, declarations) = history.kept.items();
+    let defined = functions.len();
+    let changed = edited.added.functions().len();
+    let rest = edited.rest;
+    let bodies = Bodies::with_foreign(functions, declarations, rest.roots().to_vec(), rest.foreign().to_vec())
+        .with_linked(rest.linked().to_vec());
+    let items = session.interface_items(pool).map_err(|errors| render::errors(session, &errors))?;
+    let layouts = session.codegen_interface(pool).map_err(|errors| render::errors(session, &errors))?;
+    let written = emit(session, args, versions, pool, bodies, items, layouts, &mut history.published)?;
+    let queries = session.executed();
+    let mir = queries.iter().filter(|key| matches!(key, Key::Mir(_))).count();
+    disk::write("front.stats", format!("queries {}\nmir_batches {mir}\nchanged_functions {changed}\nfunctions {defined}\ninterfaces_written {}\n",
+        queries.len(), written as u8).as_bytes())
 }
 
 // A cold Android dependency needs all three artifacts. Use the same checked
@@ -69,27 +93,39 @@ pub fn dependency(words: &[String]) -> Result<(), String> {
     let args = Arguments::parse(words)?;
     let pool = Pool::new(args.threads.unwrap_or(1));
     let (mut session, versions) = steps::open_for_linking(&args, &pool)?;
-    emit(&mut session, &args, versions, &pool)
+    let result = session.bodies_and_interfaces(&pool);
+    steps::check_layouts(&args, &session)?;
+    let (bodies, items, layouts) = result.map_err(|errors| render::errors(&session, &errors))?;
+    emit(&mut session, &args, versions, &pool, bodies, items, layouts, &mut None)?;
+    Ok(())
 }
 
-fn emit(session: &mut Session, args: &Arguments, mut versions: Versions, pool: &Pool) -> Result<(), String> {
-    let result = session.bodies_and_interfaces(pool);
-    steps::check_layouts(args, session)?;
-    let (bodies, items, layouts) = result.map_err(|errors| render::errors(session, &errors))?;
+fn emit(session: &mut Session, args: &Arguments, mut versions: Versions, pool: &Pool,
+        bodies: Bodies, items: Interface, layouts: Arc<Unit>,
+        published: &mut Option<(Interface, Arc<Unit>)>) -> Result<bool, String> {
     steps::add_own_versions(&mut versions, &items, &layouts);
     let interface = session.interface(pool).map_err(|errors| render::errors(session, &errors))?;
-    let file = steps::file_of_interface(&interface)?;
-    let mut sums = Versions::none();
-    sums.add_codegen_interface(interface.krate(), &driver::without_signatures(&interface, &layouts));
-    sums.add_checksum(interface.krate(), encoding::stored_checksum(&file));
-    for (name, checksum) in session.library_checksums() { sums.add_checksum(name, checksum); }
-    disk::write_interface(&format!("{}.rti", args.crate_name), &interface, file)?;
-    disk::write_layouts(&format!("{}.rtc", args.crate_name), sums, steps::file_of_layouts(args, &layouts))?;
+    // Compare compiler-owned identities. A failed second write must not
+    // leave the *old* pair marked valid after replacing the first file.
+    let same = published.as_ref().is_some_and(|(types, layout)|
+        types.is_shared_with(&interface) && Arc::ptr_eq(layout, &layouts));
+    if !same {
+        *published = None;
+        let file = steps::file_of_interface(&interface)?;
+        let mut sums = Versions::none();
+        sums.add_codegen_interface(interface.krate(), &driver::without_signatures(&interface, &layouts));
+        sums.add_checksum(interface.krate(), encoding::stored_checksum(&file));
+        for (name, checksum) in session.library_checksums() { sums.add_checksum(name, checksum); }
+        disk::write_interface(&format!("{}.rti", args.crate_name), &interface, file)?;
+        disk::write_layouts(&format!("{}.rtc", args.crate_name), sums, steps::file_of_layouts(args, &layouts))?;
+        *published = Some((interface, layouts));
+    }
     let parts = mir_library::to_parts(&bodies, false);
     let exported = mir_library::to_parts(&bodies.export(Visible::Generic), false);
     versions.add_encoded("all bodies", &parts.0);
     versions.add_encoded("exported bodies", &exported.0);
-    exports::write(args.output, versions, args.limits, parts)
+    exports::write(args.output, versions, args.limits, parts)?;
+    Ok(!same)
 }
 
 struct Link {
@@ -132,7 +168,8 @@ impl Link {
         stats.push_str(&format!("indexed {indexed}\n"));
         disk::write("program", &program)?;
         disk::write("codegen.stats", stats.as_bytes())?;
-        self.previous = cache;
+        // A fully replayed resident generation keeps the existing buffer.
+        if !cache.is_empty() { self.previous = cache; }
         Ok(())
     }
 }
@@ -146,12 +183,13 @@ pub fn serve(words: &[String]) -> Result<(), String> {
     let pool = Pool::new(args.threads.unwrap_or(1));
     let (mut session, versions) = open(&args)?;
     let mut linker = Link { units: Vec::new(), versions: Vec::new(), previous: Vec::new(), tables: None };
+    let mut history = History { kept: KeptBodies::new(), published: None };
     let mut command = [0u8];
     let mut checked = false;
     while io::stdin().read(&mut command).map_err(|e| e.to_string())? != 0 {
         let result = match command[0] {
             b'F' => {
-                let result = compile(&mut session, &args, versions.copy(), &pool);
+                let result = compile(&mut session, &args, versions.copy(), &pool, &mut history);
                 checked = result.is_ok();
                 result
             }

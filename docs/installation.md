@@ -174,10 +174,10 @@ The kit includes the Rattle frontend and ARM64 cross-linker, UI sources and chec
 
 ### Windows x64 Android kit
 
-Use 64-bit Python 3.11+ on x64 Windows with AVX2. No WSL, administrator privileges or source checkout are required. Obtain `install-android.py`, `rattle-android-sdk-0.2.0-rc.4-windows-x86_64.zip` and authenticated `SHA256SUMS`. Compare both hashes before executing the installer. In PowerShell:
+Use 64-bit Python 3.11+ on x64 Windows with AVX2. No WSL, administrator privileges or source checkout are required. Obtain `install-android.py`, `rattle-android-sdk-0.2.0-rc.5-windows-x86_64.zip` and authenticated `SHA256SUMS`. Compare both hashes before executing the installer. In PowerShell:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 install-android.py, rattle-android-sdk-0.2.0-rc.4-windows-x86_64.zip
+Get-FileHash -Algorithm SHA256 install-android.py, rattle-android-sdk-0.2.0-rc.5-windows-x86_64.zip
 py -3 -ISB install-android.py --offline
 $env:Path = "$env:LOCALAPPDATA\Rattle\bin;$env:Path"
 rattle new trail --template pulse

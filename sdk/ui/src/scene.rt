@@ -693,6 +693,22 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.widget(65, count as u32, height, "");
     }
 
+    /// Responsive fixed-height cells, addressed by flat index in row-major order.
+    /// The last row keeps its column widths. Large text reduces the column count.
+    pub fn virtual_grid(&mut self, count: usize, min_width: u32, height: u32) {
+        assert!(count <= 0x00ff_ffff && (48..=65535).contains(&height));
+        assert!((48..=65535).contains(&min_width));
+        let columns = (self.width() / self.scaled(min_width).max(48)).clamp(1, 8);
+        self.widget(65, count as u32, height | ((columns - 1) << 16), "");
+    }
+
+    /// Link adjacent pages to visible scene actions. Zero marks a boundary.
+    /// Declare immediately after the page header and any transition policy.
+    pub fn carousel(&mut self, previous: u32, next: u32) {
+        assert!(previous != next && previous.max(next) <= 0x00ff_ffff);
+        self.widget(67, previous, next, "");
+    }
+
     /// A passive list item. Every item must have a distinct nonzero key.
     pub fn panel(&mut self, key: u32, height: u32, root: &Element) {
         assert!(key > 0 && key <= 0x00ff_ffff);

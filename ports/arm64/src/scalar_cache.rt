@@ -277,6 +277,10 @@ fn index<'a>(bytes: &'a [u8], expected: &[u8]) -> Option<Index<'a>> {
 #[derive(Drop)]
 pub(super) struct Cache<'a> {
     previous: Index<'a>,
+    // A run of identical records can borrow the validated old prefix. Only
+    // an actual difference requires allocating and copying the next image.
+    prefix: &'a [u8],
+    matched: usize,
     next: Vec<u8>,
     fresh: Vec<u8>,
     map: Remap,
@@ -288,11 +292,12 @@ pub(super) struct Cache<'a> {
 impl<'a> Cache<'a> {
     #[partial]
     pub(super) fn new(bytes: &'a [u8], crates: &[Unit], name: &str, limits: CompilationConfig,
-                      foreign: &HashMap<u64, Crossing>) -> Self {
-        let next = context(crates, name, limits, foreign, bytes.len());
+                      foreign: &HashMap<u64, Crossing>, resident: bool) -> Self {
+        let next = context(crates, name, limits, foreign, if resident { 0 } else { bytes.len() });
         let previous = index(bytes, &next).unwrap_or_else(HashMap::new);
+        let prefix = if resident && !previous.is_empty() { &bytes[next.len()..bytes.len()-8] } else { &[] };
         let map = Remap { functions: Vec::new(), adapters: Vec::new(), syscalls: Vec::new(), fixups: Vec::new() };
-        Cache { previous, next, fresh: Vec::new(), map, saved: 0, reused: 0, emitted: 0 }
+        Cache { previous, prefix, matched: 0, next, fresh: Vec::new(), map, saved: 0, reused: 0, emitted: 0 }
     }
 
     #[partial]
@@ -326,7 +331,18 @@ impl<'a> Cache<'a> {
         }
         // Retain only reachable records; a large program still links normally.
         if !self.next.is_empty() && self.saved < MAX_FUNCTIONS
-            && self.next.len() + 28 + key.1.len() + body.len() + code.len() <= MAX_CACHE_BYTES {
+            && self.next.len() + self.matched + 28 + key.1.len() + body.len() + code.len() <= MAX_CACHE_BYTES {
+            if !self.prefix.is_empty() {
+                if let Some(raw) = encoded && raw.as_ptr() == self.prefix[self.matched..].as_ptr() {
+                    self.matched += raw.len();
+                    self.saved += 1;
+                    return Ok(());
+                }
+                self.next.reserve(self.prefix.len());
+                self.next.extend_from_slice(&self.prefix[..self.matched]);
+                self.prefix = &[];
+                self.matched = 0;
+            }
             if let Some(raw) = encoded {
                 self.next.extend_from_slice(raw);
             } else {
@@ -340,8 +356,12 @@ impl<'a> Cache<'a> {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> (Vec<u8>, String) {
-        let stats = format!("reused {}\nemitted {}\n", self.reused, self.emitted);
+    pub(super) fn finish(mut self) -> (Vec<u8>, String) {
+        let unchanged = !self.prefix.is_empty() && self.matched == self.prefix.len();
+        let stats = format!("reused {}\nemitted {}\nkept_bytes {}\n", self.reused, self.emitted,
+            if unchanged { self.matched } else { 0 });
+        if unchanged { return (Vec::new(), stats); }
+        self.next.extend_from_slice(&self.prefix[..self.matched]);
         (encoding::with_checksum(self.next), stats)
     }
 }
