@@ -60,9 +60,14 @@ The builder snapshots regular `.rt` and `.rs` files under the project. Don't sym
 **In an Android app**, the development kit provides a read-only shortcut to the same engine. Use saved files. For example, in `examples/forma`:
 
 ```sh
+rattle search --map
+rattle context --ui 'Confirm transfer' --max-bytes 2048
+rattle search --task 'revision cents transfer' --limit 3
 rattle search --source 'Check available funds' --kind method
 rattle search 'ledger post' --file ledger.rt
 ```
+
+Start with [task discovery](docs/agents.md#task-discovery). A UI result is a possible route: inspect the returned match arm and follow its `calls` IDs, not the first function with a similar name. Use `rattle impact ID` to select tests, `rattle inspect ID --sites` before planning an edit, then `rattle edit --params -` with the exact snapshot, selectors, expected text and constraints. Device input is **not** an MCP tool. Only [drive a disposable debug app](docs/agents.md#android-observation) with explicit authorization, never a user's live data.
 
 Copy a returned `id` into `rattle context ID --intent debug --max-bytes 4096` or `rattle inspect ID`. Query incoming calls with `rattle search --related ID --relation calls`. IDs are bound to a snapshot. A literal `match` is a navigation hint, **not** evidence of a call. Verify `via` and inspect individual sites. Record useful invariants next to declarations with `///` so they are discoverable even when the symbol name is unknown.
 

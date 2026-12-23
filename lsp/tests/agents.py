@@ -172,6 +172,17 @@ def exercise(command, api, caller):
             assert client.send('tools/call', {'name': 'no_such_tool'})['error']['code'] == -32602
             assert call('inspect', target=key) == inspected
             call('inspect', target='next', error='ambiguous')
+            files = call('search', map=True)['results']
+            assert files[1]['compiler_uses'] == [{'unit': 'math', 'file': 'math/src/lib.rt'}], files
+            assert files[1]['deps'] == ['math'] and files[0]['deps'] == []
+            assert call('search', map=True, limit=1, offset=1)['results'] == files[1:]
+            call('search', map=True, source='step', error='choose one')
+            call('context', task='next', error='ambiguous')
+            call('context', at='app/src/lib.rt:0', error='one-based')
+            assert call('context', at='app/src/lib.rt:4')['path'] == 'app::update'
+            task = call('context', task='value step', max_bytes=1536)
+            assert task['path'] == 'app::update' and ['value', 'resolved_use'] in task['context'][0]['matches'], task
+            assert call('search', ui='next(0) is a comment')['results'] == []
             call('search', relation='calls', error='require related')
             call('context', target='update', max_bytes=511, error='max_bytes')
             call('diagnostics', file='missing.rt', error='not in')
@@ -232,6 +243,8 @@ def exercise(command, api, caller):
             entry, = call('search', source='evidence table', file='app/src/extra.rt')['results']
             assert entry['name'] == 'fresh' and entry['match']['range']['start']['line'] == 0
             assert call('search', query='fresh')['total'] == 1
+            clue = call('context', task='rebuild evidence')
+            assert clue['id'] == entry['id'] and clue['context'][0]['matches'][0] == ['rebuild', 'docs']
             child.write_text('pub fn fresh() -> bool { true }\npub fn bad() { let a = ; }\n')
             assert call('diagnostics')['status'] == 'partial'
             assert call('search', query='fresh')['results'][0]['evidence'] != 'compiler'
@@ -251,9 +264,25 @@ fn greet() -> &'static str { GREETING }
         assert process.returncode == 0
 
 
+def test_paths(command, root):
+    library(root, 'data', '', 'pub fn rate() -> u8 { 5 }\npub fn other() -> u8 { 8 }\n')
+    (root / 'BUILD.bazel').write_text('program_test("shipping", 0, deps=["//data"])\n')
+    (root / 'src').mkdir()
+    (root / 'src/main.rt').write_text('fn total() -> u8 { data::rate() }\nfn main() -> u8 { total() }\n')
+    cmd = [*command, '--workspace', root]
+    rate = cli(cmd, 'impact', target='rate', offset=1)
+    test, = rate['tests']['candidates']
+    assert test['checked'] and test['via'] == 'static_path' and test['path'][0] == rate['target']['id']
+    caller = cli(cmd, 'inspect', target=test['path'][-1])['entity']
+    assert caller['name'] == 'total' and caller['unit'] == 'shipping'
+    fallback, = cli(cmd, 'impact', target='other')['tests']['candidates']
+    assert fallback['via'] == 'unit_dependency' and not fallback['path']
+
+
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory(prefix='agent λ ') as directory:
         root = Path(directory)
         api = library(root, 'math', '', LIB) / 'lib.rt'
         app = library(root, 'app', '"//math",', APP) / 'lib.rt'
         exercise([*sys.argv[1:], '--workspace', directory, '--target', '//app'], api, app)
+        test_paths(sys.argv[1:], root / 'tests')

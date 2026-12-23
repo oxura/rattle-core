@@ -32,6 +32,7 @@ pub struct Unit {
     pub name: String,
     pub root: String,
     pub deps: Vec<usize>,
+    pub test: bool,
     inputs: Libraries,
     needs_export: bool,
     needs_layout: bool,
@@ -73,7 +74,7 @@ fn snapshot(workspace: &Workspace, docs: &mut Vec<Document>, path: &str, text: &
 impl Unit {
     fn new(name: String, root: String, inputs: Libraries, deps: Vec<usize>) -> Self {
         Unit {
-            name, root, inputs, deps, needs_export: false, needs_layout: false,
+            name, root, inputs, deps, test: false, needs_export: false, needs_layout: false,
             export: None, layout: None, session: None, analysis: OnceCell::new(),
             checked: false, files: Vec::new(), issues: Vec::new(), reads: Vec::new(),
         }
@@ -319,6 +320,7 @@ impl Project {
                 }
                 for path in item.get("interfaces")?.array()? { inputs.add(path.string()?)?; }
                 let mut unit = Unit::new(String::from(name), format!("/workspace/{root}"), inputs, deps);
+                unit.test = matches!(item.get("test"), Some(Value::Bool(true)));
                 // Agent comparisons also need the exported surface of leaf crates.
                 unit.needs_export = agent.is_some();
                 units.push(unit);
@@ -481,6 +483,7 @@ impl Project {
                 original.inputs.clone(), original.deps.clone());
             unit.needs_export = true;
             unit.needs_layout = original.needs_layout;
+            unit.test = original.test;
             units.push(unit);
         }
         Project { configured: units.len(), units, docs: Vec::new(), document_changes: false, agent: None,

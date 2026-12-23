@@ -54,7 +54,7 @@ impl View<'_> {
         }
     }
 
-    pub fn context(&self, catalog: &Catalog, root: usize) -> Result<String, String> {
+    pub fn context(&self, catalog: &Catalog, root: usize, focus: Option<&crate::explore::Hit>) -> Result<String, String> {
         let e = &catalog.entities[root];
         let doc = &self.project.docs[e.file];
         let unit = &self.project.units[e.unit];
@@ -72,7 +72,16 @@ impl View<'_> {
         slice.seen.insert(root);
         let extent = e.symbol.extent;
         let detail = e.symbol.detail;
-        let compact = matches!(request.intent, "review" | "debug" | "implement");
+        if let Some(hit) = focus {
+            slice.add(hit.reason.as_str());
+            if let Some(span) = hit.fragment {
+                if span.end - span.start <= end - slice.text.len() {
+                    slice.add(format!("{{\"fragment\":{},\"start_byte\":{}}}", quote(doc.slice(span)), span.start).as_str());
+                } else { slice.omitted += 1; }
+            }
+        }
+        let focused = focus.is_some_and(|h| h.fragment.is_some());
+        let compact = focused || matches!(request.intent, "review" | "debug" | "implement");
         let source = if compact || extent.end - extent.start > end - slice.text.len() { None }
             else { Some(format!("{{\"source\":{},\"start_byte\":{}}}", quote(doc.slice(extent)), extent.start)) };
         let full = source.as_ref().is_some_and(|s| slice.add(s.as_str()));
@@ -88,7 +97,7 @@ impl View<'_> {
                 slice.add(format!("{{\"body\":{}}}", quote(doc.slice(crate::model::Span { start: detail.end, end: extent.end }))).as_str());
             } else { slice.omitted += 1; }
         }
-        if let Some(parent) = e.parent {
+        if !focused && let Some(parent) = e.parent {
             self.neighbor(&mut slice, catalog, parent, "owner", "syntax");
         }
         if request.intent == "review" {
@@ -109,6 +118,8 @@ impl View<'_> {
         // Put resolved workspace calls before types and library-only paths.
         for priority in 0..4 {
             for edge in &links.edges {
+                if let Some(span) = focus.and_then(|hit| hit.fragment)
+                    && !edge.at.is_some_and(|site| span.start <= site.start && site.end <= span.end) { continue; }
                 let Some(to) = edge.to else { continue };
                 let group = match edge.role { "calls" | "dispatches" => 0, "uses_type" => 1, "constructs" => 2, _ => 3 };
                 if group != priority { continue; }
@@ -124,6 +135,7 @@ impl View<'_> {
                 slice.add(format!("{{\"body\":{}}}", quote(doc.slice(crate::model::Span { start: detail.end, end: extent.end }))).as_str());
             } else { slice.omitted += 1; }
         }
+        if focused { return Ok(slice.finish()); }
         let mut external = HashSet::new();
         for edge in &links.edges {
             if edge.to.is_some() || !external.insert(edge.key) { continue; }

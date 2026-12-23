@@ -133,6 +133,13 @@ pub fn run(project: &Project, catalog: &Catalog, snapshot: &str, root: usize, de
             }
         }
     }
+    // One shortest path per test executable, independent of fact pagination.
+    // A unit dependency without a site still merits running the test.
+    let mut routes = vec![None; project.units.len()];
+    for &(index, _) in &queue {
+        let u = catalog.entities[index].unit;
+        if project.units[u].test && routes[u].is_none() { routes[u] = Some(index); }
+    }
     let mut reachable = vec![false; project.units.len()];
     reachable[target.unit] = true;
     let mut units = Vec::new();
@@ -141,6 +148,23 @@ pub fn run(project: &Project, catalog: &Catalog, snapshot: &str, root: usize, de
             reachable[i] = true;
             units.push(i);
         }
+    }
+    let mut tests = String::new();
+    for (i, u) in project.units.iter().enumerate() {
+        if !u.test || !reachable[i] { continue; }
+        let mut path = Vec::new();
+        if let Some(mut node) = routes[i] {
+            path.push(node);
+            while node != root {
+                node = parents[node].unwrap();
+                path.push(node);
+            }
+            path.reverse();
+        }
+        if !tests.is_empty() { tests.push(','); }
+        let via = if path.is_empty() { "unit_dependency" } else { "static_path" };
+        write!(tests, "{{\"unit\":{},\"root\":{},\"checked\":{},\"via\":\"{via}\",\"path\":{}}}",
+            quote(u.name.as_str()), quote(relative(u.root.as_str())), u.checked, path_json(snapshot, &path)).unwrap();
     }
     let mut interface_scope = String::new();
     if let Some(owner) = owner && offset == 0 {
@@ -191,6 +215,6 @@ pub fn run(project: &Project, catalog: &Catalog, snapshot: &str, root: usize, de
         else if let Some(interface) = &project.units[target.unit].export && let Some(item) = target.key.and_then(|k| k.item()) {
             if interface.ids().binary_search(&item).is_ok() { "exported_item" } else { "not_in_exported_items" }
         } else { "unknown" };
-    format!("{{\"snapshot\":{},\"basis\":\"disk\",\"position_encoding\":\"utf-16\",\"target\":{},\"interface_risk\":{},\"interface_scope\":[{}],\"scope_total\":{},\"confirmed_total\":{confirmed_total},\"confirmed_truncated\":{},\"confirmed\":[{}],\"potential\":{{\"total\":{total},\"results\":[{potential_json}]}},\"offset\":{offset},\"next_offset\":{next},\"depth_limited\":{depth_limited},\"related_units\":[{unit_json}],\"unverified\":[{unverified_json}]}}",
+    format!("{{\"snapshot\":{},\"basis\":\"disk\",\"position_encoding\":\"utf-16\",\"target\":{},\"interface_risk\":{},\"interface_scope\":[{}],\"scope_total\":{},\"confirmed_total\":{confirmed_total},\"confirmed_truncated\":{},\"confirmed\":[{}],\"potential\":{{\"total\":{total},\"results\":[{potential_json}]}},\"offset\":{offset},\"next_offset\":{next},\"depth_limited\":{depth_limited},\"related_units\":[{unit_json}],\"tests\":{{\"scope\":\"selected_test_units_not_coverage\",\"candidates\":[{tests}]}},\"unverified\":[{unverified_json}]}}",
         quote(snapshot), summary(project, catalog, snapshot, root), quote(interface_risk), interface_scope, scope_total, stop < confirmed_total, confirmed_json)
 }

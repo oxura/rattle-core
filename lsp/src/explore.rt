@@ -1,0 +1,220 @@
+#![dialect(Rust)]
+
+//! Task discovery never creates edges in the compiler's reference graph.
+use crate::catalog::{Catalog, Entity};
+use crate::json::quote;
+use crate::model::{Document, Span};
+use crate::response::{Page, View, append, contains, documented_start, relative};
+use crate::semantic::Key;
+use std::collections::HashSet;
+use std::fmt::Write;
+
+pub struct Hit {
+    index: usize,
+    rank: usize,
+    pub reason: String,
+    pub fragment: Option<Span>,
+}
+
+fn inside(outer: Span, inner: Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+// Catalog order follows the plan, then Session::modules(). Only resolve
+// bodies for files on the requested page. Count distinct workspace edges.
+fn map(view: &View<'_>, catalog: &Catalog) -> Result<String, String> {
+    let project = view.project;
+    let mut page = Page::new(&view.request);
+    let mut cursor = 0;
+    let mut found = false;
+    for (u, unit) in project.units.iter().enumerate() {
+        for (slot, &file) in unit.files.iter().enumerate() {
+            let first = cursor;
+            while cursor < catalog.entities.len() {
+                let e = &catalog.entities[cursor];
+                if e.unit != u || e.slot != slot { break; }
+                cursor += 1;
+            }
+            let path = relative(project.docs[file].path.as_str());
+            if !view.selected(u) || view.request.file.is_some_and(|f| path != f) { continue; }
+            found = true;
+            if !page.take() { continue; }
+            let mut deps = String::new();
+            for &i in &unit.deps { append(&mut deps, quote(project.units[i].name.as_str()).as_str()); }
+            let mut destinations = HashSet::new();
+            let mut uses = String::new();
+            let mut landmarks = String::new();
+            let mut count = 0;
+            let mut gaps = 0;
+            for i in first..cursor {
+                let e = &catalog.entities[i];
+                if matches!(e.kind, "function" | "struct" | "trait" | "enum" | "method") {
+                    count += 1;
+                    if count <= 8 { append(&mut landmarks, quote(e.name(project)).as_str()); }
+                }
+                let links = catalog.outgoing(project, i);
+                if !matches!(links.body, "compiler" | "none") || links.unmapped + links.indirect + links.deferred + links.without_path > 0 {
+                    gaps += 1;
+                }
+                for edge in &links.edges {
+                    let Some(j) = edge.to else { continue };
+                    let dep = &catalog.entities[j];
+                    if dep.file == file && dep.unit == u || edge.evidence(e) != "compiler" || dep.evidence != "compiler"
+                        || !destinations.insert((dep.unit, dep.file)) { continue; }
+                    append(&mut uses, format!("{{\"unit\":{},\"file\":{}}}", quote(project.units[dep.unit].name.as_str()),
+                        quote(relative(project.docs[dep.file].path.as_str()))).as_str());
+                }
+            }
+            page.push(format!("{{\"unit\":{},\"root\":{},\"test\":{},\"checked\":{},\"deps\":[{deps}],\"file\":{},\"entities\":{},\"sample\":[{landmarks}],\"compiler_uses\":[{uses}],\"incomplete_entities\":{gaps}}}",
+                quote(unit.name.as_str()), quote(relative(unit.root.as_str())), unit.test, unit.checked, quote(path), cursor - first));
+        }
+    }
+    if !found && view.request.file.is_some() { return Err(String::from("file is not in this compilation plan")); }
+    Ok(format!("{{{},\"mode\":\"map\",{}}}", view.header(catalog.unavailable), page.json()))
+}
+
+// Each distinct term earns credit once, in its best evidence class. The
+// number of matched terms dominates any tie-break. No embedding or synonym
+// expansion: the client can inspect exactly why a candidate was returned.
+fn task(view: &View<'_>, catalog: &Catalog, index: usize, terms: &[&str]) -> Option<Hit> {
+    let e = &catalog.entities[index];
+    let doc = &view.project.docs[e.file];
+    let start = documented_start(doc, e);
+    let docs = &doc.text()[start..e.symbol.extent.start];
+    let mut matches = String::new();
+    let mut rank = 0;
+    for &term in terms {
+        let (source, weight) = if contains(e.name(view.project), term) { ("name", 5) }
+            else if contains(docs, term) { ("docs", 4) }
+            else if contains(doc.slice(e.symbol.detail), term) { ("declaration", 3) }
+            else if catalog.outgoing(view.project, index).edges.iter().any(|edge|
+                edge.evidence(e) == "compiler" && edge.to.is_some_and(|j| contains(catalog.entities[j].name(view.project), term))) {
+                ("resolved_use", 2)
+            } else if !matches!(e.kind, "module" | "trait" | "struct" | "enum") && contains(doc.slice(e.symbol.extent), term) {
+                ("source", 1)
+            } else { continue };
+        rank += 100 + weight;
+        append(&mut matches, format!("[{},\"{source}\"]", quote(term)).as_str());
+    }
+    if rank == 0 { return None; }
+    Some(Hit { index, rank, fragment: None,
+        reason: format!("{{\"via\":\"task_terms\",\"evidence\":\"candidate\",\"matches\":[{matches}]}}") })
+}
+
+fn at(doc: &Document, e: &Entity, index: usize, line: usize) -> Option<Hit> {
+    let span = e.symbol.extent;
+    let text = doc.text();
+    let first = doc.lines.position(text, span.start).0 + 1;
+    let last = doc.lines.position(text, span.end).0 + 1;
+    if line < first || line > last { return None; }
+    let start = doc.lines.offset(text, line - 1, 0)?;
+    let end = start + text[start..].find('\n').unwrap_or(text.len() - start);
+    let fragment = if last - first > 24 { Some(Span { start: start.max(span.start), end: end.min(span.end) }) } else { None };
+    Some(Hit { index, rank: usize::MAX - (last - first), fragment,
+        reason: format!("{{\"via\":\"source_line\",\"line\":{line},\"evidence\":\"syntax\"}}") })
+}
+
+// Rattle UI sends the second argument as a message. The message identity
+// comes from typeck, not its spelling. A match in update is still only a
+// possible route: state, guards and runtime dispatch can change the outcome.
+fn routes(view: &View<'_>, catalog: &Catalog, index: usize, literal: Span, hits: &mut Vec<Hit>) {
+    let project = view.project;
+    let e = &catalog.entities[index];
+    let doc = &project.docs[e.file];
+    let links = catalog.outgoing(project, index);
+    let before = hits.len();
+    for &(name, action, rest) in &doc.index.actions {
+        if !inside(e.symbol.extent, name) || !matches!(doc.slice(name), "action_button" | "action_row" | "button" | "secondary"
+            | "text_input" | "number_input" | "checkbox" | "back" | "edit" | "date" | "accessory" | "link" | "scene_action"
+            | "scene_editor" | "scene_input" | "scene_text_area" | "scene_selection" | "tile" | "required" | "number" | "form_field"
+            | "number_field" | "shared_action" | "gesture_panel") { continue; }
+        let Some(cx) = e.context(project) else { continue };
+        let Some((_, facts)) = cx.facts(name.start) else { continue };
+        if !inside(rest, literal) && !facts.sites.iter().any(|&(span, key, _, _)| {
+            let Key::Local(binding) = key else { return false };
+            inside(rest, span) && doc.index.symbols.iter().any(|s| s.name == binding && inside(s.extent, literal))
+        }) { continue; }
+        // A helper may pass through its argument under a variant match.
+        let mut origin = action;
+        if let Some(&(_, Key::Local(binding), _, _)) = facts.sites.iter().find(|s| s.0 == action)
+            && let Some(&(_, pattern, _)) = doc.index.arms.iter().rev().find(|&&(arm, _, input)|
+                inside(arm, action) && facts.sites.iter().any(|s| s.0 == input && s.1 == Key::Local(binding))) {
+            origin = pattern;
+        }
+        for edge in &links.edges {
+            if !matches!(edge.key, Key::Variant(..)) || edge.evidence(e) != "compiler"
+                || !edge.at.is_some_and(|s| inside(origin, s)) { continue; }
+            let Some(variant) = edge.to else { continue };
+            for &(handler, n) in catalog.incoming(project, variant) {
+                let dest = &catalog.entities[handler];
+                if dest.name(project) != "update" || dest.unit != e.unit { continue; }
+                let reference = &catalog.outgoing(project, handler).edges[n];
+                if reference.role != "references" || reference.evidence(dest) != "compiler" { continue; }
+                let Some(site) = reference.at else { continue };
+                let other = &project.docs[dest.file];
+                let Some(&(arm, _, _)) = other.index.arms.iter().find(|(_, p, _)| inside(*p, site)) else { continue };
+                let reason = format!("{{\"via\":\"ui_message\",\"evidence\":\"candidate\",\"view\":{},\"file\":{},\"label_line\":{},\"control\":{},\"variant\":{},\"handler_line\":{}}}",
+                    quote(e.path.as_str()), quote(relative(doc.path.as_str())), doc.lines.position(doc.text(), literal.start).0 + 1,
+                    quote(doc.slice(name)), quote(catalog.entities[variant].path.as_str()), other.lines.position(other.text(), arm.start).0 + 1);
+                hits.push(Hit { index: handler, rank: 2, reason, fragment: Some(arm) });
+            }
+        }
+    }
+    if hits.len() == before {
+        hits.push(Hit { index, rank: 1, fragment: None,
+            reason: format!("{{\"via\":\"string_literal\",\"line\":{},\"handler\":\"unavailable\"}}", doc.lines.position(doc.text(), literal.start).0 + 1) });
+    }
+}
+
+pub fn run(view: &View<'_>, catalog: &Catalog) -> Result<String, String> {
+    let request = &view.request;
+    if request.map { return map(view, catalog); }
+    let mut terms = Vec::new();
+    if let Some(task) = request.task {
+        for term in task.split_ascii_whitespace() {
+            if !terms.iter().any(|t: &&str| t.eq_ignore_ascii_case(term)) { terms.push(term); }
+            if terms.len() > 16 { return Err(String::from("use at most 16 distinct task terms")); }
+        }
+    }
+    let mut location = None;
+    if let Some(at) = request.at {
+        let Some((file, n)) = at.rsplit_once(':') else { return Err(String::from("expected file:line")) };
+        let Ok(line) = n.parse::<usize>() else { return Err(String::from("expected file:line")) };
+        if file.is_empty() || line == 0 { return Err(String::from("expected file:line (one-based)")); }
+        location = Some((file, line));
+    }
+    let mut hits = Vec::new();
+    for (i, e) in catalog.entities.iter().enumerate() {
+        if !view.selected(e.unit) || request.kind.is_some_and(|k| k != e.kind) { continue; }
+        let doc = &view.project.docs[e.file];
+        let path = relative(doc.path.as_str());
+        if request.file.is_some_and(|f| path != f) { continue; }
+        if let Some((file, line)) = location {
+            if file == path && let Some(hit) = at(doc, e, i, line) { hits.push(hit); }
+        } else if let Some(label) = request.ui {
+            if !matches!(e.kind, "method" | "function" | "constant" | "static") || view.project.units[e.unit].test { continue; }
+            for &span in &doc.index.strings {
+                if inside(e.symbol.extent, span) && span.end > span.start + 1 && &doc.text()[span.start + 1..span.end - 1] == label {
+                    routes(view, catalog, i, span, &mut hits);
+                }
+            }
+        } else if let Some(hit) = task(view, catalog, i, &terms) { hits.push(hit); }
+    }
+    hits.sort_unstable_by_key(|h| (usize::MAX - h.rank, h.index, h.fragment.map_or(0, |s| s.start)));
+    if request.op == "context" {
+        let Some(hit) = hits.first() else { return Err(String::from("no matching context; refine the selector")) };
+        if hits.get(1).is_some_and(|other| other.rank == hit.rank || request.ui.is_some()) {
+            return Err(String::from("ambiguous context; use search with the same selector and choose an id"));
+        }
+        return view.context(catalog, hit.index, Some(hit));
+    }
+    let mut page = Page::new(request);
+    for hit in hits {
+        if !page.take() { continue; }
+        let mut item = view.summary(hit.index, &catalog.entities[hit.index]);
+        item.pop();
+        write!(item, ",\"match\":{}}}", hit.reason).unwrap();
+        page.push(item);
+    }
+    Ok(format!("{{{},{}}}", view.header(catalog.unavailable), page.json()))
+}

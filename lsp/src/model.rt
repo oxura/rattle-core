@@ -34,6 +34,10 @@ pub struct Index {
     pub symbols: Vec<Symbol>,
     pub words: Vec<Span>,
     pub calls: Vec<(Span, Span)>,
+    pub strings: Vec<Span>,
+    pub arms: Vec<(Span, Span, Span)>,
+    // Method name, second argument and remaining argument region.
+    pub actions: Vec<(Span, Span, Span)>,
     pub labels: Vec<(Span, Span, usize)>,
     pub opaque: Vec<Span>,
     pub protected: Vec<Span>,
@@ -44,7 +48,7 @@ pub struct Index {
 
 impl Index {
     pub fn new() -> Self {
-        Index { symbols: Vec::new(), words: Vec::new(), calls: Vec::new(), labels: Vec::new(),
+        Index { symbols: Vec::new(), words: Vec::new(), calls: Vec::new(), strings: Vec::new(), arms: Vec::new(), actions: Vec::new(), labels: Vec::new(),
             opaque: Vec::new(), protected: Vec::new(), contracts_unknown: false, imports: Vec::new(), errors: Vec::new() }
     }
 }

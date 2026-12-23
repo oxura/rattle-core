@@ -48,6 +48,17 @@ rattle new book
     target=$(python3 -c 'import json; row, = json.load(open("hit.json"))["results"]; print(row["id"])')
     rattle inspect "$target" | python3 -c 'import json,sys; assert json.load(sys.stdin)["entity"]["name"] == "button"'
     rattle context "$target" --max-bytes 4096 | python3 -c 'import json,sys; assert "Log 5 minutes" in str(json.load(sys.stdin)["context"])'
+    rattle context --ui 'Добавить 5 минут' --max-bytes 2048 | python3 -c '
+import json, sys
+c = json.load(sys.stdin)["context"]
+assert c[0]["variant"].endswith("Action::Read") and "minutes += 5" in c[1]["fragment"], c'
+    rattle impact update | python3 -c '
+import json, sys
+t, = json.load(sys.stdin)["tests"]["candidates"]
+assert t["root"] == "test.rt" and t["checked"], t'
+    printf '\nfn unused() { let _ = "Log 5 minutes"; }\n' >> main.rt
+    reject rattle context --ui 'Log 5 minutes'
+    grep -q 'ambiguous' log
     printf '#![dialect(Rust)]\nfn main() { assert!(false); }\n' > test.rt
     reject rattle test
     grep -q 'panicked' log

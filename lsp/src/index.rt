@@ -102,6 +102,16 @@ impl Builder<'_> {
             };
             let span = Span::from(origin, node.span());
             match node.form() {
+                Form::Match => {
+                    if let Some(input) = part(origin, node, 0) && let Some(arms) = child(node, 1) {
+                        for i in 0..arms.children().len() {
+                            let arm = arms.children().element(i);
+                            if let Some(pattern) = part(origin, arm, 0) {
+                                self.index.arms.push((Span::from(origin, arm.span()), pattern, input));
+                            }
+                        }
+                    }
+                }
                 Form::Clause | Form::GhostUse | Form::GhostMacro | Form::Ghost | Form::GhostField
                 | Form::Logic | Form::LevelParameter => self.index.protected.push(span),
                 Form::Attribute => {
@@ -135,6 +145,8 @@ impl Builder<'_> {
                                 self.error(span.start, at, error);
                             }
                         }
+                    } else if node.token() == TokenKind::Quoted && self.text[span.start..span.end].starts_with('"') {
+                        self.index.strings.push(span);
                     } else if matches!(node.token(), TokenKind::Identifier | TokenKind::SelfValue
                         | TokenKind::SelfType | TokenKind::Super | TokenKind::Crate)
                     {
@@ -146,6 +158,10 @@ impl Builder<'_> {
                 | Form::StructPattern | Form::VariantPattern => {
                     if let Some(name) = crate::semantic::call_name(origin, node) {
                         self.index.calls.push((span, name));
+                        if node.form() == Form::MethodCall && let Some(args) = child(node, 2)
+                            && let Some(message) = part(origin, args, 1) && let Some(rest) = part(origin, args, 2) {
+                            self.index.actions.push((name, message, Span { start: rest.start, end: span.end }));
+                        }
                     }
                     if matches!(node.form(), Form::StructLiteral | Form::StructPattern) && let Some(fields) = child(node, 1) {
                         for i in 0..fields.children().len() {

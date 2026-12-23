@@ -129,7 +129,7 @@ rattle check
 rattle test
 ```
 
-`check` checks the application. `test` also compiles `test.rt` as a separate ARM64 Linux executable with access to `app`, `ui`, `std` and `core`. Give it a `fn main()` and use ordinary Rattle assertions. An absent test file, compile error, failed assertion, timeout or nonzero exit fails the command. Execution runs in a fresh bubblewrap environment without the project, network or device. There is no APK, signing key, JDK or Android SDK requirement. This runner is Linux-only, not part of the published rc.6 kit.
+`check` type-checks the application and, when present, the separate `test.rt` root without running either. `test` compiles `test.rt` as a separate ARM64 Linux executable with access to `app`, `ui`, `std` and `core`. Give it a `fn main()` and use ordinary Rattle assertions. An absent test file, compile error, failed assertion, timeout or nonzero exit fails the command. Execution runs in a fresh bubblewrap environment without the project, network or device. There is no APK, signing key, JDK or Android SDK requirement. This runner is Linux-only, not part of the published rc.6 kit.
 
 Use [`ui::testing`](../sdk/ui/src/testing.rt) to build a full frame, inspect active control messages, check the requested commands and exercise actual task code. See the [Forma tests](../examples/forma/test.rt) for ledger invariants and damaged imports and [Atlas tests](../examples/atlas/test.rt) for cancellation and rejected results. These tests do not simulate OS permission dialogs, render pixels, run SQLite or contact services. Test those paths on Android too.
 

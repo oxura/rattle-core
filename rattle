@@ -127,14 +127,19 @@ def project():
     return app_name(config['name']), package, (code, label), apk.capabilities(config)
 
 
-def device(serial, native_text, llvm):
-    # Pin the selected device before compiling: never install on a different one after a disconnect.
+def adb_command(serial):
     adb = apk.ADB if apk.WINDOWS and apk.ADB.is_file() else shutil.which('adb' + apk.EXE) or apk.ADB
     if not serial:
         serial = subprocess.check_output([adb, 'get-serialno'], text=True, timeout=10).strip()
         if not serial or serial == 'unknown':
             raise ValueError('connect one authorized Android device or specify --serial')
-    command = [adb, '-s', serial]
+    return [adb, '-s', serial]
+
+
+def device(serial, native_text, llvm):
+    # Pin the selected device before compiling: never install on a different one after a disconnect.
+    command = adb_command(serial)
+    serial = command[-1]
 
     props = subprocess.check_output([*command, 'shell', 'getprop ro.build.version.sdk; getprop ro.product.cpu.abi'],
                                     text=True, timeout=10).split()
@@ -210,7 +215,7 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
         raise ValueError('the APK output path is the release keystore')
     # Keep a concurrent build from replacing our APK between signing and adb install.
     with apk.incremental.lock(dest, project=True):
-        apk.build(Path.cwd() / 'main.rt', name, package, activity=True, abi=abi, llvm=llvm, version=version,
+        built = apk.build(Path.cwd() / 'main.rt', name, package, activity=True, abi=abi, llvm=llvm, version=version,
                   native_text=args.native_text, vulkan=args.vulkan, images=args.images,
                   release=args.release, signing=signing, output=output, cache=not args.no_cache,
                   debug_signer=debug_signer, session=session, hot=hot, features=capabilities)
@@ -218,7 +223,10 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
             return
         if args.command == 'run':
             subprocess.run([*adb, 'install', '--no-incremental', '-r', output], check=True, timeout=120)
-            result = subprocess.check_output([*adb, 'shell', 'am', 'start', '-W', '-S', '-n',
+            if not hot:
+                import agent_device
+                agent_device.record(adb, package, built)
+            result = subprocess.check_output([*adb, 'shell', 'am', 'start', '-W', *(['-S'] if hot else []), '-n',
                                               package + '/' + apk.activity_class(capabilities)], text=True, timeout=45)
             print(result, end='')
             if 'Status: ok' not in result.splitlines():
@@ -287,14 +295,38 @@ def main():
     context = commands.add_parser('context', help='obtain a byte-bounded task context as JSON')
     context.add_argument('--max-bytes', type=int)
     context.add_argument('--intent')
-    for command in (inspect, context):
+    search.add_argument('--map', action='store_true', default=None, help='map files, unit dependencies and typed uses')
+    inspect.add_argument('--sites', action='store_true', default=None, help='list safe structural edit sites')
+    impact = commands.add_parser('impact', help='trace downstream uses and candidate test units')
+    impact.add_argument('--depth', type=int)
+    for command in (inspect, impact):
         command.add_argument('target', help='snapshot ID from search, exact path or unique name')
-    for command in (inspect, search):
+    context.add_argument('target', nargs='?', help='entity ID or name; omit with --task, --ui or --at')
+    for command in (search, context):
+        command.add_argument('--task', help='rank candidates by task terms')
+        command.add_argument('--ui', help='exact screen label to candidate message handlers')
+        command.add_argument('--at', help='workspace file:line (one-based)')
+    for command in (inspect, search, impact):
         command.add_argument('--limit', type=int)
         command.add_argument('--offset', type=int)
-    for command in (context, inspect, search):
+    for command in (context, inspect, search, impact):
+        command.add_argument('--unit')
         command.add_argument('--workspace', type=Path, default=Path.cwd())
         command.add_argument('--snapshot')
+    operations = ('preview', 'edit', 'verify', 'proof')
+    for op in operations:
+        command = commands.add_parser(op, help=f'{op} without writing the project (JSON)')
+        command.add_argument('--params', default='{}', required=op in ('preview', 'edit'), help='JSON object or - for stdin')
+        command.add_argument('--workspace', type=Path, default=Path.cwd())
+    remote = commands.add_parser('device', help='inspect or control a debug app on one authorized Android device')
+    actions = remote.add_subparsers(dest='action', required=True)
+    for action in ('state', 'tap', 'back', 'errors'):
+        command = actions.add_parser(action)
+        command.add_argument('--serial', required=True)
+        if action in ('tap', 'back'):
+            command.add_argument('--state', required=True, help='current state token from device state')
+        if action == 'tap':
+            command.add_argument('--node', type=int, required=True, help='clickable node ID in that state')
     build = commands.add_parser('build', allow_abbrev=False, help='package an APK in build/')
     build.add_argument('format', choices=['apk'])
     build.add_argument('--abi', choices=[apk.ARM] if apk.WINDOWS else apk.TRIPLES, default=apk.ARM)
@@ -316,6 +348,9 @@ def main():
         command.add_argument('--images', type=Path, help='package all images from a dedicated flat directory')
     args = parser.parse_args()
     os.umask(0o077)
+    server = [ROOT / 'lsp/dev.py']
+    if apk.WINDOWS:
+        server = [sys.executable, '-EsSB', *server]
     try:
         if args.command == 'new':
             new(args.folder, args.template)
@@ -323,15 +358,23 @@ def main():
             doctor(args.install_android, args.full)
         elif args.command == 'test':
             test_app()
-        elif args.command in ('lsp', 'check', 'search', 'inspect', 'context'):
-            server = [ROOT / 'lsp/dev.py']
-            if apk.WINDOWS:
-                server = [sys.executable, '-EsSB', *server]
+        elif args.command == 'device':
+            import agent_device
+            _, package, _, features = project()
+            if not args.serial.strip():
+                parser.error('provide an explicit device serial')
+            if args.action != 'errors' and 'accessibility' not in features:
+                parser.error('device control requires accessibility = true in rattle.toml')
+            response = agent_device.run(adb_command(args.serial), package + '.debug', args, server)
+            print(json.dumps(response, ensure_ascii=False, separators=(',', ':')))
+        elif args.command in ('lsp', 'check', 'search', 'inspect', 'context', 'impact', *operations):
             if args.command == 'lsp':
                 command = [*server, '--stdio', '--workspace', str(Path.cwd())]
                 if apk.WINDOWS:
                     sys.exit(subprocess.call(command))
                 os.execv(command[0], command)
+            if args.command in operations:
+                sys.exit(subprocess.call([*server, args.command, '--workspace', args.workspace, '--params', args.params]))
             if args.command != 'check':
                 params = {k: v for k, v in vars(args).items() if v is not None and k not in ('command', 'workspace')}
                 sys.exit(subprocess.call([*server, args.command, '--workspace', args.workspace, '--params', json.dumps(params)]))

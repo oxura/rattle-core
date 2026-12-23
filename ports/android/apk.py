@@ -966,6 +966,7 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
     else:
         aligned.replace(output)
     print(digest, output, flush=True)
+    return digest
 
 
 def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, native_text=False, vulkan=False,
@@ -1046,10 +1047,12 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
             unsigned.write_bytes(session.archive[1])
         else:
             unsigned = resources.result()
-        package(stage, libs, name, package_id, activity=activity, llvm=bool(llvm), native_text=native_text,
+        digest = package(stage, libs, name, package_id, activity=activity, llvm=bool(llvm), native_text=native_text,
                 abi=abi, vulkan=vulkan, images=assets, release=release, signing=signing, output=output,
                 unsigned=unsigned, debug_signer=debug_signer, device_dex=dex.result() if dex else None,
                 session=session, prefix_key=prefix_key)
+        if app_tree and not release and not hot:
+            return digest, sources.snapshot()
 
 
 if __name__ == '__main__':

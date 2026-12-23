@@ -13,6 +13,7 @@ pub struct State {
     pub plan: String,
     pub manifests: Vec<(String, String)>,
     plain: bool,
+    android: bool,
     pub packages: Vec<String>,
     pub proof_plan: Vec<crate::proof::Plan>,
     pub specs: crate::specs::Inventory,
@@ -38,7 +39,8 @@ impl State {
             let path = if package.is_empty() { String::from("/workspace") } else { format!("/workspace/{package}") };
             if !packages.contains(&path) { packages.push(path); }
         }
-        Some(State { plan: plan.take_string("fingerprint")?, manifests,
+        let android = plan.get("crates")?.array()?.first().is_some_and(|u| matches!(u.get("android"), Some(Value::Bool(true))));
+        Some(State { android, plan: plan.take_string("fingerprint")?, manifests,
             plain: matches!(plan.get("plain"), Some(Value::Bool(true))),
             packages, proof_plan, specs: crate::specs::Inventory { stamp: 0, files: 0 },
             snapshot: String::new(), catalog: OnceCell::new(), scratch: None })
@@ -50,6 +52,10 @@ impl State {
             if !disk.matches(path.as_str(), text.as_str()) {
                 return Err(String::from("project configuration changed; restart with a fresh build plan"));
             }
+        }
+        if self.android && std::fs::metadata("/workspace/test.rt").is_ok_and(|m| m.is_file())
+            != project.units.iter().any(|u| u.test) {
+            return Err(String::from("test root changed; restart with a fresh build plan"));
         }
         if self.plain {
             for path in ["/workspace/BUILD.bazel", "/workspace/src/lib.rt", "/workspace/lib.rt",
@@ -95,6 +101,10 @@ pub struct Request<'a> {
     pub target: Option<&'a str>,
     pub query: &'a str,
     pub source: Option<&'a str>,
+    pub map: bool,
+    pub task: Option<&'a str>,
+    pub ui: Option<&'a str>,
+    pub at: Option<&'a str>,
     pub kind: Option<&'a str>,
     pub related: Option<&'a str>,
     pub returns: Option<&'a str>,
@@ -135,22 +145,33 @@ impl<'a> Request<'a> {
                 "depth" => op == "impact",
                 "limit" | "offset" => !matches!(op, "context" | "edit"),
                 "file" => matches!(op, "diagnostics" | "search"),
-                "source" => op == "search",
+                "source" | "map" => op == "search",
+                "task" | "ui" | "at" => matches!(op, "search" | "context"),
                 "target" => matches!(op, "context" | "inspect" | "impact" | "proof"),
                 "intent" | "max_bytes" => op == "context",
                 "kind" | "query" | "related" | "direction" | "relation" | "returns" | "accepts" => op == "search",
                 _ => false,
             };
             if !allowed { return Err(format!("unknown {op} argument: {field}")); }
-            if key == "sites" && !matches!(value, Value::Bool(_)) { return Err(String::from("expected boolean sites")); }
-            if !matches!(key, "limit" | "offset" | "max_bytes" | "depth" | "edits" | "alternatives" | "proofs" | "sites" | "changes" | "constraints")
+            if matches!(key, "sites" | "map") && !matches!(value, Value::Bool(_)) { return Err(format!("expected boolean {key}")); }
+            if !matches!(key, "limit" | "offset" | "max_bytes" | "depth" | "edits" | "alternatives" | "proofs" | "sites" | "map" | "changes" | "constraints")
                 && !value.string().is_some_and(|s| !s.is_empty() || key == "query") {
                 return Err(format!("expected string {field}"));
             }
         }
         let text = |key: &str| params.get(key).and_then(|v| v.string());
         let target = text("target");
-        if matches!(op, "inspect" | "context" | "impact") && target.is_none() { return Err(String::from("missing target")); }
+        let map = matches!(params.get("map"), Some(Value::Bool(true)));
+        let selectors = [text("task"), text("ui"), text("at")];
+        let picks = selectors.iter().filter(|s| s.is_some()).count() + map as usize;
+        if picks > 1 || picks != 0 && (target.is_some() || ["query", "source", "related", "accepts", "returns"]
+            .iter().any(|k| params.get(k).is_some())) || map && text("kind").is_some() {
+            return Err(String::from("choose one of map, task, ui, at or ordinary lookup"));
+        }
+        if selectors.iter().flatten().any(|s| s.trim().is_empty() || s.len() > 1024) {
+            return Err(String::from("empty or oversized selector"));
+        }
+        if matches!(op, "inspect" | "context" | "impact") && target.is_none() && picks == 0 { return Err(String::from("missing target")); }
         if (matches!(op, "preview" | "edit") || (proving && ["edits", "alternatives", "proofs", "candidate"].iter().any(|k| params.get(k).is_some())))
             && text("snapshot").is_none() {
             return Err(format!("{op} requires a snapshot from an earlier query"));
@@ -170,6 +191,7 @@ impl<'a> Request<'a> {
         let intent = text("intent").unwrap_or("understand");
         if !matches!(intent, "understand" | "implement" | "debug" | "review") { return Err(String::from("unknown intent")); }
         Ok(Request { op, unit: text("unit"), file: text("file"), target, query: text("query").unwrap_or(""),
+            map, task: text("task"), ui: text("ui"), at: text("at"),
             source: text("source"), kind, related, relation, outgoing: direction == Some("outgoing"), sites: matches!(params.get("sites"), Some(Value::Bool(true))),
             intent, snapshot: text("snapshot"),
             returns: text("returns"), accepts: text("accepts"),

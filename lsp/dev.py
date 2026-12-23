@@ -79,6 +79,7 @@ class Crate(NamedTuple):
     const_eval: bool
     binary: bool
     proof_unsupported: str
+    test: bool = False
 
 
 def _proof_config(kind, fields, root):
@@ -177,7 +178,8 @@ def _rules(repo, package, manifests=None):
         const_eval = fields.get('const_eval', ast.Constant(False))
         if not isinstance(const_eval, ast.Constant) or type(const_eval.value) is not bool:
             raise ValueError(f'{where}: const_eval must be a boolean literal')
-        results[target] = Crate(relative, deps, const_eval.value, binary, _proof_config(kind, fields, root))
+        results[target] = Crate(relative, deps, const_eval.value, binary, _proof_config(kind, fields, root),
+                                kind == 'program_test')
     return results
 
 
@@ -367,7 +369,7 @@ def _android(workspace, box):
             _interfaces(compiler, crates(repo, [UI]), repo)
         finally:
             os.close(lock)
-    app = dict(name='app', root='main.rt', package='', binary=False, deps=[], std=True,
+    app = dict(name='app', root='main.rt', package='', binary=False, deps=[], std=True, android=True,
                interfaces=_mount_interfaces(box, [UI]),
                proof_unsupported='Android UI interfaces are not available to proof stages')
     return workspace, [app], manifests, False
@@ -409,7 +411,7 @@ def _project(workspace, targets, box):
     units = []
     for target, crate in graph.items():
         indices[target] = len(units)
-        units.append(dict(name=target.name, package=target.package, root=crate.root.as_posix(), binary=crate.binary,
+        units.append(dict(name=target.name, package=target.package, root=crate.root.as_posix(), binary=crate.binary, test=crate.test,
                           std=STD in crate.deps, const_eval=crate.const_eval, proof_unsupported=crate.proof_unsupported,
                           deps=[indices[dep] for dep in crate.deps if dep not in SDK_LIBS],
                           interfaces=[SDK_LIBS[dep] + '.rti' for dep in crate.deps
@@ -456,6 +458,13 @@ def _launch(workspace, targets, mode=None, params=None):
                                      '/rattle-lsp', '/rattle-lsp', '/sdk/lib'])
 
     repo, units, manifests, plain = _project(workspace.resolve(), targets, box)
+    if mode is not None and units[0].get('android') and (repo / 'test.rt').is_file():
+        if (repo / 'test.rt').is_symlink():
+            raise ValueError('test.rt must be a regular project file')
+        # Mirror rattle test: a separate binary importing the app library,
+        # never a module injected into the production application.
+        units.append(dict(name='app_test', root='test.rt', package='', binary=True, deps=[0], test=True,
+                          std=True, interfaces=units[0]['interfaces'], proof_unsupported=units[0]['proof_unsupported']))
     plan = dict(root=repo.as_uri() + '/', crates=units)
     if mode is not None:
         plan['manifests'] = [{'path': path, 'text': text} for path, text in sorted(manifests.items())]

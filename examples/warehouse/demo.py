@@ -7,6 +7,7 @@ import subprocess
 import sys
 from hashlib import sha256
 from pathlib import Path
+from time import perf_counter
 
 ROOT = Path(__file__).resolve().parent
 MAIN = 'src/main.rt'
@@ -18,7 +19,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def connect(process):
+def connect(process, samples):
     # Keep the same MCP session for the trial, candidate and exact plan replay.
     serial = 0
 
@@ -44,7 +45,9 @@ def connect(process):
     rpc('notifications/initialized', {}, notify=True)
 
     def call(operation, **params):
+        start = perf_counter()
         result = rpc('tools/call', dict(name='rattle_' + operation, arguments=params))
+        samples.append((operation, perf_counter() - start, result['content'][0]['text']))
         if result.get('isError'):
             raise ValueError(f"{operation}: {result['content'][0]['text']}")
         return result['structuredContent']
@@ -53,15 +56,14 @@ def connect(process):
 
 
 def locate(query, source):
-    found = query('search', query='dispatch', kind='function')
-    require(found['total'] == 1, 'expected one dispatch function')
-    entity, = found['results']
+    context = query('context', task='delivered held serial qty', max_bytes=2048)
+    require(context['path'] == 'warehouse::dispatch', 'unexpected task match')
+    info = query('inspect', target=context['id'], sites=True)
+    entity = info['entity']
     require(entity['evidence'] == 'compiler' and entity['file'] == MAIN, 'unexpected dispatch target')
     target = entity['id']
-    print(f"search: {entity['path']} in {entity['file']}")
-
-    info = query('inspect', target=target, sites=True)
-    require(info['entity'] == entity and info['sites']['next_offset'] is None, 'incomplete dispatch sites')
+    print(f"context: {entity['path']} in {entity['file']}")
+    require(info['sites']['next_offset'] is None, 'incomplete dispatch sites')
     sites = info['sites']['results']
     body, = [site['text'] for site in sites if site['part'] == 'body']
     require('let after = post(s, qty);' in body, 'expected the stock update in dispatch')
@@ -202,13 +204,25 @@ def run(call, verify):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--tokens', action='store_true', help='also count response tokens using optional tiktoken (o200k_base)')
     parser.add_argument('--verify', action='store_true', help='show failed goals and require a MIR verdict')
     parser.add_argument('--server', default=ROOT.parent.parent / 'lsp/dev.py', help='launcher path (default: checkout lsp/dev.py)')
     args = parser.parse_args()
     try:
+        samples = []
+        if args.tokens:
+            import tiktoken
+            encoding = tiktoken.get_encoding('o200k_base')
         with subprocess.Popen([args.server, '--workspace', ROOT, 'mcp'], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, encoding='utf-8') as server:
-            run(connect(server), args.verify)
+            run(connect(server, samples), args.verify)
         require(server.returncode == 0, f'server exited with status {server.returncode}')
-    except (OSError, ValueError, KeyError) as error:
+        # Count one compact result per call, not the duplicate MCP envelope or model reasoning.
+        print(f'{len(samples)} calls, {sum(t for _, t, _ in samples):.3f}s in tools, '
+              f'{sum(len(s.encode()) for _, _, s in samples)} response bytes')
+        if args.tokens:
+            counts = [len(encoding.encode_ordinary(text)) for _, _, text in samples]
+            print(f'{sum(counts)} o200k_base response tokens:', ', '.join(
+                f'{sample[0]}={n}' for sample, n in zip(samples, counts)))
+    except (OSError, ValueError, KeyError, ImportError) as error:
         sys.exit(f'warehouse: {error}')

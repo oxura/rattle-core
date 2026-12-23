@@ -19,18 +19,18 @@ pub fn relative(path: &str) -> &str {
     path.strip_prefix("/workspace/").unwrap_or(path)
 }
 
-fn append(array: &mut String, item: &str) {
+pub fn append(array: &mut String, item: &str) {
     if !array.is_empty() { array.push(','); }
     array.push_str(item);
 }
 
-fn contains(text: &str, term: &str) -> bool {
+pub fn contains(text: &str, term: &str) -> bool {
     !term.is_empty() && text.as_bytes().windows(term.len()).any(|s| s.eq_ignore_ascii_case(term.as_bytes()))
 }
 
 // Source is a literal clue, never a resolved call. Keep comments out of
 // edit extents: only search expands across contiguous outer doc lines.
-fn literal(doc: &crate::model::Document, entity: &Entity, needle: &str) -> Option<Span> {
+pub fn documented_start(doc: &crate::model::Document, entity: &Entity) -> usize {
     let text = doc.text();
     let extent = entity.symbol.extent;
     let mut start = extent.start;
@@ -46,11 +46,16 @@ fn literal(doc: &crate::model::Document, entity: &Entity, needle: &str) -> Optio
             end = begin;
         }
     }
-    let at = start + text[start..extent.end].find(needle)?;
+    start
+}
+
+fn literal(doc: &crate::model::Document, entity: &Entity, needle: &str) -> Option<Span> {
+    let start = documented_start(doc, entity);
+    let at = start + doc.text()[start..entity.symbol.extent.end].find(needle)?;
     Some(Span { start: at, end: at + needle.len() })
 }
 
-struct Page {
+pub struct Page {
     offset: usize,
     limit: usize,
     total: usize,
@@ -58,18 +63,18 @@ struct Page {
 }
 
 impl Page {
-    fn new(request: &Request<'_>) -> Self {
+    pub fn new(request: &Request<'_>) -> Self {
         Page { offset: request.offset, limit: request.limit, total: 0, items: String::new() }
     }
 
-    fn take(&mut self) -> bool {
+    pub fn take(&mut self) -> bool {
         self.total += 1;
         self.offset < self.total && self.total <= self.offset + self.limit
     }
 
-    fn push(&mut self, text: String) { append(&mut self.items, text.as_str()); }
+    pub fn push(&mut self, text: String) { append(&mut self.items, text.as_str()); }
 
-    fn json(self) -> String {
+    pub fn json(self) -> String {
         let next = self.offset + self.limit;
         let more = self.total > next;
         let next = if more { format!("{next}") } else { String::from("null") };
@@ -78,11 +83,11 @@ impl Page {
 }
 
 impl View<'_> {
-    fn selected(&self, unit: usize) -> bool {
+    pub fn selected(&self, unit: usize) -> bool {
         self.request.unit.is_none_or(|name| name == self.project.units[unit].name.as_str())
     }
 
-    fn header(&self, unavailable: usize) -> String {
+    pub fn header(&self, unavailable: usize) -> String {
         let mut checked = 0;
         let mut failed = 0;
         let mut blocked = 0;
@@ -185,7 +190,7 @@ impl View<'_> {
         found.ok_or_else(|| format!("no indexed declaration for {target}; check diagnostics and search scope"))
     }
 
-    fn summary(&self, i: usize, entity: &Entity) -> String {
+    pub fn summary(&self, i: usize, entity: &Entity) -> String {
         let doc = &self.project.docs[entity.file];
         let name = entity.symbol.name;
         format!("{{\"id\":\"{}\",\"name\":{},\"kind\":\"{}\",\"path\":{},\"unit\":{},\"file\":{},\"bytes\":[{},{}],\"evidence\":\"{}\"}}",
@@ -355,7 +360,11 @@ impl View<'_> {
     }
 
     pub fn answer(&self, catalog: &Catalog) -> Result<String, String> {
-        if self.request.op == "search" { return self.search(catalog); }
+        let r = &self.request;
+        if r.map || r.task.is_some() || r.ui.is_some() || r.at.is_some() {
+            return crate::explore::run(self, catalog);
+        }
+        if r.op == "search" { return self.search(catalog); }
         let Some(target) = self.request.target else { return Err(String::from("missing target")) };
         let index = self.resolve(catalog, target, true)?;
         match self.request.op {
@@ -365,7 +374,7 @@ impl View<'_> {
             "inspect" => Ok(self.inspect(catalog, index)),
             "impact" => Ok(crate::impact::run(self.project, catalog, self.snapshot, index,
                 self.request.depth, self.request.limit, self.request.offset)),
-            "context" => self.context(catalog, index),
+            "context" => self.context(catalog, index, None),
             _ => Err(String::from("unknown operation")),
         }
     }
