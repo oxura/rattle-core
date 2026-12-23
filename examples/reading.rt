@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A small native reading log. Keys identify stable rows across updates.
 #![dialect(Rust)]
-use ui::{Application, Event, Preferences, Reader, Reply, Screen, Writer};
+use ui::{Application, Event, Plural, Preferences, Reader, Reply, Screen, Writer};
 use ui::controls::{Button, Theme, solid};
 use ui::scene::{Align::*, Cell, Element::*, Flex, Item, Style::*};
 
@@ -15,17 +15,29 @@ pub struct App { books: Preferences, minutes: u32 }
 impl App {
     fn book(&self, ui: &mut Screen<Action>, t: Theme) {
         let name = ui::Text::<96>::new(self.books.get("title").unwrap_or("")).unwrap();
-        let title = if name.as_str().is_empty() { "Add a book" } else { name.as_str() };
+        let locale = ui.locale();
+        let title = if name.as_str().is_empty() {
+            locale.text("Add a book", &[("ru", "Добавить книгу"), ("ar", "أضف كتابًا")])
+        } else { name.as_str() };
         let items = [Item(0, 1, 0, Text(Body, Start, t.ink, title)),
-            Item(ui.scaled(48) as u16, 0, 0, Text(Action, End, t.accent, "Edit"))];
-        ui.scene_editor(3, Action::Title, "Book title", &name, false, ui.scaled(30) + 36,
+            Item(ui.scaled(56) as u16, 0, 0, Text(Action, End, t.accent, locale.text("Edit", &[("ru", "Изм."), ("ar", "تعديل")])))];
+        ui.scene_editor(3, Action::Title, locale.text("Book title", &[("ru", "Название книги"), ("ar", "عنوان الكتاب")]), &name, false, ui.scaled(30) + 36,
             &Inset(0, 4, &Surface(solid(t.surface, 14), &Inset(16, 0, &Flow(&Flex::row(8, &items))))));
     }
 
     fn progress(&self, ui: &mut Screen<Action>, t: Theme) {
-        let minutes = ui::Text::<12>::number("", self.minutes, " min").unwrap();
+        let locale = ui.locale();
+        let ending = match locale.plural(self.minutes) {
+            Plural::One => " минута", Plural::Few => " минуты", _ => " минут",
+        };
+        let unit = locale.text(" min", &[("ru", ending), ("ar", " د")]);
+        let minutes = ui::Text::<24>::number("", self.minutes, unit).unwrap();
         let reached = self.minutes >= GOAL;
-        let caption = if reached { "Goal reached" } else { "Goal: 30 minutes" };
+        let caption = if reached {
+            locale.text("Goal reached", &[("ru", "Цель достигнута"), ("ar", "تحقق الهدف")])
+        } else {
+            locale.text("Goal: 30 minutes", &[("ru", "Цель: 30 минут"), ("ar", "الهدف: 30 دقيقة")])
+        };
         let fill = if reached { 0xffffcf75 } else { 0xff75e6cd };
         let lines = [Cell(ui.scaled(56), Text(Amount, Start, 0xffffffff, minutes.as_str())),
             Cell(ui.scaled(30), Label(InverseBody, caption)), Cell(14, Space),
@@ -35,9 +47,12 @@ impl App {
     }
 
     fn button(ui: &mut Screen<Action>, t: Theme, action: Action) {
+        let locale = ui.locale();
         match action {
-            Action::Read => ui.action_button(5, action, t, Button::Primary, "Log 5 minutes"),
-            Action::Reset => ui.action_button(6, action, t, Button::Secondary, "Start over"),
+            Action::Read => ui.action_button(5, action, t, Button::Primary,
+                locale.text("Log 5 minutes", &[("ru", "Добавить 5 минут"), ("ar", "أضف 5 دقائق")])),
+            Action::Reset => ui.action_button(6, action, t, Button::Secondary,
+                locale.text("Start over", &[("ru", "Начать заново"), ("ar", "ابدأ من جديد")])),
             Action::Title => {}
         }
     }
@@ -65,8 +80,8 @@ impl Application for App {
         let t = ui.theme();
         ui.themed_page(1, t);
         ui.layer(1);
-        ui.panel(1, ui.scaled(66), &Text(Title, Start, t.ink, "Reading log"));
-        ui.panel(2, ui.scaled(32), &Text(Note, Start, t.muted, "Current book"));
+        ui.panel(1, ui.scaled(66), &Text(Title, Start, t.ink, ui.locale().text("Reading log", &[("ru", "Чтение"), ("ar", "سجل القراءة")])));
+        ui.panel(2, ui.scaled(32), &Text(Note, Start, t.muted, ui.locale().text("Current book", &[("ru", "Сейчас читаю"), ("ar", "الكتاب الحالي")])));
         self.book(ui, t);
         ui.layer(0);
         self.progress(ui, t);

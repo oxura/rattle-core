@@ -3,6 +3,7 @@
 #![dialect(Rust)]
 
 mod state;
+mod locale;
 pub mod database;
 pub mod device;
 pub mod http;
@@ -10,6 +11,7 @@ pub mod json;
 mod screen;
 mod gesture;
 mod navigation;
+mod jobs;
 pub mod controls;
 pub mod scene;
 pub mod motion;
@@ -17,11 +19,14 @@ pub mod view;
 pub mod widgets;
 pub mod plot;
 pub mod host;
+pub mod testing;
 
-pub use state::{Preferences, Reader, Text, Writer};
+pub use state::{Preferences, Reader, Snapshot, Text, Writer};
 pub use screen::{Screen, Signal};
+pub use locale::{Locale, Plural};
 pub use gesture::{Direction, Gesture, GesturePhase, Gestures};
 pub use navigation::{Changes, Navigator};
+pub use jobs::Batch;
 pub use text_list::TextList;
 
 /// Borrowed only for one worker invocation, never a handle to the application.

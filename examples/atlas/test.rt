@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Drive the trip planner without contacting a forecast service or a picker.
+#![dialect(Rust)]
+use app::{App, Action};
+use ui::{Application, Event, Locale, device::Photo, testing::{self, Command}};
+
+fn main() {
+    let mut app = App::init();
+    let sync = app.update(Event::Press(Action::Sync));
+    assert!(matches!(testing::command(&sync, 2), Some(Command::Http { lane: 2, id: 3, .. })));
+    // A network failure advances only its own lane. Later requests cannot
+    // accept an out-of-order result for a job that hasn't been submitted.
+    let next = testing::complete(&mut app, 2, &[3]);
+    assert!(matches!(testing::command(&next, 0), Some(Command::Http { lane: 1, id: 5, .. })));
+    let duplicate = testing::complete(&mut app, 2, &[3]);
+    assert!(testing::command(&duplicate, 0).is_none());
+    let cancel = app.update(Event::Press(Action::Sync));
+    assert!(matches!(testing::command(&cancel, 1), Some(Command::Cancel(1))));
+    assert!(testing::command(&testing::complete(&mut app, 5, &[3]), 0).is_none());
+    app.update(Event::Press(Action::Open(0)));
+    app.update(Event::Press(Action::Tools));
+    let tools = testing::frame(&app, 327, 100, false, false, Locale::DEFAULT);
+    let open = app.update(Event::Press(tools.message(61).unwrap()));
+    let Some(Command::Device(job)) = testing::command(&open, 0) else { panic!("no picker"); };
+    assert!(testing::request(&app, job).as_slice() == &[2]);
+    testing::complete(&mut app, job, &[9]); // a grant is not a photo
+    assert!(testing::frame(&app, 327, 100, false, false, Locale::DEFAULT).contains("Request failed"));
+    assert!(Photo::parse("../private.jpg").is_none());
+    assert!(Photo::parse("device-1234567890abcdef1234567890abcdef.jpg").is_some());
+}

@@ -48,6 +48,11 @@ public final class RattleActivity extends Activity {
     private ScrollView scroll;
     private SceneList scene;
     private int viewport, gutter;
+    private long openOperation;
+
+    private static long pair(String code) {
+        return code.length() == 2 ? code.charAt(0) | (long)code.charAt(1) << 8 : 0;
+    }
     private boolean stackMetrics, resetDrafts, binding, opened, dirty;
     private int page, bodyStart, saveId;
     private Node back;
@@ -71,6 +76,9 @@ public final class RattleActivity extends Activity {
         viewport = Math.max(1, config.screenWidthDp - 2 * margin) | (Math.round(config.fontScale * 100) << 16);
         if ((config.uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES) viewport |= Integer.MIN_VALUE;
+        java.util.Locale locale = config.getLocales().get(0);
+        openOperation = OPEN | (pair(locale.getLanguage()) << 32) | (pair(locale.getCountry()) << 48);
+        if (config.getLayoutDirection() == android.view.View.LAYOUT_DIRECTION_RTL) viewport |= 1 << 30;
         stackMetrics = config.fontScale > 1.3f || config.screenWidthDp < 320;
         long options = render(buffer, CONFIG, 0, 0);
         worker = (options & 4) != 0;
@@ -93,7 +101,7 @@ public final class RattleActivity extends Activity {
     private void background(int op, int token, int value) {
         if (scene != null) scene.busy(true);
         opening = op == OPEN;
-        FutureTask<Long> task = new FutureTask<>(() -> render(buffer, op, token, value)) {
+        FutureTask<Long> task = new FutureTask<>(() -> render(buffer, op == OPEN ? openOperation : op, token, value)) {
             @Override protected void done() {
                 runOnUiThread(() -> { if (pending == this) finishPending(); });
             }
@@ -120,7 +128,7 @@ public final class RattleActivity extends Activity {
         int size = model == null ? 0 : model.length;
         buffer.position(0).limit(CAPACITY);
         if (model != null) buffer.put(model);
-        return render(buffer, OPEN, viewport, size);
+        return render(buffer, openOperation, viewport, size);
     }
 
     private void mount(long result, boolean fromDisk) {

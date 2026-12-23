@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Deliver two real computations in reverse order. A duplicate cannot
+//! complete another lane, and late results cannot reopen a closed page.
+#![dialect(Rust)]
+use app::{App, Action};
+use ui::{Application, Event, Locale, testing::{self, Command}};
+
+fn shows(app: &App, text: &str) -> bool {
+    testing::frame(app, 327, 100, false, false, Locale::DEFAULT).contains(text)
+}
+
+fn main() {
+    let mut app = App::init();
+    let reply = app.database_open();
+    assert!(matches!(testing::command(&reply, 1), Some(Command::Work { lane: 1, id: 2, .. })));
+    let first = testing::work(&app, 1);
+    let second = testing::work(&app, 2);
+    testing::complete(&mut app, 2, &second);
+    testing::complete(&mut app, 2, &second);
+    assert!(shows(&app, "Calculating"));
+    testing::complete(&mut app, 1, &first);
+    assert!(shows(&app, "$344380.00"));
+    app.update(Event::Press(Action::Refresh));
+    app.update(Event::Press(Action::History));
+    testing::complete(&mut app, 1, &first);
+    assert!(shows(&app, "30000 purchases"));
+}

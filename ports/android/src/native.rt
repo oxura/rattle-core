@@ -33,7 +33,7 @@ struct Host {
     width: i32, height: i32, dpi: u32, font: u32, dark: u32, animate: u32, now: u32,
     left: u32, bottom: u32, top: i32,
     pointer: i32, other: i32, other_x: i32, other_y: i32, change: i32,
-    rtl: u32,
+    rtl: u32, locale: u32,
 }
 
 unsafe extern "C" {
@@ -325,7 +325,7 @@ impl Runtime {
                 if n == 0 { return None; }
                 n
             };
-            self.apply(h, h.model(0, viewport, n), true)?;
+            self.apply(h, h.model((h.locale as u64) << 32, viewport, n), true)?;
             if self.viewport == 0 {
                 self.page.scroll = (self.initial >> 32) as i32;
                 self.storage(h, true)?;

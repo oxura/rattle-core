@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Wire format private to the SDK and its host. Session bytes are never a snapshot.
-use crate::{Application, Event, Reader, Reply, Screen, Task, Writer};
+use crate::{Application, Event, Reader, Reply, Screen, Snapshot, Task, Writer};
 use crate::gesture::{Capture, Delivery, GesturePhase, Gestures, Sample, Touch};
 use crate::screen::{Bindings, CHANGE, DATE, PRESS, SLIDE, SUBMIT, TOGGLE};
 
@@ -28,7 +28,7 @@ const PREVIEW: u64 = 30;
 const PAGE: u64 = 0xffff_ffff_0000_0000;
 const INERTIA: u32 = 1 << 30;
 const CANCELLED: u32 = 1 << 31;
-const PAYLOAD: usize = 32768;
+pub(crate) const PAYLOAD: usize = 32768;
 const SCRATCH: usize = 65536;
 const SESSION: usize = 16384;
 const MAX_INPUT: usize = 16384;
@@ -45,12 +45,7 @@ struct Session<A: Application> {
     commands: [u64; 4],
 }
 
-fn load<A: Application>(bytes: &[u8]) -> Option<A> {
-    let mut input = Reader { rest: bytes };
-    if input.word()? != A::VERSION { return None; }
-    let app = A::restore(&mut input)?;
-    if input.rest.is_empty() { Some(app) } else { None }
-}
+
 
 // Keep the temporary 128-slot binding table off the stack while rendering or dispatching.
 #[inline(never)]
@@ -58,10 +53,10 @@ unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapsh
     let mut flags = 0;
     let app = if strict {
         // Never turn an incompatible live update into a fresh application.
-        load::<A>(snapshot)?
+        Snapshot::restore::<A>(snapshot)?
     } else if snapshot.is_empty() {
         A::init()
-    } else if let Some(saved) = load::<A>(snapshot) {
+    } else if let Some(saved) = Snapshot::restore::<A>(snapshot) {
         saved
     } else {
         flags = RESET_DRAFTS;
@@ -79,9 +74,29 @@ fn preview<A: Application>(session: &Session<A>, bytes: &mut [u8], token: u32) -
     let Some(binding) = session.bindings.lookup(token) else { return 0; };
     if binding.kind != PRESS { return 0; }
     let mut bindings = Bindings::new();
+    bindings.locale = session.bindings.locale;
     let mut ui = Screen::new(bytes, &mut bindings, false, session.viewport, None);
     session.app.preview(binding.message, &mut ui);
     ui.finish()
+}
+
+pub(crate) fn request<A: Application>(app: &A, id: u32, dest: &mut [u8]) -> Option<usize> {
+    let mut out = Writer::new(dest);
+    app.request(id, &mut out);
+    if out.failed { None } else { Some(out.used) }
+}
+
+pub(crate) fn perform<A: Application>(task: &Task, input: &[u8], dest: &mut [u8]) -> Option<usize> {
+    let mut input = Reader { rest: input };
+    let mut out = Writer::new(dest);
+    A::task(task, &mut input, &mut out);
+    if out.failed || !input.rest.is_empty() { None } else { Some(out.used) }
+}
+
+pub(crate) fn complete<A: Application>(app: &mut A, id: u32, data: &[u8]) -> Option<Reply> {
+    let mut result = Reader { rest: data };
+    let reply = app.completed(id, &mut result);
+    if !result.rest.is_empty() || reply.flags & Reply::PATCH.flags != 0 { None } else { Some(reply) }
 }
 
 /// The host owns a private zeroed 80 KiB buffer. Serialize calls, never touch the
@@ -89,6 +104,11 @@ fn preview<A: Application>(session: &Session<A>, bytes: &mut [u8], token: u32) -
 /// WORK instead takes 64 KiB of independent scratch. WORK | ATTACH additionally
 /// borrows an aligned atomic u32 cancellation flag immediately after scratch.
 pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, value: u32) -> u64 {
+    // OPEN/RESTORE carry two language bytes and two region bytes above
+    // the operation. Zero keeps older hosts on the application fallback.
+    let locale = (op >> 32) as u32;
+    let op = op & 0xffff_ffff;
+    if locale != 0 && op != OPEN && op != RESTORE { return 0; }
     let attach = op & ATTACH != 0;
     let op = op & !ATTACH;
     let strict = op == RESTORE;
@@ -105,10 +125,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         } else { None };
         let task = Task { id: token, cancel };
         let (request, result) = unsafe { core::slice::from_raw_parts_mut(buffer, SCRATCH) }.split_at_mut(PAYLOAD);
-        let mut input = Reader { rest: &request[..value as usize] };
-        let mut out = Writer::new(result);
-        A::task(&task, &mut input, &mut out);
-        return if out.failed || !input.rest.is_empty() { 0 } else { out.used as u64 + 1 };
+        return perform::<A>(&task, &request[..value as usize], result).map_or(0, |n| n as u64 + 1);
     }
     if core::mem::size_of::<Session<A>>() >= SESSION { return 0; }
     let ptr = unsafe { buffer.add(SCRATCH) } as *mut Session<A>;
@@ -133,12 +150,11 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     }
     if *live == 0 { return 0; }
     let session = unsafe { &mut *ptr };
+    if op == OPEN { session.bindings.locale = crate::Locale::unpack(locale); }
     if op == COMMAND { return session.commands.get(token as usize).copied().unwrap_or(0); }
     if op == PREVIEW { return preview(session, bytes, token); }
     if op == REQUEST {
-        let mut out = Writer::new(&mut bytes[..PAYLOAD]);
-        session.app.request(token, &mut out);
-        return if out.failed { 0 } else { out.used as u64 + 1 };
+        return request(&session.app, token, &mut bytes[..PAYLOAD]).map_or(0, |n| n as u64 + 1);
     }
     if op == LIST_ITEM {
         let columns = (value >> 16) + 1;
@@ -164,10 +180,8 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         return session.gesture.step(op, x, y, token, value);
     }
     if op == SAVE || op == STORE {
-        let mut out = Writer::new(bytes);
-        out.word(A::VERSION);
-        if op == STORE { session.app.store(&mut out); } else { session.app.save(&mut out); }
-        return if out.failed { 0 } else { out.used as u64 };
+        let snapshot = if op == STORE { Snapshot::Stored } else { Snapshot::Session };
+        return snapshot.write(&session.app, bytes).unwrap_or(0) as u64;
     }
     if op == CAPTURE {
         let Some(binding) = session.bindings.lookup(token) else { return 0; };
@@ -236,11 +250,9 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
                 repaint = session.app.gesture(message, drag.event).flags & Reply::QUIET.flags == 0;
             }
         }
-        let mut result = Reader { rest: &bytes[..n] };
-        let reply = session.app.completed(token, &mut result);
+        let Some(reply) = complete(&mut session.app, token, &bytes[..n]) else { return 0; };
         session.commands = reply.commands;
         flags = reply.flags;
-        if !result.rest.is_empty() || flags & (1 << 28) != 0 { return 0; }
         if repaint { flags &= !(Reply::QUIET.flags | Reply::BODY.flags); }
     } else if op == SELECT_ITEM {
         let reply = session.app.select_item(token as usize);
@@ -299,11 +311,8 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     // entire scratch buffer; the host requests STORE separately if necessary.
     let pos = len as usize;
     if attach && op != OPEN && flags & (1 << 26) != 0 && pos + 4 <= SCRATCH {
-        let mut out = Writer::new(&mut bytes[pos + 4..]);
-        out.word(A::VERSION);
-        session.app.store(&mut out);
-        if !out.failed {
-            let size = out.used as u32;
+        if let Some(used) = Snapshot::Stored.write(&session.app, &mut bytes[pos + 4..]) {
+            let size = used as u32;
             bytes[pos..pos + 4].copy_from_slice(&size.to_le_bytes());
             flags |= ATTACHED;
         }

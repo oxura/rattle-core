@@ -2,7 +2,7 @@
 //! Device coordinates are shown locally, never passed to the network or saved.
 use crate::journal::PLACES;
 use ui::{Reader, Reply, Text, Writer, device};
-use device::{Error, Permission, Response};
+use device::{Error, Permission, Photo, Request, Response};
 
 pub const JOB: u32 = 101;
 const POINTS: [(i32, i32); PLACES.len()] = [
@@ -15,27 +15,26 @@ pub enum Device { Camera, Gallery, Map, Location, Notification, Locate, Notify, 
 use Device::*;
 
 pub struct Media {
-    pub photos: [Text<48>; PLACES.len()],
+    pub photos: [Option<Photo>; PLACES.len()],
     pub visible: bool,
     pub status: Text<96>,
     active: Option<Device>,
-    retired: Text<48>,
+    retired: Option<Photo>,
 }
 
 impl Media {
     pub fn new() -> Self {
-        Self { photos: [Text::empty(); PLACES.len()], visible: false, status: Text::empty(),
-            active: None, retired: Text::empty() }
+        Self { photos: [None; PLACES.len()], visible: false, status: Text::empty(),
+            active: None, retired: None }
     }
     pub fn close(&mut self) {
         self.active = None;
         self.status = Text::empty();
         self.visible = false;
-        self.retired = Text::empty();
+        self.retired = None;
     }
     pub fn image(&self, i: usize) -> &str {
-        let photo = self.photos[i].as_str();
-        if photo.is_empty() { PLACES[i].image } else { photo }
+        match &self.photos[i] { Some(photo) => photo.name(), None => PLACES[i].image }
     }
     pub fn start(&mut self, action: Device) -> Reply {
         if self.active.is_some() { return Reply::QUIET; }
@@ -45,26 +44,37 @@ impl Media {
     }
     // Reclaim only after the new reference has committed, not on capture.
     pub fn cleanup(&mut self) -> bool {
-        if self.retired.as_str().is_empty() { return false; }
+        let Some(old) = &self.retired else { return false; };
+        // A restored journal can refer to the same capture in several places.
+        if self.photos.iter().any(|p| matches!(p, Some(photo) if photo.name() == old.name())) {
+            self.retired = None;
+            return false;
+        }
         self.active = Some(Remove);
         true
     }
-    pub fn request(&self, place: usize, out: &mut Writer) {
-        match self.active.unwrap() {
-            Camera => device::camera(out),
-            Gallery => device::gallery(out),
-            Map => device::map(out, POINTS[place].0, POINTS[place].1),
-            Location => device::permission(out, Permission::Location),
-            Notification => device::permission(out, Permission::Notifications),
-            Locate => device::location(out),
-            Notify => device::notify(out, "Atlas · Destination", PLACES[place].name),
-            Remove => device::remove_photo(out, self.retired.as_str()),
+    fn operation(&self, action: Device, place: usize) -> Request<'_> {
+        match action {
+            Camera => Request::Camera,
+            Gallery => Request::Gallery,
+            Map => Request::Map(POINTS[place].0, POINTS[place].1),
+            Location => Request::Permission(Permission::Location),
+            Notification => Request::Permission(Permission::Notifications),
+            Locate => Request::Location,
+            Notify => Request::Notify("Atlas · Destination", PLACES[place].name),
+            Remove => Request::Remove(self.retired.as_ref().unwrap()),
         }
     }
+    pub fn request(&self, place: usize, out: &mut Writer) {
+        self.operation(self.active.unwrap(), place).write(out);
+    }
     pub fn completed(&mut self, place: Option<usize>, input: &mut Reader) -> Option<Reply> {
-        let response = device::response(input);
-        let Some(action) = self.active.take() else { return Some(Reply::QUIET); };
-        if matches!(action, Remove) { self.retired = Text::empty(); }
+        let Some(action) = self.active.take() else {
+            let _ = device::response(input);
+            return Some(Reply::QUIET);
+        };
+        let response = self.operation(action, place.unwrap()).read(input);
+        if matches!(action, Remove) { self.retired = None; }
         let message = match (action, response) {
             (Notification, Ok(Response::Granted(_))) => return Some(self.start(Notify)),
             (Location, Ok(Response::Granted(_))) => return Some(self.start(Locate)),
@@ -80,7 +90,7 @@ impl Media {
             (Camera | Gallery, Ok(Response::Photo(name))) => {
                 let i = place.unwrap();
                 self.retired = self.photos[i];
-                self.photos[i] = Text::new(name).unwrap();
+                self.photos[i] = Some(Photo::parse(name).unwrap());
                 self.status = Text::new("Cover photo updated").unwrap();
                 return None;
             }

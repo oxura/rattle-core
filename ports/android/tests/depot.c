@@ -25,6 +25,11 @@ static int exercise(void) {
     CHECK(send_event(24, phone, length) && has("Zürich") && has("Save changes"));
     CHECK(tap(23) && has("999 boxes") && !has("Save changes"));
     CHECK(tap(3) && submit(token_for(21), "Discard this"));
+    CHECK(send_event(STORE, 0, 0));
+    CHECK(!has("Discard this") && has("Zürich"));
+    CHECK(send_event(OPEN, phone, frame) && has("1 edited") && !has("Save changes"));
+    CHECK(send_event(29, 49999, 0) && has("Zürich"));
+    CHECK(tap(3) && submit(token_for(21), "Discard this"));
     CHECK(tap(24) && !has("Discard this") && has("Zürich"));
     CHECK(tap(4) && has("Shipment 59999"));
     CHECK(tap(3) && has("1 edited"));

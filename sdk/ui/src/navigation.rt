@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Collect state changes during one event. Publish at most one frame and one snapshot.
-use crate::Reply;
+use crate::{Reader, Reply, Writer};
 
 pub struct Changes {
     changed: bool,
@@ -39,13 +39,35 @@ impl<const N: usize> Navigator<N> {
     pub fn path(&self) -> &[u32] { &self.path[..self.depth] }
     pub fn current(&self) -> u32 { self.path[self.depth - 1] }
 
+    /// The same compact path for a saved draft or a deep link. Validation
+    /// of parent/child relationships belongs to the application.
+    pub fn save(&self, out: &mut Writer) {
+        assert!(self.depth <= 255);
+        out.byte(self.depth as u8);
+        for &id in self.path() { out.word(id); }
+    }
+
+    pub fn read(input: &mut Reader, valid: impl FnOnce(&[u32]) -> bool) -> Option<Self> {
+        let depth = input.byte()? as usize;
+        if depth == 0 || depth > N { return None; }
+        let mut path = [0u32; N];
+        for id in &mut path[..depth] { *id = input.word()?; }
+        if !valid(&path[..depth]) { return None; }
+        Some(Self { path, depth })
+    }
+
+    /// Bounded navigation for destinations chosen at runtime.
+    pub fn try_push(&mut self, id: u32, changes: &mut Changes) -> bool {
+        if self.current() == id { return true; }
+        if self.depth == N { return false; }
+        self.path[self.depth] = id;
+        self.depth += 1;
+        changes.changed = true;
+        true
+    }
+
     pub fn push(&mut self, id: u32, changes: &mut Changes) {
-        if self.current() != id {
-            assert!(self.depth < N);
-            self.path[self.depth] = id;
-            self.depth += 1;
-            changes.changed = true;
-        }
+        assert!(self.try_push(id, changes));
     }
 
     /// Replace a route without making the previous step reachable by Back.

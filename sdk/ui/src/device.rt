@@ -65,6 +65,54 @@ pub fn is_photo(name: &str) -> bool {
     true
 }
 
+/// An owned reference to an app-private camera/gallery result. This is
+/// not a path; existence and file ownership are checked by the host.
+#[derive(Clone, Copy)]
+pub struct Photo(crate::Text<43>);
+
+impl Photo {
+    pub fn parse(name: &str) -> Option<Self> {
+        if !is_photo(name) { return None; }
+        Some(Self(crate::Text::new(name)?))
+    }
+    pub fn name(&self) -> &str { self.0.as_str() }
+}
+
+/// Pair each serialized request with the result kinds Android can return.
+/// Borrowed strings need only live while encoding the request.
+#[derive(Clone, Copy)]
+pub enum Request<'a> {
+    Camera, Gallery, Haptic, Location, Permission(Permission),
+    Map(i32, i32), Notify(&'a str, &'a str), Remove(&'a Photo),
+}
+
+impl Request<'_> {
+    pub fn write(self, out: &mut Writer) {
+        match self {
+            Self::Camera => camera(out),
+            Self::Gallery => gallery(out),
+            Self::Haptic => haptic(out),
+            Self::Location => location(out),
+            Self::Permission(p) => permission(out, p),
+            Self::Map(lat, lon) => map(out, lat, lon),
+            Self::Notify(title, body) => notify(out, title, body),
+            Self::Remove(photo) => remove_photo(out, photo.name()),
+        }
+    }
+
+    pub fn read<'a>(self, input: &mut Reader<'a>) -> Result<Response<'a>, Error> {
+        let result = response(input)?;
+        match (self, &result) {
+            (Self::Camera | Self::Gallery, Response::Photo(_))
+            | (Self::Location, Response::Position { .. })
+            | (Self::Permission(Permission::Notifications), Response::Granted(true))
+            | (Self::Permission(Permission::Location | Permission::PreciseLocation), Response::Granted(_))
+            | (Self::Haptic | Self::Map(_, _) | Self::Notify(_, _) | Self::Remove(_), Response::Done) => Ok(result),
+            _ => Err(Error::Invalid),
+        }
+    }
+}
+
 /// Release a saved photo after committing the last reference's removal.
 pub fn remove_photo(out: &mut Writer, name: &str) {
     if !is_photo(name) { out.byte(0); return; }

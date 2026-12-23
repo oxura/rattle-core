@@ -40,6 +40,18 @@ reject rattle doctor --full
 grep -q 'ndk;28' log
 ANDROID_HOME=$tmp/empty reject rattle doctor
 grep -q -- '--install-android' log
+rattle new book
+(
+    cd book
+    ANDROID_HOME=$tmp/empty rattle test
+    printf '#![dialect(Rust)]\nfn main() { assert!(false); }\n' > test.rt
+    reject rattle test
+    grep -q 'panicked' log
+    rm test.rt
+    reject rattle test
+    grep -q 'add test.rt' log
+    test ! -e build
+)
 rattle new print --template studio
 cd print
 rattle check

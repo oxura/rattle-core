@@ -2,6 +2,34 @@
 //! A bounded UTF-8 value and a field-wise snapshot format. Never serialize a native struct.
 use alloc::vec::Vec;
 
+/// Both use the same version header. Only Session carries transient UI
+/// state; Stored delegates to Application::store for durable data.
+#[derive(Clone, Copy)]
+pub enum Snapshot { Session, Stored }
+
+impl Snapshot {
+    pub fn write<A: crate::Application>(self, app: &A, buffer: &mut [u8]) -> Option<usize> {
+        let limit = buffer.len().min(65536);
+        let mut out = Writer::new(&mut buffer[..limit]);
+        out.word(A::VERSION);
+        match self {
+            Self::Session => app.save(&mut out),
+            Self::Stored => app.store(&mut out),
+        }
+        if out.failed { None } else { Some(out.used) }
+    }
+
+    /// Strict decoding, including for hot replacement. An app must opt in
+    /// explicitly to resetting state when this returns None.
+    pub fn restore<A: crate::Application>(bytes: &[u8]) -> Option<A> {
+        if bytes.len() > 65536 { return None; }
+        let mut input = Reader { rest: bytes };
+        if input.word()? != A::VERSION { return None; }
+        let app = A::restore(&mut input)?;
+        if input.rest.is_empty() { Some(app) } else { None }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Text<const N: usize> {
     bytes: [u8; N],

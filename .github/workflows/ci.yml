@@ -81,6 +81,8 @@ jobs:
           python3 -B ports/android/tests/render.py
           ./ports/android/apk.py --native --probe ports/android/tests/tempo.c examples/tempo/main.rt
           ./ports/android/apk.py --native --probe ports/android/tests/forma.c examples/forma/main.rt
+          ./ports/android/apk.py --native --probe ports/android/tests/reading.c examples/reading.rt
+          for app in forma atlas; do (cd "examples/$app" && ../../rattle test); done
           ./ports/android/apk.py --native --probe ports/android/tests/pulse.c examples/pulse.rt
           ./ports/android/apk.py --native --probe ports/android/tests/depot.c examples/depot.rt
           python3 -B ports/arm64/test_object.py

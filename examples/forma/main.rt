@@ -6,7 +6,7 @@ mod ledger;
 mod views;
 
 use ledger::{Filter, Ledger};
-use ui::{Application, Direction, Event, Gesture, Gestures, Reader, Reply, Screen, Text, Writer};
+use ui::{Application, Batch, Direction, Event, Gesture, Gestures, Reader, Reply, Screen, Text, Writer};
 use ui::controls::Field;
 
 #[derive(Clone, Copy)]
@@ -29,7 +29,7 @@ pub struct App {
     quote: u32,
     selected: usize,
     days: [u32; 7],
-    pending: u32,
+    pending: Batch,
     partial: [u32; 7],
     ready: bool,
     unsaved: bool,
@@ -40,13 +40,12 @@ impl App {
     fn open(ledger: Ledger) -> Self {
         Self { ledger, page: Page::Home, query: Field::new(Text::empty()), category: 0,
             matches: Filter::new(0, ""), draft: Field::new(Text::empty()), quote: 0,
-            selected: 5, days: [0; 7], pending: 0, partial: [0; 7], ready: false, unsaved: false, fresh: false }
+            selected: 5, days: [0; 7], pending: Batch::new(), partial: [0; 7], ready: false, unsaved: false, fresh: false }
     }
     fn filter(&mut self) { self.matches = Filter::new(self.category, self.query.value.as_str()); }
     fn refresh(&mut self) -> Reply {
-        self.pending = 3;
         self.partial = [0; 7];
-        Reply::RENDER.run_on(0, 1).run_on(1, 2)
+        self.pending.work(1, 2, 2)
     }
     fn home(&mut self) -> Reply {
         self.page = Page::Home;
@@ -119,9 +118,9 @@ impl Application for App {
             return Reply::QUIET;
         }
         match event {
-            Event::Press(History) => { self.pending = 0; self.page = Page::Activity; }
+            Event::Press(History) => { self.pending.cancel(); self.page = Page::Activity; }
             Event::Press(Send(reverse)) => {
-                self.pending = 0;
+                self.pending.cancel();
                 self.page = Page::Transfer(reverse);
                 self.quote = self.ledger.account.revision;
                 self.draft = Field::new(Text::empty());
@@ -164,17 +163,17 @@ impl Application for App {
     fn request(&self, id: u32, out: &mut Writer) { self.ledger.request(id as usize - 1, out); }
     fn work(id: u32, input: &mut Reader, out: &mut Writer) { ledger::summarize(id as usize - 1, input, out); }
     fn completed(&mut self, id: u32, input: &mut Reader) -> Reply {
-        let mask = 1 << (id - 1);
+        let next = self.pending.complete(id);
         for day in &mut self.partial {
             let n = input.word().unwrap();
-            if self.pending & mask != 0 { *day += n; }
+            if next.is_some() { *day += n; }
         }
-        if self.pending & mask == 0 { return Reply::QUIET; }
-        self.pending &= !mask;
-        if self.pending != 0 { return Reply::QUIET; }
-        self.days = self.partial;
-        self.ready = true;
-        Reply::RENDER
+        let Some(reply) = next else { return Reply::QUIET; };
+        if !self.pending.running() {
+            self.days = self.partial;
+            self.ready = true;
+        }
+        reply
     }
     fn store_failed(&mut self) -> bool { self.unsaved = true; true }
     fn store(&self, out: &mut Writer) { self.ledger.write(out); }

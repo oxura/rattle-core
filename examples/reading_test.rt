@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Run with `rattle test`. No emulator, keystore or network access.
+#![dialect(Rust)]
+use app::App;
+use ui::{Application, Event, Locale, Snapshot, testing};
+
+fn main() {
+    let mut log = App::init();
+    let first = testing::frame(&log, 327, 100, false, false, Locale::DEFAULT);
+    let title = first.message(3).unwrap();
+    assert!(testing::saves(&log.update(Event::Submit(title, "The Dispossessed"))));
+    let read = first.message(5).unwrap();
+    for _ in 0..6 { log.update(Event::Press(read)); }
+    let mut data = [0u8; 256];
+    let n = Snapshot::Stored.write(&log, &mut data).unwrap();
+    let restored = Snapshot::restore::<App>(&data[..n]).unwrap();
+    let frame = testing::frame(&restored, 327, 100, false, false, Locale::DEFAULT);
+    assert!(frame.contains("The Dispossessed") && frame.contains("30 min"));
+    let ru = testing::frame(&restored, 280, 150, true, false, Locale::new("ru", "RU"));
+    assert!(ru.contains("Цель достигнута") && ru.contains("Добавить 5 минут"));
+    let ar = testing::frame(&restored, 327, 100, false, true, Locale::new("ar", "EG"));
+    assert!(ar.contains("أضف 5 دقائق") && !ar.contains("Log 5 minutes"));
+    assert!(Snapshot::restore::<App>(&data[..n-1]).is_none());
+    assert!(Snapshot::restore::<App>(&data[..n+1]).is_none());
+}

@@ -333,7 +333,7 @@ static const char *replace(struct host *h, char *path, long expected, uint32_t c
     error = "snapshot failed";
     if (size < 4 || size > 65536) goto reject;
     memcpy(next->bytes, old->bytes, size);
-    uint64_t frame = rattle_model(next->bytes, RESTORE, viewport, size);
+    uint64_t frame = rattle_model(next->bytes, RESTORE | ((uint64_t)h->locale << 32), viewport, size);
     error = "incompatible snapshot or invalid view";
     if (!frame || frame > 65536) goto reject;
     // The looper is the sole owner. ADOPT parses into a detached page and

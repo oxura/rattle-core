@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bounded fan-out for the four replaceable worker lanes. The host owns
+//! generation checks; this tracks which results the current page expects.
+use crate::Reply;
+
+pub struct Batch {
+    active: [u32; 4],
+    last: u32,
+    width: u32,
+    network: bool,
+    single: bool,
+}
+
+impl Batch {
+    pub fn new() -> Self {
+        Self { active: [0; 4], last: 0, width: 0, network: false, single: false }
+    }
+
+    pub fn running(&self) -> bool { self.active.iter().any(|&id| id != 0) }
+
+    pub fn expects(&self, id: u32) -> bool { id != 0 && self.active.contains(&id) }
+
+    /// Reserve lanes 0..lanes until completion, cancellation or page exit.
+    /// Each lane progresses independently; no barrier between waves.
+    pub fn http(&mut self, first: u32, count: u32, lanes: u32) -> Reply {
+        self.begin(first, count, lanes, true)
+    }
+    pub fn work(&mut self, first: u32, count: u32, lanes: u32) -> Reply {
+        self.begin(first, count, lanes, false)
+    }
+    fn begin(&mut self, first: u32, count: u32, lanes: u32, network: bool) -> Reply {
+        assert!(first != 0 && first <= 0xffffff && count != 0 && count <= 0x1000000 - first);
+        assert!((1..=4).contains(&lanes));
+        self.last = first + count - 1;
+        self.width = lanes.min(count);
+        self.network = network;
+        self.single = count == 1 && !self.running();
+        if self.single {
+            self.active[0] = first;
+            return if network { Reply::RENDER.http(first) } else { Reply::RENDER.run(first) };
+        }
+        let mut reply = Reply::RENDER;
+        for lane in 0..4 {
+            let slot = lane as usize;
+            if lane < self.width {
+                self.active[slot] = first + lane;
+                reply = self.submit(reply, lane, first + lane);
+            } else if self.active[slot] != 0 {
+                self.active[slot] = 0;
+                reply = reply.cancel_on(lane);
+            }
+        }
+        reply
+    }
+    fn submit(&self, reply: Reply, lane: u32, id: u32) -> Reply {
+        if self.network { reply.http_on(lane, id) } else { reply.run_on(lane, id) }
+    }
+
+    /// Accept a result once. Return the continuation (quiet until the last
+    /// result), or None for an unexpected, cancelled or duplicate id.
+    pub fn complete(&mut self, id: u32) -> Option<Reply> {
+        if id == 0 { return None; }
+        let lane = self.active.iter().position(|&job| job == id)?;
+        let next = id + self.width;
+        if next <= self.last {
+            self.active[lane] = next;
+            return Some(self.submit(Reply::QUIET, lane as u32, next));
+        }
+        self.active[lane] = 0;
+        Some(if self.running() { Reply::QUIET } else { Reply::RENDER })
+    }
+
+    /// The native host cancels page jobs on navigation. For an explicit
+    /// cancel on the same page return this reply to stop live workers too.
+    pub fn cancel(&mut self) -> Reply {
+        let mut reply = Reply::RENDER;
+        for lane in 0..4 {
+            if self.active[lane] != 0 {
+                self.active[lane] = 0;
+                reply = if self.single { reply.cancel_job() } else { reply.cancel_on(lane as u32) };
+            }
+        }
+        reply
+    }
+}

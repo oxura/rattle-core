@@ -391,6 +391,10 @@ static void command(struct android_app *app, int32_t cmd) {
             h->top = r.top;
             h->bottom = height - r.bottom;
             h->rtl = AConfiguration_getLayoutDirection(app->config) == ACONFIGURATION_LAYOUTDIR_RTL;
+            char codes[4] = {0};
+            AConfiguration_getLanguage(app->config, codes);
+            AConfiguration_getCountry(app->config, codes + 2);
+            memcpy(&h->locale, codes, sizeof codes);
             result_time(h);
             dispatch(h, WINDOW, 0, 0);
             break;

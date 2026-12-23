@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tomllib
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / 'ports/android'))
@@ -99,6 +100,8 @@ def new(folder, template):
     source = (ROOT / 'examples' / (template + '.rt')).read_bytes()
     folder.mkdir()
     (folder / 'main.rt').write_bytes(source)
+    if template == 'reading':
+        shutil.copyfile(ROOT / 'examples/reading_test.rt', folder / 'test.rt')
     (folder / 'rattle.toml').write_text(f'name = "{name}"\npackage = "{package}"\n'
                                         'version_code = 1\nversion_name = "1.0"\n')
     (folder / '.gitignore').write_text('/build/\n*.jks\n*.p12\n')
@@ -226,6 +229,43 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
             print('Unsigned APK. Sign it with your release key before installation.')
 
 
+def test_app():
+    """Compile a separate test root. Execution sees no SDK, project, network or device."""
+    project()
+    if not sys.platform.startswith('linux'):
+        raise ValueError('headless app tests currently require Linux')
+    arm = apk.arm64
+    dev = arm.dev
+    command = dev.SANDBOX + ['--chdir', '/tmp']
+    if os.uname().machine != 'aarch64':
+        qemu = shutil.which('qemu-aarch64-static')
+        if not qemu:
+            raise ValueError('install qemu-aarch64-static to run ARM64 model tests on this host')
+        command.extend(['--ro-bind', qemu, '/qemu'])
+    with TemporaryDirectory(prefix='rattle-test-') as directory:
+        root = Path(directory)
+        work = root / 'work'
+        work.mkdir()
+        source = apk.app_files.Sources(root / 'app').capture(Path.cwd()).parent
+        if not (source / 'test.rt').is_file():
+            raise ValueError('add test.rt with fn main() alongside main.rt')
+        graph = list(arm.sources(ROOT, '//sdk/ui:ui', False, scalar=True))
+        prefix = apk.ui_prefix(work, graph)
+        ui = graph[-1][0]
+        app = dev.Target('', 'app')
+        deps = [dev.CORE, dev.STD, ui]
+        graph.append((app, '/app/main.rt', deps))
+        graph.append((dev.Target('', 'app_test'), '/app/test.rt', [*deps, app]))
+        link, bodies = arm.prepare_link(ROOT, graph, 'aarch64-linux', work, source_file=source,
+                                        combined=True, prefix=prefix)
+        subprocess.run([*link, *bodies], check=True)
+        command.extend(['--ro-bind', work / 'program', '/test'])
+        if os.uname().machine != 'aarch64':
+            command.extend(['/qemu', '-cpu', 'cortex-a53'])
+        subprocess.run([*command, '/test'], stdin=subprocess.DEVNULL, timeout=30, check=True)
+    print('Passed: test.rt')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--version', action='version', version='rattle ' + (ROOT / 'ports/android/VERSION').read_text().strip())
@@ -236,6 +276,7 @@ def main():
     health = commands.add_parser('doctor', help='check the Android build environment')
     health.add_argument('--install-android', action='store_true', help='request missing packages through sdkmanager')
     health.add_argument('--full', action='store_true', help='include the NDK for apps using optional system capabilities')
+    commands.add_parser('test', help='build and run test.rt in isolation on Linux, without Android')
     commands.add_parser('check', help='check this app with the Rattle compiler, without Android tools')
     commands.add_parser('lsp', help='serve the current project over LSP on stdio')
     build = commands.add_parser('build', allow_abbrev=False, help='package an APK in build/')
@@ -264,6 +305,8 @@ def main():
             new(args.folder, args.template)
         elif args.command == 'doctor':
             doctor(args.install_android, args.full)
+        elif args.command == 'test':
+            test_app()
         elif args.command in ('lsp', 'check'):
             server = [ROOT / 'lsp/dev.py']
             if apk.WINDOWS:

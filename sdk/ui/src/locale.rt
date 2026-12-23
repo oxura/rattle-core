@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The primary Android language and region. Direction is a separate layout
+//! setting (Screen::rtl). Locale data is never part of an app snapshot.
+#[derive(Clone, Copy)]
+pub struct Locale { language: [u8; 2], region: [u8; 2] }
+
+#[derive(Clone, Copy)]
+pub enum Plural { Zero, One, Two, Few, Many, Other }
+
+fn pair(bytes: &[u8], upper: bool) -> [u8; 2] {
+    if bytes.len() != 2 || !bytes[0].is_ascii_alphabetic() || !bytes[1].is_ascii_alphabetic() {
+        return [0; 2];
+    }
+    if upper { [bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()] }
+    else { [bytes[0].to_ascii_lowercase(), bytes[1].to_ascii_lowercase()] }
+}
+
+impl Locale {
+    pub const DEFAULT: Self = Self { language: [0; 2], region: [0; 2] };
+
+    pub fn new(language: &str, region: &str) -> Self {
+        Self { language: pair(language.as_bytes(), false), region: pair(region.as_bytes(), true) }
+    }
+    pub(crate) fn unpack(code: u32) -> Self {
+        let bytes = code.to_le_bytes();
+        Self { language: pair(&bytes[..2], false), region: pair(&bytes[2..], true) }
+    }
+    pub fn language(&self) -> &str {
+        if self.language[0] == 0 { "" } else { core::str::from_utf8(&self.language).unwrap() }
+    }
+    pub fn region(&self) -> &str {
+        if self.region[0] == 0 { "" } else { core::str::from_utf8(&self.region).unwrap() }
+    }
+
+    /// Prefer a matching language-region pair, then language, then fallback.
+    pub fn text<'a>(self, fallback: &'a str, translations: &[(&str, &'a str)]) -> &'a str {
+        if self.language[0] == 0 { return fallback; }
+        let mut selected = fallback;
+        for &(key, value) in translations {
+            let s = key.as_bytes();
+            if s.len() == 2 && pair(s, false) == self.language { selected = value; }
+            if s.len() == 5 && s[2] == b'-' && self.region[0] != 0
+                && pair(&s[..2], false) == self.language && pair(&s[3..], true) == self.region {
+                return value;
+            }
+        }
+        selected
+    }
+
+    /// Integer cardinals for the starter's supported languages. Other
+    /// languages use the English one/other fallback, not a full CLDR table.
+    pub fn plural(self, n: u32) -> Plural {
+        let last = n % 10;
+        let two = n % 100;
+        match self.language() {
+            "ru" | "uk" => {
+                if last == 1 && two != 11 { Plural::One }
+                else if (2..=4).contains(&last) && !(12..=14).contains(&two) { Plural::Few }
+                else { Plural::Many }
+            }
+            "ar" => match n {
+                0 => Plural::Zero, 1 => Plural::One, 2 => Plural::Two,
+                _ if (3..=10).contains(&two) => Plural::Few,
+                _ if two >= 11 => Plural::Many,
+                _ => Plural::Other,
+            },
+            _ => if n == 1 { Plural::One } else { Plural::Other },
+        }
+    }
+}

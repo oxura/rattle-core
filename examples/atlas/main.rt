@@ -43,7 +43,9 @@ impl App {
         for report in &self.forecasts.saved {
             out.text(if let Some(value) = report { value.as_str() } else { "" });
         }
-        for photo in &self.media.photos { out.text(photo.as_str()); }
+        for photo in &self.media.photos {
+            out.text(if let Some(p) = photo { p.name() } else { "" });
+        }
     }
     fn read_metadata(&mut self, input: &mut Reader) -> Option<bool> {
         // 0/1: journal only. 2–4: weather. 5–7: weather and photo references.
@@ -60,8 +62,7 @@ impl App {
             if tag >= 5 {
                 for i in 0..n {
                     let name = input.text()?;
-                    if !name.is_empty() && !ui::device::is_photo(name) { return None; }
-                    self.media.photos[i] = Text::new(name)?;
+                    self.media.photos[i] = if name.is_empty() { None } else { Some(ui::device::Photo::parse(name)?) };
                 }
             }
         }

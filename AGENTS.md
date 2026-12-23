@@ -25,7 +25,8 @@ rattle check
 
 3. Read `main.rt` and the modules relevant to the change. Rattle resembles Rust but does not use Cargo, crates.io, Compose or JSX. Use [actual UI signatures](sdk/ui/src/lib.rt) and [controls](sdk/ui/src/controls.rt), not guessed APIs. The app entry is an `impl Application for App`, not a Java activity. `rattle.toml` declares the app ID, version and optional platform capabilities.
 4. After editing, run `rattle check` again. It needs no Android SDK. Require exit code 0, `status: "checked"` and `coverage.errors: 0`. Read `results` and follow `next_offset` via `diagnostics` if paged. A load failure or blocked dependency is not a clean check.
-5. For a build, use `rattle doctor` to check local prerequisites. If authorized, `rattle doctor --install-android` requests missing Android packages, including the NDK for capability-enabled projects. Then run:
+5. On a Linux development kit, run [`rattle test`](docs/installation.md#test-the-app-model-without-android) when `test.rt` is present. This runs the model test, not Android services or the renderer.
+6. For a build, use `rattle doctor` to check local prerequisites. If authorized, `rattle doctor --install-android` requests missing Android packages, including the NDK for capability-enabled projects. Then run:
 
 ```sh
 rattle build apk
@@ -35,7 +36,7 @@ Look for `build/journal-arm64-v8a-debug.apk` in this example. `rattle build apk 
 
 ### A first change you can test
 
-In the generated [reading log](examples/reading.rt), change the daily target from 30 to 45 minutes. Update **both** `GOAL` and the visible `Goal: 30 minutes` caption. Keep `Log 5 minutes` and the saved-state format unchanged. Run the checks above.
+In the generated [reading log](examples/reading.rt), change the daily target from 30 to 45 minutes. Update `GOAL`, the captions in each language and the [starter test](examples/reading_test.rt) (nine taps). Keep `Log 5 minutes` and the saved-state format unchanged. Run the checks above.
 
 On an authorized ARM64 Android 8.0+ test device, run `rattle run android --hot` (add `--serial SERIAL` if needed). In a fresh log, eight taps should show 40 minutes without “Goal reached”; the ninth should reach the target. Edit only a label and save. The total should persist. Restart the command for asset, manifest or SDK changes. [Hot reload](docs/installation.md#hot-reload-on-android) uses a separate debug package; a successful transfer is not proof that a frame rendered. Report an untested device path as untested.
 

@@ -8,7 +8,7 @@
 #include <sys/eventfd.h>
 #include "editor.h"
 
-// One instance per android_main thread. Only the prefix through `rtl` is
+// One instance per android_main thread. Only the prefix through `locale` is
 // visible to Rattle. Neither the engine nor the model contains JNI handles.
 struct host {
     void *engine;
@@ -17,7 +17,7 @@ struct host {
     uint32_t width, height, dpi, font, dark, animate, now;
     int32_t left, bottom, top;
     int32_t pointer, other, other_x, other_y, change;
-    uint32_t rtl;
+    uint32_t rtl, locale;
     struct android_app *app;
     AChoreographer *clock;
     bool pending, dirty, failed;

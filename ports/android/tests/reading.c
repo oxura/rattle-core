@@ -32,5 +32,19 @@ static int exercise(void) {
     CHECK(send_event(STORE, 0, 0) && send_event(OPEN, PHONE, frame));
     CHECK(memmem(session, frame, "Add a book", 10));
     CHECK(!memmem(session, frame, "Darkness", 8));
+    // Language is host configuration, not persisted state. A patch and a
+    // strict reattachment both use the active locale.
+    const uint64_t ru = (uint64_t)word((const uint8_t *)"ruRU") << 32;
+    frame = (uint32_t)rattle_entry(session, ru | OPEN, PHONE, 0);
+    CHECK(frame && memmem(session, frame, "Чтение", sizeof "Чтение" - 1));
+    CHECK(send_event(PRESS, token_for(5), 0) && memmem(session, frame, "5 минут", sizeof "5 минут" - 1));
+    CHECK(memmem(session, frame, "Добавить 5 минут", sizeof "Добавить 5 минут" - 1));
+    CHECK(send_event(SAVE, 0, 0));
+    unsigned saved = frame;
+    CHECK(send_event(CLOSE, 0, 0));
+    const uint64_t ar = (uint64_t)word((const uint8_t *)"arEG") << 32;
+    frame = (uint32_t)rattle_entry(session, ar | 24, PHONE | (1u << 30), saved);
+    CHECK(frame && memmem(session, frame, "سجل القراءة", sizeof "سجل القراءة" - 1));
+    CHECK(memmem(session, frame, "أضف 5 دقائق", sizeof "أضف 5 دقائق" - 1));
     return 0;
 }

@@ -120,6 +120,19 @@ rattle build apk --release --keystore /secure/path/upload.p12 --alias upload
 
 The builder verifies signed APKs, checks 16 KiB alignment and prints a SHA-256 digest. Failed builds leave any previous APK intact. [Run the host-side packaging test](../ports/android/tests/cli.py) with `./ports/android/tests/cli.py` from the checkout; it creates a temporary project and test key without using a device.
 
+### Test the app model without Android
+
+The development kit's [reading starter](../examples/reading.rt) includes [test.rt](../examples/reading_test.rt). On Linux x86-64, install `qemu-aarch64-static` (for example, the `qemu-user-static` package) alongside bubblewrap. From the app directory:
+
+```sh
+rattle check
+rattle test
+```
+
+`check` checks the application. `test` also compiles `test.rt` as a separate ARM64 Linux executable with access to `app`, `ui`, `std` and `core`. Give it a `fn main()` and use ordinary Rattle assertions. An absent test file, compile error, failed assertion, timeout or nonzero exit fails the command. Execution runs in a fresh bubblewrap environment without the project, network or device. There is no APK, signing key, JDK or Android SDK requirement. This runner is Linux-only, not part of the published rc.6 kit.
+
+Use [`ui::testing`](../sdk/ui/src/testing.rt) to build a full frame, inspect active control messages, check the requested commands and exercise actual task code. See the [Forma tests](../examples/forma/test.rt) for reverse-order delivery and [Atlas tests](../examples/atlas/test.rt) for cancellation and rejected results. These tests do not simulate OS permission dialogs, render pixels, run SQLite or contact services. Test those paths on Android too.
+
 ### Rebuilding an app
 
 Run `rattle build apk --watch` for a signed debug APK after each save, or `rattle run android --watch` to install and relaunch it as well. Save a source file in the project tree, `rattle.toml` or a file in the `--images` directory. A compilation error leaves the last good APK in place. Stop with Ctrl-C. Restart the command after changing the SDK, toolchain or external inputs. Watch uses Linux inotify or Windows directory change notifications; it does not install a service.

@@ -24,6 +24,10 @@ pub struct App {
 }
 
 impl App {
+    fn assignments(&self, out: &mut Writer) {
+        out.byte(self.saved.len() as u8);
+        for item in &self.saved { out.word(item.index as u32); out.text(item.city.as_str()); out.word(item.boxes); }
+    }
     fn shipment(&self, index: usize) -> Assignment {
         if let Some(item) = self.saved.iter().find(|item| item.index == index) { return *item; }
         Assignment { index, city: Text::new(ROUTES[index % ROUTES.len()]).unwrap(), boxes: (index % 12 + 1) as u32 }
@@ -148,11 +152,14 @@ impl Application for App {
         }
         Reply::RENDER
     }
+    fn store(&self, out: &mut Writer) {
+        self.assignments(out);
+        Navigator::<3>::new(1).save(out);
+        out.byte(0);
+    }
     fn save(&self, out: &mut Writer) {
-        out.byte(self.saved.len() as u8);
-        for item in &self.saved { out.word(item.index as u32); out.text(item.city.as_str()); out.word(item.boxes); }
-        out.byte(self.route.path().len() as u8);
-        for id in self.route.path() { out.word(*id); }
+        self.assignments(out);
+        self.route.save(out);
         out.byte(self.editing as u8);
         if self.editing { out.text(self.city.value.as_str()); out.text(self.boxes.value.as_str()); }
     }
@@ -168,14 +175,13 @@ impl Application for App {
                 || app.saved.iter().any(|row| row.index == index) { return None; }
             app.saved.push(Assignment { index, city, boxes });
         }
-        let len = input.byte()? as usize;
-        let mut path = [0u32; 3];
-        for id in path.get_mut(..len)? { *id = input.word()?; }
-        if path[0] != 1 || len > 1 && !(100..50100).contains(&path[1]) || len == 3 && path[2] != 2 { return None; }
-        app.route.navigate(&path[..len], &mut Changes::new());
+        app.route = Navigator::read(input, |path| path[0] == 1
+            && (path.len() == 1 || (100..50100).contains(&path[1]))
+            && (path.len() < 3 || path[2] == 2))?;
+        let path = app.route.path();
         match input.byte()? {
             0 => {}
-            1 if len == 2 => {
+            1 if path.len() == 2 => {
                 if n == LIMIT && !app.saved.iter().any(|i| i.index as u32 + 100 == path[1]) { return None; }
                 app.editing = true;
                 app.city = Field::new(Text::new(input.text()?)?);

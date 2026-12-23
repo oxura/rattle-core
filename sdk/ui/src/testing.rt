@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Deterministic model tests. Use the app's real Screen, snapshot and job
+//! codecs. No platform services, timers, job scheduler or graphics driver.
+use alloc::vec::Vec;
+use crate::{Application, Locale, Reply, Screen, Task, host};
+use crate::screen::Bindings;
+
+pub struct Frame<M: Copy> {
+    data: Vec<u8>,
+    bindings: Bindings<M>,
+}
+
+impl<M: Copy> Frame<M> {
+    /// Search the serialized frame, not rendered pixels or the accessibility tree.
+    pub fn contains(&self, text: &str) -> bool {
+        !text.is_empty() && self.data.windows(text.len()).any(|w| w == text.as_bytes())
+    }
+    /// Only bindings above the current modal barrier are available.
+    pub fn message(&self, key: u32) -> Option<M> { self.bindings.message(key) }
+}
+
+/// Produce a full view with a given content width, font percentage and locale.
+pub fn frame<A: Application>(app: &A, width: u32, font: u32, dark: bool, rtl: bool,
+                              locale: Locale) -> Frame<A::Message> {
+    assert!(width > 0 && width <= 65535 && font > 0 && font < 16384);
+    let viewport = width | (font << 16) | ((rtl as u32) << 30) | ((dark as u32) << 31);
+    let mut data = Vec::new();
+    data.resize(65536, 0u8);
+    let mut bindings = Bindings::new();
+    bindings.locale = locale;
+    let mut ui = Screen::new(&mut data, &mut bindings, false, viewport, None);
+    app.view(&mut ui);
+    ui.start_body();
+    app.body(&mut ui);
+    let len = ui.finish() as usize;
+    assert!(len != 0, "invalid or oversized frame");
+    data.truncate(len);
+    Frame { data, bindings }
+}
+
+/// Inspect a reply without depending on the private Android wire flags.
+#[derive(Clone, Copy)]
+pub enum Command {
+    Work { lane: u32, id: u32, group: u32 },
+    Http { lane: u32, id: u32, group: u32 },
+    Database(u32), Device(u32), Cancel(u32), CancelGroup(u32),
+}
+
+pub fn command(reply: &Reply, index: usize) -> Option<Command> {
+    if reply.flags & (1 << 29) == 0 { return None; }
+    let raw = *reply.commands.get(index)?;
+    let group = (raw >> 32) as u32;
+    let op = if raw != 0 { raw as u32 } else {
+        if index != 0 { return None; }
+        let id = reply.flags & 0xffffff;
+        if id == 0 { return Some(Command::Cancel(0)); }
+        if reply.flags & (1 << 27) != 0 { id | (1 << 31) } else { id }
+    };
+    let id = op & 0xffffff;
+    let lane = (op >> 24) & 7;
+    Some(match op >> 28 {
+        1 if lane == 6 => Command::CancelGroup(group),
+        1 => Command::Cancel(lane),
+        2 => Command::Device(id),
+        4 => Command::Database(id),
+        8 => Command::Http { lane, id, group },
+        _ => Command::Work { lane, id, group },
+    })
+}
+
+pub fn saves(reply: &Reply) -> bool { reply.flags & (1 << 26) != 0 }
+
+pub fn request<A: Application>(app: &A, id: u32) -> Vec<u8> {
+    let mut data = Vec::new();
+    data.resize(host::PAYLOAD, 0u8);
+    let bytes = host::request(app, id, &mut data).expect("request exceeds job capacity");
+    data.truncate(bytes);
+    data
+}
+
+/// Execute only the worker step. The caller controls delivery order.
+pub fn work<A: Application>(app: &A, id: u32) -> Vec<u8> {
+    let input = request(app, id);
+    let mut result = Vec::new();
+    result.resize(host::PAYLOAD, 0u8);
+    let bytes = host::perform::<A>(&Task { id, cancel: None }, &input, &mut result)
+        .expect("unconsumed input or oversized task result");
+    result.truncate(bytes);
+    result
+}
+
+pub fn complete<A: Application>(app: &mut A, id: u32, data: &[u8]) -> Reply {
+    assert!(data.len() <= host::PAYLOAD);
+    host::complete(app, id, data).expect("unconsumed result or invalid patch")
+}

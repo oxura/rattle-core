@@ -54,13 +54,21 @@ pub(crate) struct Bindings<M: Copy> {
     prefix: usize,
     first: usize,
     rtl: bool,
+    pub(crate) locale: crate::Locale,
     theme: Option<crate::controls::Theme>,
 }
 
 impl<M: Copy> Bindings<M> {
     pub fn new() -> Self {
         Self { slots: [None; 128], inputs: [0; 32], generation: 0, count: 0,
-            prefix: 0, first: 0, rtl: false, theme: None }
+            prefix: 0, first: 0, rtl: false, locale: crate::Locale::DEFAULT, theme: None }
+    }
+
+    pub(crate) fn message(&self, key: u32) -> Option<M> {
+        for slot in &self.slots[self.first..self.count] {
+            if let Some(binding) = slot && binding.key == key { return Some(binding.message); }
+        }
+        None
     }
 
     pub fn lookup(&self, token: u32) -> Option<Binding<M>> {
@@ -103,6 +111,8 @@ impl<'a, M: Copy> Screen<'a, M> {
     pub(crate) fn parts(bytes: &'a mut [u8], bindings: &'a mut Bindings<M>, viewport: u32) -> Self {
         Self { out: Writer::new(bytes), label: 0, bindings, viewport, patch: None, dirty: 0, region: None, seen: 0 }
     }
+
+    pub fn locale(&self) -> crate::Locale { self.bindings.locale }
 
     /// The system layout direction unless overridden by layout_rtl.
     pub fn rtl(&self) -> bool { self.bindings.rtl }
