@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Forma. Offline accounts, synthetic purchases and integer-cent transfers.
+#![dialect(Rust)]
+mod transfer;
+mod ledger;
+mod views;
+
+use ledger::{Filter, Ledger};
+use ui::{Application, Batch, Direction, Event, Gesture, Gestures, Reader, Reply, Screen, Text, Writer};
+use ui::controls::Field;
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    History, Send(bool), Chart, Back, Swap, Confirm, Amount, Search, Category(usize),
+    Refresh, Retry,
+}
+use Action::*;
+
+#[derive(Clone, Copy)]
+enum Page { Home, Activity, Transfer(bool), Purchase(usize) }
+
+pub struct App {
+    ledger: Ledger,
+    page: Page,
+    query: Field<48>,
+    category: usize,
+    matches: Filter,
+    draft: Field<12>,
+    quote: u32,
+    selected: usize,
+    days: [u32; 7],
+    pending: Batch,
+    partial: [u32; 7],
+    ready: bool,
+    unsaved: bool,
+    fresh: bool,
+}
+
+impl App {
+    fn open(ledger: Ledger) -> Self {
+        Self { ledger, page: Page::Home, query: Field::new(Text::empty()), category: 0,
+            matches: Filter::new(0, ""), draft: Field::new(Text::empty()), quote: 0,
+            selected: 5, days: [0; 7], pending: Batch::new(), partial: [0; 7], ready: false, unsaved: false, fresh: false }
+    }
+    fn filter(&mut self) { self.matches = Filter::new(self.category, self.query.value.as_str()); }
+    fn refresh(&mut self) -> Reply {
+        self.partial = [0; 7];
+        self.pending.work(1, 2, 2)
+    }
+    fn home(&mut self) -> Reply {
+        self.page = Page::Home;
+        if !self.ready { return self.refresh(); }
+        Reply::RENDER
+    }
+    fn commit(&mut self) -> Reply {
+        let (max, error) = match self.page {
+            Page::Purchase(_) => (65535, "Enter 1 to 65535 cents"),
+            Page::Transfer(_) => (u32::MAX, "Enter a positive amount in cents"),
+            _ => return Reply::QUIET,
+        };
+        let Some(n) = self.draft.number(1, max, error) else { return Reply::RENDER; };
+        match self.page {
+            Page::Transfer(reverse) => {
+                if !self.ledger.send(reverse, self.quote, n) {
+                    self.draft.error = Some("Check the balance or reopen this transfer");
+                    return Reply::RENDER;
+                }
+                self.home().save()
+            }
+            Page::Purchase(i) => {
+                let old = self.ledger.cents(i);
+                if !self.ledger.edit(i, n as u16) {
+                    self.draft.error = Some("Not enough funds in Checking");
+                    return Reply::RENDER;
+                }
+                if self.ready { self.days[i % 7] = self.days[i % 7] - old + n; }
+                self.page = Page::Activity;
+                Reply::RENDER.save()
+            }
+            _ => Reply::QUIET,
+        }
+    }
+}
+
+impl Application for App {
+    type Message = Action;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn persistent() -> bool { true }
+    fn init() -> Self {
+        let mut app = Self::open(Ledger::new());
+        app.fresh = true;
+        app
+    }
+    fn view(&self, ui: &mut Screen<Action>) { self.render(ui); }
+    fn preview(&self, message: Action, ui: &mut Screen<Action>) {
+        if matches!(message, Back) && matches!(self.page, Page::Activity | Page::Transfer(_)) {
+            self.dashboard(ui);
+        }
+    }
+    fn gestures(&self, message: Action) -> Gestures {
+        if matches!(message, Chart) { Gestures::Horizontal } else { Gestures::None }
+    }
+    fn gesture(&mut self, _: Action, sample: Gesture) -> Reply {
+        let step = match sample.swipe_action(24) {
+            Some(Direction::Left) => 1, Some(Direction::Right) => 6, _ => return Reply::QUIET,
+        };
+        self.selected = (self.selected + step) % 7;
+        Reply::RENDER
+    }
+    fn update(&mut self, event: Event<Action>) -> Reply {
+        if self.unsaved {
+            if matches!(event, Event::Press(Retry)) {
+                self.unsaved = false;
+                if matches!(self.page, Page::Home) { return self.home().save(); }
+                return Reply::RENDER.save();
+            }
+            return Reply::QUIET;
+        }
+        match event {
+            Event::Press(History) => { self.pending.cancel(); self.page = Page::Activity; }
+            Event::Press(Send(reverse)) => {
+                self.pending.cancel();
+                self.page = Page::Transfer(reverse);
+                self.quote = self.ledger.account.revision;
+                self.draft = Field::new(Text::empty());
+            }
+            Event::Press(Swap) => if let Page::Transfer(reverse) = self.page {
+                self.draft.error = None;
+                self.page = Page::Transfer(!reverse);
+            },
+            Event::Press(Chart) => self.selected = (self.selected + 1) % 7,
+            Event::Press(Refresh) => return self.refresh(),
+            Event::Press(Confirm) => return self.commit(),
+            Event::Press(Back) => if matches!(self.page, Page::Purchase(_)) {
+                self.page = Page::Activity;
+            } else { return self.home(); },
+            Event::Press(Category(i)) => { self.category = i; self.filter(); }
+            Event::Change(Search, s) | Event::Submit(Search, s) => { self.query.edit(s); self.filter(); }
+            Event::Change(Amount, s) | Event::Submit(Amount, s) => { self.draft.edit(s); }
+            _ => return Reply::QUIET,
+        }
+        Reply::RENDER
+    }
+    fn list_item(&self, slot: usize, t: ui::controls::Theme, draw: impl FnOnce(&ui::scene::Element)) {
+        if let Some(i) = self.matches.index(slot) { self.purchase(i, t, draw); }
+        else { draw(&ui::scene::Element::Space); }
+    }
+    fn select_item(&mut self, slot: usize) -> Reply {
+        if self.unsaved || !matches!(self.page, Page::Activity) { return Reply::QUIET; }
+        let Some(i) = self.matches.index(slot) else { return Reply::QUIET; };
+        self.page = Page::Purchase(i);
+        self.draft = Field::new(Text::number("", self.ledger.cents(i), "").unwrap());
+        Reply::RENDER
+    }
+    fn database_open(&mut self) -> Reply {
+        if self.unsaved || !matches!(self.page, Page::Home) { return Reply::QUIET; }
+        let reply = self.refresh();
+        if !self.fresh { return reply; }
+        self.fresh = false;
+        reply.save()
+    }
+    fn request(&self, id: u32, out: &mut Writer) { self.ledger.request(id as usize - 1, out); }
+    fn work(id: u32, input: &mut Reader, out: &mut Writer) { ledger::summarize(id as usize - 1, input, out); }
+    fn completed(&mut self, id: u32, input: &mut Reader) -> Reply {
+        let next = self.pending.complete(id);
+        for day in &mut self.partial {
+            let n = input.word().unwrap();
+            if next.is_some() { *day += n; }
+        }
+        let Some(reply) = next else { return Reply::QUIET; };
+        if !self.pending.running() {
+            self.days = self.partial;
+            self.ready = true;
+        }
+        reply
+    }
+    fn store_failed(&mut self) -> bool { self.unsaved = true; true }
+    fn store(&self, out: &mut Writer) { self.ledger.write(out); }
+    fn save(&self, out: &mut Writer) {
+        self.store(out);
+        out.byte(self.unsaved as u8);
+        out.byte(self.selected as u8);
+        out.byte(self.category as u8);
+        out.text(self.query.value.as_str());
+        out.text(self.draft.value.as_str());
+        out.word(self.quote);
+        out.word(match self.page {
+            Page::Home => 0, Page::Activity => 1, Page::Transfer(reverse) => 2 + reverse as u32,
+            Page::Purchase(i) => 4 + i as u32,
+        });
+        if self.ready { for day in self.days { out.word(day); } }
+    }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let mut app = Self::open(Ledger::read(input)?);
+        if input.is_empty() { return Some(app); }
+        app.unsaved = match input.byte()? { 0 => false, 1 => true, _ => return None };
+        app.selected = input.byte()? as usize;
+        app.category = input.byte()? as usize;
+        if app.selected > 6 || app.category > 4 { return None; }
+        app.query.value = Text::new(input.text()?)?;
+        app.filter();
+        app.draft.value = Text::new(input.text()?)?;
+        app.quote = input.word()?;
+        app.page = match input.word()? {
+            0 => Page::Home, 1 => Page::Activity, 2 => Page::Transfer(false), 3 => Page::Transfer(true),
+            n if n < 4 + ledger::COUNT as u32 => Page::Purchase(n as usize - 4), _ => return None,
+        };
+        if !input.is_empty() {
+            for day in &mut app.days { *day = input.word()?; }
+            app.ready = true;
+        }
+        Some(app)
+    }
+}

@@ -2,7 +2,8 @@
 
 ## Unreleased — Android SDK 0.2.0-rc.7
 
-- [Forma](examples/forma/) demonstrates a 30,000-purchase SQLite ledger, background summaries, search, editing and checked account transfers. Run its [proof and negative controls](examples/forma/verify.py) separately from the Android build.
+- [Forma](examples/forma/) now stores individual records in SQLite with separate currency balances, category budgets and streamed Android document import/export. The original synthetic benchmark is isolated from the new ledger. [Transfer proofs](examples/forma/verify.py) cover the pure function only.
+- Use `rattle search`, `rattle inspect` and `rattle context` in an app. Find declarations by words, literal source, contracts or `///` documentation and distinguish textual matches from resolved references.
 - Preview destinations on interactive drags, link elements across screens, stagger entrances and collapse headers. Native scenes support logical RTL layout, reusable themes and more keyboard types.
 - Repair previously presented Vulkan images, prefetch nearby photos and trim idle textures. Run the [Forma comparison](docs/platforms.md#forma) on a dedicated Android device without root.
 - Use APK v2 signing for local debug builds and a private close-notified pipe/file exchange for Hot Reload. Release signing is unchanged.

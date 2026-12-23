@@ -41,6 +41,8 @@ import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.system.ErrnoException;
 import android.system.OsConstants;
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
@@ -56,7 +58,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Opt-in Android callbacks. No application classes, views or model state. */
 public final class DeviceActivity extends NativeActivity {
     private static final int CAMERA = 1, GALLERY = 2, NOTIFY = 3, LOCATION = 4, MAP = 5,
-            COARSE = 6, FINE = 7, NOTIFICATIONS = 8, REMOVE = 10, HAPTIC = 11;
+            COARSE = 6, FINE = 7, NOTIFICATIONS = 8, REMOVE = 10, HAPTIC = 11,
+            OPEN_TEXT = 12, NEXT_TEXT = 13, CREATE_TEXT = 14, WRITE_TEXT = 15, CLOSE_TEXT = 16;
     private static final int DONE = 0, INVALID = 1, DENIED = 2, CANCELLED = 3, UNAVAILABLE = 4,
             TOO_LARGE = 5, STORAGE = 6, APPROXIMATE = 8, GRANTED = 9, PHOTO = 10, ROUGH = 11, PRECISE = 12;
     private static final int LIMIT = 8 << 20;
@@ -69,7 +72,7 @@ public final class DeviceActivity extends NativeActivity {
     private static int nextCode;
 
     private static native boolean completeDevice(long owner, long ticket, int result,
-                                                  int lat, int lon, int accuracy, String name);
+                                                  int lat, int lon, int accuracy, String name, byte[] data, int length);
 
     // Called by the native looper. A replacement invalidates queued work even
     // before the UI thread gets to the closure. Only that thread calls native.
@@ -138,6 +141,10 @@ public final class DeviceActivity extends NativeActivity {
         closed = true;
         if (access != null) access.close();
         if (pending != null) pending.clear();
+        if (documents != null) {
+            documents.execute(() -> closeDocument());
+            documents.shutdown();
+        }
         super.onDestroy();
     }
 
@@ -194,13 +201,13 @@ public final class DeviceActivity extends NativeActivity {
             if (current()) {
                 clear();
                 if (completeDevice(owner, ticket, status, lat, lon, accuracy,
-                                   photo == null ? null : photo.getName())) return;
+                                   photo == null ? null : photo.getName(), null, 0)) return;
             }
             if (photo != null) photo.delete();
         }
 
         void start(int lat, int lon, byte[] a, byte[] b) throws IOException {
-            if (!started && op > 0 && op != NOTIFY && op != REMOVE) { finish(CANCELLED); return; }
+            if (!started && op > 0 && op != NOTIFY && op != REMOVE && op != CLOSE_TEXT && op != NEXT_TEXT && op != WRITE_TEXT) { finish(CANCELLED); return; }
             if ((op == CAMERA || op == GALLERY) && importing.get()) { finish(UNAVAILABLE); return; }
             switch (op) {
                 case COARSE: case FINE: case NOTIFICATIONS: permission(true); break;
@@ -224,6 +231,15 @@ public final class DeviceActivity extends NativeActivity {
                     camera.setClipData(ClipData.newRawUri("photo", shot.uri));
                     startActivityForResult(camera.addFlags(GRANTS), code);
                     break;
+                case OPEN_TEXT:
+                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
+                            .addCategory(Intent.CATEGORY_OPENABLE), code);
+                    break;
+                case CREATE_TEXT:
+                    startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
+                            .putExtra(Intent.EXTRA_TITLE, "records.txt").addCategory(Intent.CATEGORY_OPENABLE), code);
+                    break;
+                case NEXT_TEXT: case WRITE_TEXT: case CLOSE_TEXT: document(this, null, a); break;
                 case GALLERY:
                     startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*")
                             .addCategory(Intent.CATEGORY_OPENABLE), code);
@@ -435,9 +451,79 @@ public final class DeviceActivity extends NativeActivity {
         }
     }
 
+    // Stream handles belong exclusively to one background thread. No provider
+    // I/O (including a final flush) runs on the renderer or Android UI thread.
+    private java.util.concurrent.ExecutorService documents;
+    private BufferedInputStream input;
+    private BufferedOutputStream output;
+
+    private int closeDocument() {
+        try {
+            if (input != null) input.close();
+            if (output != null) output.close();
+            return DONE;
+        } catch (IOException | RuntimeException failed) { return STORAGE; }
+        finally { input = null; output = null; }
+    }
+
+    private void document(Request r, Uri uri, byte[] part) {
+        if (documents == null) documents = java.util.concurrent.Executors.newSingleThreadExecutor();
+        documents.execute(() -> {
+            int status = DONE, used = 0;
+            byte[] data = null;
+            try {
+                if (uri != null && closeDocument() != DONE) throw new IOException();
+                if (r.op == CREATE_TEXT) {
+                    java.io.OutputStream dest = getContentResolver().openOutputStream(uri, "wt");
+                    if (dest == null) throw new IOException();
+                    output = new BufferedOutputStream(dest);
+                } else if (r.op == WRITE_TEXT) {
+                    if (output == null) throw new IOException();
+                    output.write(part);
+                } else if (r.op == CLOSE_TEXT) status = closeDocument();
+                else {
+                    if (r.op == OPEN_TEXT) {
+                        InputStream src = getContentResolver().openInputStream(uri);
+                        if (src == null) throw new IOException();
+                        input = new BufferedInputStream(src);
+                    }
+                    if (input == null) throw new IOException();
+                    data = new byte[16384];
+                    int lines = 0;
+                    while (lines < 64) {
+                        int b = input.read();
+                        if (b < 0) break;
+                        if (used == data.length) { status = TOO_LARGE; break; }
+                        data[used++] = (byte)b;
+                        if (b == '\n') lines++;
+                    }
+                    if (status == DONE && used == 0) status = closeDocument();
+                }
+            } catch (IOException | RuntimeException failure) { status = STORAGE; }
+            if (status != DONE) closeDocument();
+            int result = status, length = used;
+            byte[] chunk = data;
+            ui.post(() -> {
+                if (!r.current()) return;
+                if (result != DONE || chunk == null) { r.finish(result); return; }
+                r.clear();
+                completeDevice(r.owner, r.ticket, 13, 0, 0, 0, null, chunk, length);
+            });
+        });
+    }
+
     @Override protected void onActivityResult(int code, int result, Intent intent) {
         Request r = pending;
-        if (r == null || !r.current() || code != r.code || (r.op != CAMERA && r.op != GALLERY)) return;
+        if (r == null || !r.current() || code != r.code) return;
+        if (r.op == OPEN_TEXT || r.op == CREATE_TEXT) {
+            if (result != RESULT_OK) { r.finish(CANCELLED); return; }
+            Uri uri = intent == null ? null : intent.getData();
+            if (uri == null || !"content".equals(uri.getScheme()) ||
+                    (getPackageName() + ".rattle.capture").equals(uri.getAuthority())) { r.finish(INVALID); return; }
+            document(r, uri, null);
+            return;
+        }
+        if (r.op != CAMERA && r.op != GALLERY) return;
         if (r.shot != null && r.shot.overflow) { r.finish(TOO_LARGE); return; }
         if (result != RESULT_OK) { r.finish(CANCELLED); return; }
         Uri uri = intent == null ? null : intent.getData();

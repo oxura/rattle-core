@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Offline demo ledger. IDs are one-based; the first expense is the most recent.
+//! The two opening balances already include the synthetic purchase history.
+use ui::{Reader, Text, Writer};
+use crate::transfer::{Accounts, transfer};
+
+pub const COUNT: usize = 30000;
+pub const HALF: usize = COUNT / 2;
+const PAGE: usize = 250;
+const CHECKING: u32 = 245000;
+const SAVINGS: u32 = 870000;
+pub const CATEGORIES: [&str; 4] = ["Food", "Transit", "Home", "Leisure"];
+pub const MERCHANTS: [&str; 8] = ["Market", "Metro", "Studio", "Cinema", "Bakery", "Taxi", "Garden", "Concert"];
+pub const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+pub fn money(n: u32) -> Text<24> {
+    let mut label = Text::number("$", n / 100, if n % 100 < 10 { ".0" } else { "." }).unwrap();
+    label.push(Text::<2>::number("", n % 100, "").unwrap().as_str());
+    label
+}
+
+fn seed(index: usize) -> u16 {
+    let ceiling = [6500, 9200, 7000, 8300, 10500, 15900, 12300];
+    (100 + ((index + 1) * 7919) % ceiling[index % 7]) as u16
+}
+
+pub struct Ledger {
+    pub account: Accounts,
+    expenses: Vec<u16>,
+}
+
+// Expense order and merchant/category repeat every eight IDs. This is an
+// index into the actual amounts, never a second copy of the history.
+pub struct Filter { slots: [usize; 8], width: usize }
+impl Filter {
+    pub fn new(category: usize, search: &str) -> Self {
+        let mut found = Self { slots: [0; 8], width: 0 };
+        let q = search.trim().as_bytes();
+        for i in 0..8 {
+            if category != 0 && i % 4 + 1 != category { continue; }
+            if q.is_empty() || MERCHANTS[i].as_bytes().windows(q.len()).any(|s| s.eq_ignore_ascii_case(q)) {
+                found.slots[found.width] = i;
+                found.width += 1;
+            }
+        }
+        found
+    }
+    pub fn len(&self) -> usize { COUNT / 8 * self.width }
+    pub fn index(&self, slot: usize) -> Option<usize> {
+        if slot >= self.len() { return None; }
+        Some(slot / self.width * 8 + self.slots[slot % self.width])
+    }
+}
+
+impl Ledger {
+    pub fn new() -> Self {
+        let mut expenses = Vec::with_capacity(COUNT);
+        for i in 0..COUNT { expenses.push(seed(i)); }
+        Self { account: Accounts { source: CHECKING, target: SAVINGS, revision: 0 }, expenses }
+    }
+    pub fn cents(&self, i: usize) -> u32 { self.expenses[i] as u32 }
+    pub fn send(&mut self, reverse: bool, revision: u32, cents: u32) -> bool {
+        let mut a = self.account;
+        if reverse { core::mem::swap(&mut a.source, &mut a.target); }
+        let mut next = transfer(a, revision, cents);
+        if next.revision == a.revision { return false; }
+        if reverse { core::mem::swap(&mut next.source, &mut next.target); }
+        self.account = next;
+        true
+    }
+    pub fn edit(&mut self, i: usize, cents: u16) -> bool {
+        let credit = self.account.source as u64 + self.cents(i) as u64;
+        if cents == 0 || credit < cents as u64 || credit - cents as u64 > u32::MAX as u64
+            || self.account.revision == u32::MAX { return false; }
+        self.account.source = (credit - cents as u64) as u32;
+        self.account.revision += 1;
+        self.expenses[i] = cents;
+        true
+    }
+    // Same wire format as two amounts per little-endian word. SQLite
+    // compares pages, so editing one purchase rewrites only that row and tail.
+    pub fn write(&self, out: &mut Writer) {
+        out.records((COUNT / PAGE) as u32, COUNT / PAGE);
+        for (page, amounts) in self.expenses.chunks_exact(PAGE).enumerate() {
+            out.record(page as u32 + 1, 0, |row| row.u16s(amounts));
+        }
+        out.word(self.account.source);
+        out.word(self.account.target);
+        out.word(self.account.revision);
+    }
+    pub fn read(input: &mut Reader) -> Option<Self> {
+        if input.records()? != ((COUNT / PAGE) as u32, COUNT / PAGE) { return None; }
+        let mut expenses = Vec::with_capacity(COUNT);
+        expenses.resize(COUNT, 0u16);
+        for (page, amounts) in expenses.chunks_exact_mut(PAGE).enumerate() {
+            input.record(|id, bucket, row| {
+                if id != page as u32 + 1 || bucket != 0 { return None; }
+                row.u16s(amounts)
+            })?;
+        }
+        let mut expected = CHECKING as u64 + SAVINGS as u64;
+        let mut spent = 0u64;
+        for (i, &amount) in expenses.iter().enumerate() {
+            if amount == 0 { return None; }
+            expected += seed(i) as u64;
+            spent += amount as u64;
+        }
+        let account = Accounts { source: input.word()?, target: input.word()?, revision: input.word()? };
+        if expected != spent + account.source as u64 + account.target as u64 { return None; }
+        Some(Self { account, expenses })
+    }
+    pub fn request(&self, half: usize, out: &mut Writer) {
+        let at = half * HALF;
+        out.u16s(&self.expenses[at..at + HALF]);
+    }
+}
+
+// Each lane owns a bounded snapshot. Fold the exact edited amounts, not the
+// generator, and rotate the second half back onto the same weekday calendar.
+pub fn summarize(half: usize, input: &mut Reader, out: &mut Writer) {
+    let mut totals = [0u32; 7];
+    let start = half * HALF;
+    for pair in 0..HALF / 2 {
+        let word = input.word().unwrap();
+        let i = start + 2 * pair;
+        totals[i % 7] += word & 65535;
+        totals[(i + 1) % 7] += word >> 16;
+    }
+    for value in totals { out.word(value); }
+}

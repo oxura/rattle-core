@@ -1,27 +1,57 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Deliver two real computations in reverse order. A duplicate cannot
-//! complete another lane, and late results cannot reopen a closed page.
+//! Run with rattle test. No storage or Android emulator is involved here.
 #![dialect(Rust)]
-use app::{App, Action};
-use ui::{Application, Event, Locale, testing::{self, Command}};
-
-fn shows(app: &App, text: &str) -> bool {
-    testing::frame(app, 327, 100, false, false, Locale::DEFAULT).contains(text)
-}
+use app::ledger::{Entry, Ledger, INCOME, TRANSFER, money};
+use app::exchange::Stream;
+use ui::{Application, Locale, Snapshot, Text, testing::{self, Command}};
 
 fn main() {
-    let mut app = App::init();
+    let mut app = app::App::init();
     let reply = app.database_open();
-    assert!(matches!(testing::command(&reply, 1), Some(Command::Work { lane: 1, id: 2, .. })));
-    let first = testing::work(&app, 1);
-    let second = testing::work(&app, 2);
-    testing::complete(&mut app, 2, &second);
-    testing::complete(&mut app, 2, &second);
-    assert!(shows(&app, "Calculating"));
-    testing::complete(&mut app, 1, &first);
-    assert!(shows(&app, "$344380.00"));
-    app.update(Event::Press(Action::Refresh));
-    app.update(Event::Press(Action::History));
-    testing::complete(&mut app, 1, &first);
-    assert!(shows(&app, "30000 purchases"));
+    assert!(matches!(testing::command(&reply, 0), Some(Command::Database(1))));
+    testing::complete(&mut app, 1, &[1]);
+    assert!(testing::frame(&app, 327, 150, true, false, Locale::DEFAULT).contains("Ledger changed"));
+    let mut data = [0u8; 2048];
+    let n = Snapshot::Session.write(&app, &mut data).unwrap();
+    assert!(Snapshot::restore::<app::App>(&data[..n-1]).is_none());
+    let income = Entry { id: 0, date: 20240229, amount: 50000, title: Text::new("Pay · 岸").unwrap(),
+        currency: 0, kind: INCOME, savings: false };
+    let mut book = Ledger::new().post(None, income, 1, 1).unwrap();
+    let payment = Entry { kind: 2, amount: 3500, ..income };
+    assert!(book.post(None, Entry { date: 20230229, ..payment }, 2, 2).is_none());
+    assert!(book.post(None, Entry { amount: 0, ..payment }, 2, 2).is_none());
+    assert!(book.post(None, Entry { amount: 50001, ..payment }, 2, 2).is_none());
+    assert!(book.post(None, Entry { currency: 1, ..payment }, 2, 2).is_none());
+    assert!(book.post(None, Entry { kind: TRANSFER, ..payment }, 2, 1).is_none());
+    assert!(book.post(None, Entry { amount: u32::MAX, ..income }, 2, 2).is_none());
+    book = book.post(None, payment, 2, 2).unwrap();
+    let prior = Entry { id: 2, ..payment };
+    let edited = Entry { amount: 4000, date: 20240301, ..prior };
+    book = book.post(Some(prior), edited, 3, 3).unwrap();
+    let sent = Entry { kind: TRANSFER, amount: 1200, ..income };
+    book = book.post(None, sent, 4, 4).unwrap();
+    let w = book.wallets[0];
+    assert!(w.days == [0, 0, 0, 0, 4000, 0, 0] && w.spent == [0, 0, 4000, 0]);
+    assert!(w.balances == [44800, 1200]);
+    assert!(money(2, 1200) == "JPY 1200" && money(1, 1) == "EUR 0.01");
+    book.wallets[1].limits[0] = 9500;
+    let mut export = Stream::new();
+    let mut restored = Stream::new();
+    export.export(&book, &[Entry { id: 1, ..income }, edited]).unwrap();
+    restored.import(export.output.as_str()).unwrap();
+    assert!(restored.import("").is_none());
+    export.export(&book, &[Entry { id: 3, ..sent }]).unwrap();
+    restored.import(export.output.as_str()).unwrap();
+    restored.import("").unwrap();
+    assert!(restored.book.wallets[1].limits[0] == 9500 && restored.book.wallets[0].balances == w.balances);
+    assert!(restored.import(export.output.as_str()).is_none());
+    let header = "Forma/1\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\n";
+    for line in ["1\t20230229\tUSD\tChecking\tIncome\t10\tx\n", "1\t20240430\tXYZ\tChecking\tIncome\t10\tx\n",
+        "2\t20240430\tUSD\tChecking\tIncome\t10\tx\n", "End\t0\t0\n", "\n"] {
+        let mut bad = Stream::new();
+        bad.import(header).unwrap();
+        assert!(bad.import(line).is_none());
+    }
+    book.wallets[0].days[0] = 1;
+    assert!(!book.balanced());
 }

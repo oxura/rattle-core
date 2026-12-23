@@ -26,12 +26,12 @@ def instrument(app, module):
     # spent summing each of the two chunks, not scheduling, UI or storage.
     main = app / 'main.rt'
     replace(main, '    partial: [u32; 7],', '    partial: [u32; 7],\n    cpu: u32,')
-    replace(main, 'pending: 0, partial:', 'pending: 0, cpu: 0, partial:')
-    replace(main, 'self.pending = 3;', 'self.pending = 3; self.cpu = 0;')
+    replace(main, 'pending: Batch::new(), partial:', 'pending: Batch::new(), cpu: 0, partial:')
+    replace(main, 'self.partial = [0; 7];', 'self.partial = [0; 7]; self.cpu = 0;')
     replace(main, 'ledger::summarize(id as usize - 1, input, out);',
             'let start = nanos(); ledger::summarize(id as usize - 1, input, out); '
             'let end = nanos(); out.word(if start < 0 || end < start { 0 } else { (end - start) as u32 });')
-    replace(main, 'self.pending &= !mask;', 'self.cpu += input.word().unwrap(); self.pending &= !mask;')
+    replace(main, 'let Some(reply) = next', 'self.cpu += input.word().unwrap(); let Some(reply) = next')
     with main.open('a') as file:
         file.write('''
 unsafe extern "C" { fn clock_gettime(clock: i32, time: *mut i64) -> i32; }
@@ -64,7 +64,7 @@ def build(work, args):
     bench = work / 'ports/android/bench'
     module = bench / 'formaCompose'
     ignore = shutil.ignore_patterns('build', '.gradle', '.kotlin', 'local.properties')
-    shutil.copytree(ROOT / 'examples/forma', app, ignore=ignore)
+    shutil.copytree(BENCH / 'formaRattle', app, ignore=ignore)
     shutil.copytree(BENCH, bench, ignore=ignore)
     replace(app / 'rattle.toml', 'org.oxura.forma', APPS['rattle'].split('/')[0])
     instrument(app, module)

@@ -4,7 +4,7 @@
 #pragma once
 
 enum { DB_CONFLICT = 1, DB_STORAGE, DB_INVALID, DB_VERSION };
-enum { READ_PAGE, PUT_ROW, DELETE_ROW, PUT_METADATA };
+enum { READ_PAGE, PUT_ROW, DELETE_ROW, PUT_METADATA, PUT_BOTH, STAGE_ROWS, PUBLISH_ROWS };
 enum { DB_REQUEST = 36, DB_PREFIX = 13, DB_GROUP = 16, DB_METADATA = 8192, DB_ROW = 4096 };
 
 struct request {
@@ -24,12 +24,20 @@ static bool parse_request(struct request *q, const uint8_t *data, uint32_t n) {
     };
     if (data[8] > 16 || data[9] > 1 || !q->buckets || q->buckets > 64 || !q->limit || q->limit > 64 ||
         q->direction > 2 || (q->bucket != 255 && q->bucket >= q->buckets) || q->filter > 1 ||
-        q->length > 512 || q->length > n - DB_REQUEST || q->action > PUT_METADATA) return false;
+        q->length > 512 || q->length > n - DB_REQUEST || q->action > PUBLISH_ROWS) return false;
     q->data = q->search + q->length;
     q->size = n - DB_REQUEST - q->length;
     if (q->action && !q->revision) return false;
     if (q->action == PUT_ROW) return q->size <= DB_ROW && q->key < q->buckets;
+    if (q->action == PUT_BOTH) {
+        if (q->key >= q->buckets || q->size < 4) return false;
+        uint32_t row = word(q->data);
+        return row <= DB_ROW && row <= q->size - 4 && q->size - 4 - row <= DB_METADATA;
+    }
+    if (q->action == STAGE_ROWS)
+        return q->key && q->key <= 64 && q->id <= UINT32_MAX - q->key;
     if (q->key) return false;
+    if (q->action == PUBLISH_ROWS) return q->size <= DB_METADATA;
     if (q->action == DELETE_ROW) return q->id && !q->size;
     return !q->id && q->size <= DB_METADATA;
 }
@@ -99,7 +107,8 @@ static uint32_t record_crc(uint32_t id, uint32_t bucket, const uint8_t *data, ui
 // The projection is defined by the app's row layout: N leading Writer::text
 // values, an opaque middle and an optional final boolean. Keep a separate
 // literal-search projection so SQLite never decodes arbitrary payload bytes.
-static bool store_record(struct sql *s, statement *stmt, bool insert, uint32_t layout,
+enum destination { UPDATE_EXISTING, INSERT_NEW, INSERT_STAGED };
+static bool store_record(struct sql *s, statement *stmt, enum destination dest, uint32_t layout,
                          uint32_t id, uint32_t bucket, const uint8_t *data, uint32_t size) {
     uint8_t search[DB_ROW];
     uint32_t n = 0, at = 0, end = size, flag = 0;
@@ -117,7 +126,9 @@ static bool store_record(struct sql *s, statement *stmt, bool insert, uint32_t l
         at += len;
         n += len;
     }
-    const char *sql = insert ?
+    const char *sql = dest == INSERT_STAGED ?
+        "INSERT INTO pending(id,bucket,flagged,checksum,payload,search) VALUES(?,?,?,?,?,CAST(lower(CAST(? AS TEXT)) AS BLOB))" :
+        dest == INSERT_NEW ?
         "INSERT INTO records(id,bucket,flagged,checksum,payload,search) VALUES(?,?,?,?,?,CAST(lower(CAST(? AS TEXT)) AS BLOB))" :
         "UPDATE records SET flagged=?3,checksum=?4,payload=?5,search=CAST(lower(CAST(?6 AS TEXT)) AS BLOB) "
         "WHERE id=?1 AND bucket=?2";
@@ -148,7 +159,7 @@ static bool migrate(struct sql *s, const struct request *q, struct page_state *m
         for (uint32_t i = 0; i < m->total && ok; i++) {
             const uint8_t *row = old + at;
             uint32_t bucket = word(row + 4), n = row_size(row);
-            ok = bucket < q->buckets && store_record(s, &stmt, false, q->layout,
+            ok = bucket < q->buckets && store_record(s, &stmt, UPDATE_EXISTING, q->layout,
                                                     word(row), bucket, row + ROW, n - ROW);
             at += n;
         }
@@ -170,26 +181,68 @@ static bool migrate(struct sql *s, const struct request *q, struct page_state *m
         save_state(s, m, !old) && set_version(s, PAGED);
 }
 
+// Staging belongs to the revision, not a connection (Android pools handles).
+// A new restore replaces an interrupted one only after checking that revision.
+static bool staging_at(struct sql *s, uint32_t offset) {
+    if (!exec(s, "CREATE TABLE IF NOT EXISTS pending(id INTEGER PRIMARY KEY,bucket INTEGER NOT NULL,"
+                 "payload BLOB NOT NULL,flagged INTEGER NOT NULL,checksum INTEGER NOT NULL,search BLOB NOT NULL)"))
+        return false;
+    if (!offset) return exec(s, "DELETE FROM pending");
+    statement c = query(s, "SELECT max(id) FROM pending");
+    uint32_t last;
+    bool ok = c && next(s, c) == 1 && number(s, c, 0, &last) && last == offset;
+    return finish(s, c) && ok;
+}
+
+static bool stage_rows(struct sql *s, statement *stmt, const struct request *q) {
+    if (!staging_at(s, q->id)) return false;
+    const uint8_t *p = q->data;
+    uint32_t left = q->size;
+    for (uint32_t i = 0; i < q->key; i++) {
+        if (left < ROW || word(p) != q->id + i + 1 || word(p + 4) >= q->buckets) return false;
+        uint32_t n = row_size(p);
+        if (n > left || !store_record(s, stmt, INSERT_STAGED, q->layout, word(p), word(p + 4), p + ROW, n - ROW))
+            return false;
+        p += n;
+        left -= n;
+    }
+    return !left;
+}
+
 static bool apply_change(struct sql *s, const struct request *q, struct page_state *m) {
     if (m->revision == UINT32_MAX) return false;
     statement stmt = NULL;
     bool ok;
-    if (q->action == PUT_ROW) {
+    const uint8_t *payload = q->data;
+    uint32_t size = q->size;
+    if (q->action == PUT_ROW || q->action == PUT_BOTH) {
         uint32_t id = q->id;
         if (!id) {
             if (m->last == UINT32_MAX) return false;
             id = ++m->last;
             m->total++;
         }
-        ok = store_record(s, &stmt, !q->id, m->layout, id, q->key, q->data, q->size);
+        uint32_t n = size;
+        if (q->action == PUT_BOTH) { n = word(payload); payload += 4; size -= 4; }
+        ok = store_record(s, &stmt, q->id ? UPDATE_EXISTING : INSERT_NEW, m->layout, id, q->key, payload, n);
+        payload += n;
+        size -= n;
     } else if (q->action == DELETE_ROW) {
         if (!m->total) return false;
         ok = change(s, &stmt, "DELETE FROM records WHERE id=?", &q->id, 1, NULL, 0);
         m->total--;
-    } else {
-        m->size = q->size;
-        memcpy(m->tail, q->data, m->size);
-        ok = true;
+    } else if (q->action == STAGE_ROWS) {
+        ok = !m->last && stage_rows(s, &stmt, q);
+    } else if (q->action == PUBLISH_ROWS) {
+        ok = !m->last && staging_at(s, q->id) &&
+            exec(s, "INSERT INTO records(id,bucket,payload,flagged,checksum,search) "
+                    "SELECT id,bucket,payload,flagged,checksum,search FROM pending") &&
+            exec(s, "DROP TABLE pending");
+        m->last = m->total = q->id;
+    } else ok = true;
+    if (q->action == PUT_BOTH || q->action == PUT_METADATA || q->action == PUBLISH_ROWS) {
+        m->size = size;
+        memcpy(m->tail, payload, size);
     }
     m->revision++;
     return finish(s, stmt) && ok && save_state(s, m, false);

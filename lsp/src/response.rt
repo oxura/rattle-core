@@ -24,6 +24,32 @@ fn append(array: &mut String, item: &str) {
     array.push_str(item);
 }
 
+fn contains(text: &str, term: &str) -> bool {
+    !term.is_empty() && text.as_bytes().windows(term.len()).any(|s| s.eq_ignore_ascii_case(term.as_bytes()))
+}
+
+// Source is a literal clue, never a resolved call. Keep comments out of
+// edit extents: only search expands across contiguous outer doc lines.
+fn literal(doc: &crate::model::Document, entity: &Entity, needle: &str) -> Option<Span> {
+    let text = doc.text();
+    let extent = entity.symbol.extent;
+    let mut start = extent.start;
+    let before = &text[..start];
+    let line = before.rfind('\n').map_or(0, |i| i + 1);
+    if before[line..].trim().is_empty() {
+        let mut end = line;
+        while end > 0 {
+            let begin = text[..end - 1].rfind('\n').map_or(0, |i| i + 1);
+            let note = text[begin..end - 1].trim_start();
+            if !note.starts_with("///") || note.starts_with("////") { break; }
+            start = begin;
+            end = begin;
+        }
+    }
+    let at = start + text[start..extent.end].find(needle)?;
+    Some(Span { start: at, end: at + needle.len() })
+}
+
 struct Page {
     offset: usize,
     limit: usize,
@@ -197,7 +223,11 @@ impl View<'_> {
     fn search(&self, catalog: &Catalog) -> Result<String, String> {
         let request = &self.request;
         let mut page = Page::new(request);
-        let needle = request.query.to_ascii_lowercase();
+        if let Some(file) = request.file && !self.project.units.iter().enumerate().any(|(i, unit)|
+            self.selected(i) && unit.files.iter().any(|&f| relative(self.project.docs[f].path.as_str()) == file)) {
+            return Err(String::from("file is not in this compilation plan"));
+        }
+        let needle = request.query.trim();
         let mut matches = Vec::new();
         let mut unavailable_types = 0usize;
         let mut seen = HashSet::new();
@@ -209,9 +239,18 @@ impl View<'_> {
                 if request.relation.is_some_and(|role| role != edge.role) || !seen.insert(i) { return; }
             }
             let name = e.name(self.project);
-            let rank = if needle.is_empty() || name.eq_ignore_ascii_case(request.query) || e.path.as_str().eq_ignore_ascii_case(request.query) { 0 }
-                else if name.to_ascii_lowercase().as_str().contains(needle.as_str()) { 1 }
-                else if e.path.to_ascii_lowercase().as_str().contains(needle.as_str()) { 2 } else { return };
+            let path = e.path.as_str();
+            let doc = &self.project.docs[e.file];
+            if request.file.is_some_and(|file| relative(doc.path.as_str()) != file) { return; }
+            let rank = if needle.is_empty() || name.eq_ignore_ascii_case(needle) || path.eq_ignore_ascii_case(needle) { 0 }
+                else if contains(name, needle) { 1 }
+                else if contains(path, needle) { 2 }
+                else if needle.contains(' ') && needle.split_ascii_whitespace().all(|word| contains(path, word)) { 3 }
+                else { return };
+            let hit = if let Some(text) = request.source {
+                let Some(span) = literal(doc, e, text) else { return };
+                Some(span)
+            } else { None };
             if request.returns.is_some() || request.accepts.is_some() {
                 if !matches!(e.kind, "method" | "function") { return; }
                 let types = e.context(self.project).and_then(|cx| crate::lookup::signature_types(cx, e.key?.item()?));
@@ -219,7 +258,7 @@ impl View<'_> {
                 if request.returns.is_some_and(|ret| types[0].as_str() != ret)
                     || request.accepts.is_some_and(|arg| !types[1..].iter().any(|s| s.as_str() == arg)) { return; }
             }
-            matches.push((rank, i, site));
+            matches.push((rank, i, site, hit));
         };
         let mut extra = format!("\"unresolved_units\":{}", catalog.unavailable);
         if let Some(target) = request.related {
@@ -239,9 +278,18 @@ impl View<'_> {
             write!(extra, ",\"unavailable_signatures\":{unavailable_types}").unwrap();
         }
         matches.sort_unstable_by_key(|m| (m.0, m.1));
-        for (_, i, site) in matches {
+        for (_, i, site, hit) in matches {
             if !page.take() { continue; }
-            let mut summary = self.summary(i, &catalog.entities[i]);
+            let entity = &catalog.entities[i];
+            let mut summary = self.summary(i, entity);
+            let doc = &self.project.docs[entity.file];
+            summary.pop();
+            write!(summary, ",\"range\":{}", doc.range(entity.symbol.name)).unwrap();
+            if let Some(span) = hit {
+                write!(summary, ",\"match\":{{\"evidence\":\"literal\",\"bytes\":[{},{}],\"range\":{}}}",
+                    span.start, span.end, doc.range(span)).unwrap();
+            }
+            summary.push('}');
             if let Some((from, at)) = site {
                 let edge = &catalog.outgoing(self.project, from).edges[at];
                 summary.pop();

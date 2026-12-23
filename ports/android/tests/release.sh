@@ -44,6 +44,10 @@ rattle new book
 (
     cd book
     ANDROID_HOME=$tmp/empty rattle test
+    rattle search --file main.rt --source 'Log 5 minutes' --kind method > hit.json
+    target=$(python3 -c 'import json; row, = json.load(open("hit.json"))["results"]; print(row["id"])')
+    rattle inspect "$target" | python3 -c 'import json,sys; assert json.load(sys.stdin)["entity"]["name"] == "button"'
+    rattle context "$target" --max-bytes 4096 | python3 -c 'import json,sys; assert "Log 5 minutes" in str(json.load(sys.stdin)["context"])'
     printf '#![dialect(Rust)]\nfn main() { assert!(false); }\n' > test.rt
     reject rattle test
     grep -q 'panicked' log

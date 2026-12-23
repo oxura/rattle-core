@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Serialize one operation at a time. A successful reply is the only path
+//! from an optimistic proposal to the visible book. Never replay a write.
+use crate::{App, Entry, Ledger, Page, TYPES, TRANSFER};
+use ui::{Application, Reader, Reply, Text, Writer};
+use ui::database::{self, Cursor, Query};
+use ui::device::{self, Document};
+
+pub const PAGE: u32 = 16;
+const SESSION: u32 = 0x464f524d;
+const INVALID: &str = "Invalid or incomplete document. Nothing was imported.";
+const INTERRUPTED: &str = "Interrupted. Reload to check which changes reached storage.";
+const FAILED: &str = "Could not confirm storage. Reload before making another change.";
+
+pub enum Job {
+    Read, Post(Entry, Box<Ledger>), Budget(u32),
+    Pick, Next, Stage, Publish, Create, ExportPage, Write, Close, Abort,
+}
+use Job::*;
+
+impl App {
+    pub fn empty(&self) -> bool {
+        self.ledger.count == 0 && self.ledger.wallets.iter().all(|w| w.limits == [0; 4])
+    }
+    pub fn run(&mut self, job: Job) -> Reply {
+        self.token = self.token % 0xffffff + 1;
+        let device = matches!(job, Pick | Next | Create | Write | Close | Abort);
+        // A million-row exchange alternates over 30,000 callbacks. Keep the
+        // transfer screen stable and update progress every 4096 records.
+        let progress = match (&job, &self.stream) {
+            (Stage, Some(s)) => s.offset / 4096 != s.book.count / 4096,
+            (Write, Some(s)) => s.offset % 4096 == 0,
+            (Next | ExportPage | Close, _) => false,
+            _ => true,
+        };
+        let reply = if progress { Reply::RENDER } else { Reply::QUIET };
+        self.pending = Some(job);
+        if device { reply.device(self.token) } else { reply.database(self.token) }
+    }
+    // Restoring an editor must not expose an empty book before its read.
+    // The saved quote still pins that first read to the original revision.
+    fn base_revision(&self) -> u32 {
+        if self.revision == 0 { self.quote } else { self.revision }
+    }
+    pub fn encode(&self, id: u32, out: &mut Writer) {
+        if id != self.token { return; }
+        let Some(job) = &self.pending else { return; };
+        let mut q = Query { version: Self::VERSION, text_fields: 1, flagged: false,
+            buckets: TYPES.len() as u8, limit: PAGE as u8, revision: self.base_revision(), cursor: self.cursor,
+            bucket: self.category.checked_sub(1).map(|i| i as u8), search: self.search.as_str().trim(), filter: true };
+        match job {
+            Read if q.revision == 0 => q.open(out, |w| self.ledger.write(w)),
+            Read => q.read(out),
+            Post(e, book) => q.put_with_metadata(out, e.id, e.kind as u32, |w| e.write(w), |w| book.write(w)),
+            Budget(n) => {
+                let mut book = self.ledger;
+                book.wallets[self.currency].limits[self.kind] = *n;
+                q.metadata(out, |w| book.write(w));
+            }
+            Pick => Document::Open.write(out),
+            Next => Document::Next.write(out),
+            Create => Document::Create.write(out),
+            Close | Abort => Document::Close.write(out),
+            Write => Document::Write(self.stream.as_ref().unwrap().output.as_str()).write(out),
+            ExportPage => {
+                q.bucket = None;
+                q.search = "";
+                q.limit = 64;
+                q.cursor = Cursor::Newer(self.stream.as_ref().unwrap().offset);
+                q.read(out);
+            }
+            Stage => {
+                let stream = self.stream.as_ref().unwrap();
+                q.stage(out, stream.offset, stream.rows.len() as u32, |w| {
+                    for e in &stream.rows { w.record(e.id, e.kind as u32, |r| e.write(r)); }
+                });
+            }
+            Publish => {
+                let book = &self.stream.as_ref().unwrap().book;
+                q.publish(out, book.count, |w| book.write(w));
+            }
+        }
+    }
+    fn failed(&mut self, message: &'static str) -> Reply {
+        self.issue = Some(message);
+        if self.stream.take().is_some() { return self.run(Abort); }
+        Reply::RENDER
+    }
+    fn loaded(&mut self, job: Job, mut page: database::Page) -> Option<Reply> {
+        let exporting = matches!(job, ExportPage);
+        let mutate = !matches!(job, Read | ExportPage);
+        if page.buckets != TYPES.len() || self.base_revision() != 0 && page.revision != self.base_revision().checked_add(mutate as u32)? {
+            return None;
+        }
+        let mut matches = 0u32;
+        let mut count = 0u32;
+        for i in 0..page.buckets {
+            let group = page.summary(i)?;
+            count = count.checked_add(group.count)?;
+            if self.category == 0 || i + 1 == self.category { matches = matches.checked_add(group.matches)?; }
+        }
+        if count != page.last { return None; }
+        let expected = if exporting {
+            if count != self.ledger.count { return None; }
+            count.checked_sub(self.stream.as_ref()?.offset)?.min(64)
+        } else { matches.checked_sub(self.offset)?.min(PAGE) };
+        if page.count != expected as usize || expected == 0 && !exporting && self.offset != 0 { return None; }
+        let mut rows = Vec::with_capacity(page.count);
+        let ascending = exporting || matches!(self.cursor, Cursor::Newer(_));
+        let mut previous = 0;
+        for _ in 0..page.count {
+            let row = page.record(Entry::read)?;
+            if row.id > count || (!exporting && self.category != 0 && self.category != row.kind + 1)
+                || previous != 0 && (if ascending { row.id <= previous } else { row.id >= previous }) { return None; }
+            previous = row.id;
+            rows.push(row);
+        }
+        let revision = page.revision;
+        let mut metadata = page.metadata()?;
+        let book = Ledger::read(&mut metadata, count)?;
+        if !metadata.is_empty() { return None; }
+        if exporting {
+            self.stream.as_mut()?.export(&book, &rows)?;
+            return Some(self.run(Write));
+        }
+        if ascending { rows.reverse(); }
+        if matches!(job, Read) && self.edit_id != 0 {
+            let old = rows.iter().find(|e| e.id == self.edit_id)?;
+            if old.kind != self.kind || old.currency != self.currency { return None; }
+        }
+        self.revision = revision;
+        self.ledger = book;
+        self.total = matches;
+        self.cursor = Cursor::Through(rows.first().map_or(u32::MAX, |e| e.id));
+        self.rows = rows;
+        match job {
+            Post(_, _) => {
+                self.page = if self.edit_id != 0 { Page::Activity } else { Page::Home };
+                self.edit_id = 0;
+            }
+            Budget(_) => self.page = Page::Limits,
+            Stage => return Some(self.run(Next)),
+            Publish => {
+                self.stream = None;
+                self.notice = Some("Restored records and budgets");
+            }
+            _ => {}
+        }
+        Some(Reply::RENDER)
+    }
+    pub fn receive(&mut self, id: u32, input: &mut Reader) -> Reply {
+        if id != self.token || self.pending.is_none() {
+            database::page(input);
+            return Reply::QUIET;
+        }
+        let job = self.pending.take().unwrap();
+        match job {
+            Pick | Next => {
+                let Ok(chunk) = device::lines(input) else { return self.failed("Document cancelled or unreadable"); };
+                let stream = self.stream.as_mut().unwrap();
+                if stream.import(chunk).is_none() { return self.failed(INVALID); }
+                if chunk.is_empty() {
+                    self.latest();
+                    self.category = 0;
+                    self.search = Text::empty();
+                    self.query.value = Text::empty();
+                    return self.run(Publish);
+                }
+                if stream.rows.is_empty() { self.run(Next) } else { self.run(Stage) }
+            }
+            Create | Write | Close | Abort => {
+                let done = matches!(device::response(input), Ok(device::Response::Done));
+                if matches!(job, Abort) { return Reply::RENDER; }
+                if !done { return self.failed("Export cancelled or incomplete. Discard any partial file."); }
+                if matches!(job, Close) {
+                    self.stream = None;
+                    self.notice = Some("Export complete");
+                    return Reply::RENDER;
+                }
+                if matches!(job, Write) && self.stream.as_ref().unwrap().offset == self.ledger.count {
+                    return self.run(Close);
+                }
+                self.run(ExportPage)
+            }
+            _ => match database::page(input) {
+                Ok(page) => match self.loaded(job, page) { Some(reply) => reply, None => self.failed(FAILED) },
+                Err(database::Error::Conflict) => self.failed("Ledger changed. Reload instead of repeating the transaction."),
+                Err(_) => self.failed(FAILED),
+            }
+        }
+    }
+    // A database page is a cache, not a save file. A resume fetches its
+    // current rows using the original quote revision before allowing edits.
+    pub fn session(&self, out: &mut Writer) {
+        out.word(SESSION);
+        out.byte((self.issue.is_some() || self.pending.is_some()) as u8);
+        out.word(self.base_revision());
+        out.word(self.offset);
+        out.word(self.rows.first().map_or(u32::MAX, |e| e.id));
+        out.byte(self.currency as u8);
+        out.byte(self.selected as u8);
+        out.byte(self.category as u8);
+        out.text(self.query.value.as_str());
+        out.text(self.search.as_str());
+        out.byte(self.kind as u8);
+        out.byte(self.savings as u8);
+        out.word(self.edit_id);
+        out.text(self.amount.value.as_str());
+        out.text(self.date.value.as_str());
+        out.text(self.title.value.as_str());
+        out.byte(self.page as u8);
+    }
+    pub fn resume(input: &mut Reader) -> Option<Self> {
+        let mut app = Self::init();
+        if let Some((last, rows)) = input.records() {
+            if rows != 0 { return None; }
+            app.ledger = Ledger::read(input, last)?;
+            return Some(app);
+        }
+        if input.word()? != SESSION { return None; }
+        match input.byte()? { 0 => {}, 1 => app.issue = Some(INTERRUPTED), _ => return None }
+        app.quote = input.word()?;
+        app.offset = input.word()?;
+        app.cursor = Cursor::Through(input.word()?);
+        app.currency = input.byte()? as usize;
+        app.selected = input.byte()? as usize;
+        app.category = input.byte()? as usize;
+        app.query.value = Text::new(input.text()?)?;
+        app.search = Text::new(input.text()?)?;
+        app.kind = input.byte()? as usize;
+        app.savings = match input.byte()? { 0 => false, 1 => true, _ => return None };
+        app.edit_id = input.word()?;
+        app.amount.value = Text::new(input.text()?)?;
+        app.date.value = Text::new(input.text()?)?;
+        app.title.value = Text::new(input.text()?)?;
+        app.page = match input.byte()? {
+            0 => Page::Home, 1 => Page::Activity, 2 => Page::Record, 3 => Page::Limits,
+            4 => Page::Budget, 5 => Page::Documents, _ => return None,
+        };
+        if app.category > TYPES.len() || app.currency >= 3 || app.selected >= 7 || app.offset % PAGE != 0
+            || app.kind > TRANSFER || matches!(app.page, Page::Budget) && app.kind >= 4
+            || app.edit_id != 0 && !matches!(app.page, Page::Record) { return None; }
+        Some(app)
+    }
+}

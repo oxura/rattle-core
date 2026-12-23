@@ -490,11 +490,24 @@ On Android, add two tasks, mark one complete, hide completed tasks, type a draft
 
 ### Forma
 
-The [offline example](../examples/forma/) needs the full Android NDK, not a bank account. From `examples/forma`, run `../../rattle run android`. Tap an account to start a transfer, tap or swipe the chart to select a weekday, or open Activity to filter and edit purchases. Amounts are integer cents. Each purchase is limited to 1–65,535 cents. Opening balances already reflect the sample history. Names and categories repeat; the 30,000 editable amounts occupy 120 SQLite page records, not 30,000 SQL rows. Edits update Checking and the matching weekday. The seven bars are totals over the entire history, not the last seven days.
+From `examples/forma`, run `../../rattle test` and `../../rattle run android` (full NDK). The [offline ledger](../examples/forma/) starts empty. Its new application ID `org.oxura.forma.ledger` leaves the earlier synthetic demo and its data intact. No migration of generated purchases or conversion of their opening balances is implied.
+
+Select USD, EUR or JPY. Add income before spending or transferring. Enter a description, Gregorian date (`YYYYMMDD`) and a whole number of cents or yen. Checking and Savings are independent in each currency. No floating point, exchange rates or cross-currency totals. Tap a weekday for the all-time expense total. Budgets are advisory all-time limits per currency and category across both accounts, not monthly forecasts. Zero disables a limit. Activity lists all currencies by descending posting ID, 16 records at a time. Apply a literal description search or category filter. Open a row to correct its amount, account, description or date. Reverse a transfer with a separate transaction.
+
+`Query::put_with_metadata` commits the record, cash balances and aggregates under one SQLite revision. A conflict or unknown outcome requires a reload, not an automatic replay. Only the requested page is decoded. ID and category seeks use indexes. An explicit substring search computes matching totals with an ASCII-case-insensitive scan; do not expect constant-time text search.
+
+**Import & export** uses `documents = true` and the Android system picker. The export is plaintext, not encrypted or authenticated. Use a private destination. [Format](../examples/forma/exchange.rt): UTF-8, LF endings, tab-separated `Forma/1` header with 12 budget limits, then consecutive ID, date, currency, account, category or operation, minor units, description (1–64 bytes, no ASCII controls). The final row carries a count and a rolling checksum. Restore only to an empty ledger without budgets. The app rebuilds totals from records, checks balances, then publishes staged rows and metadata together. Interrupted staging remains private and invisible; starting a fresh restore replaces it. Discard partial exports. The import needs extra disk space for staging and the final SQLite transaction.
+
+```sh
+# Run from the repository root; requires QEMU, a C compiler, SQLite and zlib headers.
+python3 -B ports/android/tests/database.py --forma 100000 1000000
+```
+
+The ARM64 model runs under QEMU against the shared Android SQL implementation on host SQLite. The probe supplies document chunks instead of opening a picker. It checks every exported byte via a streaming checksum, balance changes, pagination, filtering, storage failures and interrupted transfers. It is not a phone benchmark.
 
 After [proof setup](verification.md), run `python3 examples/forma/verify.py` from the repository root. It checks the exact transfer module in a small executable with the default AnTT tactic and rejects six compiling mutations under unchanged contracts. The proof covers the pure debit, credit and revision rules, including rejection and conservation. It does not establish Android, storage, UI, compiler or whole-application correctness.
 
-For a side-by-side run, use JDK 17, the full SDK and a warm Gradle dependency cache. The benchmark builds separate application IDs in a new directory. It restricts both APKs to the same ABI, uses R8 for Compose and selects the direct backend for ARM64. Use `--abi x86_64` with the LLVM translator for an x86-64 emulator. Build time includes signing and all work after each build command starts, not key generation or source staging. SDK and Gradle caches are not cleared.
+For a side-by-side run, use the [frozen 30,000-purchase workload](../ports/android/bench/formaRattle/) that matches Compose, not the new ledger. Use JDK 17, the full SDK and a warm Gradle dependency cache. The benchmark builds separate application IDs in a new directory. It restricts both APKs to the same ABI, uses R8 for Compose and selects the direct backend for ARM64. Use `--abi x86_64` with the LLVM translator for an x86-64 emulator. Build time includes signing and all work after each build command starts, not key generation or source staging. SDK and Gradle caches are not cleared.
 
 ```sh
 gradle -p ports/android/bench :formaCompose:assembleRelease

@@ -4,6 +4,9 @@
 // Exercise the same migration, transaction and query code as Android using
 // a local SQLite connection. No emulator, JNI emulation or network needed.
 #include <assert.h>
+#include <stdlib.h>
+#include <time.h>
+
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -278,7 +281,49 @@ static void serve(struct sql *s) {
     }
 }
 
+static void forma(const char *path, uint32_t count) {
+    struct sql s = {0};
+    assert(count >= 64 && !(count % 2) && sqlite3_open(path, &s.db) == SQLITE_OK);
+    initialize(&s);
+    assert(fwrite(&count, 4, 1, stdout) && !fflush(stdout));
+    serve(&s);
+    assert(scalar(&s, "SELECT count(*) FROM records") == count + 3);
+    assert(scalar(&s, "SELECT sum(n) FROM totals") == count + 3);
+    assert(paged_load(&s, model) > HEADER && word(model + HEADER) == count + 3);
+    assert(word(model + HEADER + 4) == count / 2 - 15 && word(model + HEADER + 8) == 13);
+    uint32_t size = request(word(out + 1), READ_PAGE, 0, 0, "");
+    put(in + 4, 2);
+    in[8] = 1; in[9] = 0; in[11] = 16; in[21] = 0;
+    put(in + 16, 48); // Seek through the millionth row from the end.
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    for (int i = 0; i < 100; ++i) {
+        assert(transact(&s, size) > 0 && row(0) == 48 && row(15) == 18);
+        assert(s.steps < 1200);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    fprintf(stderr, "Deep seek: %.1f us/page (100 reads), %d VM steps, SQLite peak heap %lld bytes\n",
+        ((b.tv_sec-a.tv_sec)*1e9 + b.tv_nsec-a.tv_nsec)/100000.0, s.steps, (long long)sqlite3_memory_highwater(0));
+    // A rejected metadata update must roll back the corresponding row too.
+    in[23] = PUT_BOTH;
+    put(in + 24, 48);
+    put(in + size, 5);
+    text(in + size + 4, "x");
+    assert(exec(&s, "CREATE TRIGGER fail BEFORE UPDATE ON state BEGIN SELECT RAISE(ABORT,'full'); END"));
+    assert(transact(&s, size + 9) == -DB_STORAGE);
+    assert(scalar(&s, "SELECT length(payload) FROM records WHERE id=48") > 5);
+    assert(exec(&s, "UPDATE records SET payload=X'00' WHERE id=48"));
+    in[23] = READ_PAGE;
+    put(in + 24, 0);
+    assert(transact(&s, size) == -DB_STORAGE);
+    assert(sqlite3_close(s.db) == SQLITE_OK);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--forma")) {
+        forma(argv[2], strtoul(argv[3], NULL, 10));
+        return 0;
+    }
     bool seed = argc == 3 && !strcmp(argv[1], "--seed");
     bool pipes = argc == 2 && !strcmp(argv[1], "--pipe");
     assert(argc == 1 || seed || pipes);

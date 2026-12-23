@@ -56,7 +56,12 @@ Read `result.structuredContent` or parse the JSON in `result.content[0].text`. C
 ./lsp/dev.py --workspace examples/warehouse impact --params '{"target":"dispatch","depth":2}'
 ```
 
-**`search`** matches `query` against names and paths, ignoring ASCII case. Exact matches come first. Combine these filters:
+From a development kit, `rattle search --workspace examples/warehouse dispatch` works on a plain Rattle project as well as an Android app. The directory defaults to the current one. Use the same `--workspace` for `rattle context ID --max-bytes 4096` and `rattle inspect ID`. Use the full launcher for explicit Bazel targets.
+
+**`search`** matches `query` against names and paths, ignoring ASCII case. Exact matches come first, then substrings and finally all space-separated terms in any order in a qualified path. Each result includes the declaration name’s zero-based UTF-16 `range` as well as its byte offsets. Combine these filters:
+
+- `source`: exact, case-sensitive text in an indexed declaration, including the body, written contracts and contiguous `///` documentation. Returns the first `match` per containing declaration (UTF-8 bytes and UTF-16 range). A literal can be a comment or string, not a compiler-confirmed relationship. Enclosing declarations can overlap. Narrow to `kind` or `file` as needed. This is not a search of unindexed files.
+- `file`: exact workspace-relative input, including its extension. Rejects files outside the selected compilation plan.
 
 - `kind`: `function`, `method`, `struct`, `enum`, `variant`, `field`, `trait`, `module`, `constant`, `static`, `type`, `macro` or `ghost`.
 - `accepts` and `returns`: exact compiler display strings for any one parameter and the result of a function or method. Missing signatures are counted separately.

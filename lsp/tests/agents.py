@@ -176,6 +176,15 @@ def exercise(command, api, caller):
             call('context', target='update', max_bytes=511, error='max_bytes')
             call('diagnostics', file='missing.rt', error='not in')
             call('search', returns=True, error='expected string')
+            call('search', file='other.rt', error='file is not in')
+            call('search', source='', error='expected string')
+            contract, = call('search', query='next math', source='result ≡ x', file='math/src/lib.rt')['results']
+            assert contract['id'] == key and contract['match']['evidence'] == 'literal'
+            a, b = contract['match']['bytes']
+            assert LIB.encode()[a:b].decode() == 'result ≡ x' and contract['range']['start']['line'] == 2
+            clue, = call('search', source='next(0) is a comment', kind='function')['results']
+            assert clue['name'] == 'update' and 'via' not in clue
+            assert call('search', related=key, relation='calls', source='step(c.value)')['results'][0]['via']['relation'] == 'calls'
             call('search', limit=0, error='limit')
             page = call('search', query='next', kind='function', limit=1)
             tail = call('search', query='next', kind='function', offset=page['next_offset'])
@@ -219,7 +228,9 @@ def exercise(command, api, caller):
             caller.write_text(APP + 'mod extra;\n')
             assert call('diagnostics')['results'][0]['load_path'].endswith('extra.rt')
             child = caller.with_name('extra.rt')
-            child.write_text('pub fn fresh() -> bool { true }\n')
+            child.write_text('/// Rebuild the evidence table\npub fn fresh() -> bool { true }\n')
+            entry, = call('search', source='evidence table', file='app/src/extra.rt')['results']
+            assert entry['name'] == 'fresh' and entry['match']['range']['start']['line'] == 0
             assert call('search', query='fresh')['total'] == 1
             child.write_text('pub fn fresh() -> bool { true }\npub fn bad() { let a = ; }\n')
             assert call('diagnostics')['status'] == 'partial'

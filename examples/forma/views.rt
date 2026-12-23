@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{Action, Action::*, App, Page};
-use crate::ledger::{CATEGORIES, DAYS, MERCHANTS, money};
+use crate::ledger::{CURRENCIES, DAYS, INCOME, TRANSFER, TYPES, money};
 use ui::Screen;
 use ui::controls::{Button, Theme, Tile, solid};
 use ui::motion::{Animation, Easing, Motion, Transition};
@@ -12,7 +12,7 @@ fn palette(ui: &mut Screen<Action>) -> Theme {
         t.canvas = 0xff0e1924; t.surface = 0xff1a2b3b; t.track = 0xff324859;
         t.ink = 0xfff4f8ff; t.muted = 0xffb5c8d6; t.accent = 0xff7ae8c2; t.on_accent = 0xff092e29;
     } else {
-        t.canvas = 0xfff1f4f6; t.surface = 0xffffffff; t.track = 0xffd3e2e8;
+        t.canvas = 0xffedf2f5; t.surface = 0xfffcfeff; t.track = 0xffd3e2e8;
         t.ink = 0xff102638; t.muted = 0xff4c6476; t.accent = 0xff006a58; t.on_accent = 0xffffffff;
     }
     t.radius = 18;
@@ -29,15 +29,14 @@ fn back(ui: &mut Screen<Action>, t: Theme, title: &str) {
     ui.scene_action(1, Back, true, ui.scaled(52), &Row(6, &row));
 }
 
-fn amount(ui: &mut Screen<Action>, key: u32, title: &str, value: u32, primary: bool) {
+fn amount(ui: &mut Screen<Action>, key: u32, title: &str, value: &str, primary: bool) {
     let face = if primary { Material { from: 0xff142c41, to: 0xff204964, radius: 22, shadow: 0 } }
         else { solid(0xffc0f5dd, 22) };
     let fg = if primary { 0xffffffff } else { 0xff103c38 };
     let hint = if primary { 0xffb2dfeb } else { 0xff2e6254 };
-    let label = money(value);
-    let balance = ui.adaptive_font(25, 36, Weight::Bold);
+    let balance = ui.adaptive_font(20, if value.len() > 13 { 23 } else { 32 }, Weight::Bold);
     let cells = [Cell(ui.scaled(25), Text(Style::Body, Start, hint, title)),
-        Cell(0, Styled(balance, Start, fg, label.as_str()))];
+        Cell(0, Styled(balance, Start, fg, value))];
     let height = ui.scaled(76) + 34;
     let w = ui.width();
     let target = pose(w, height, 0, 255);
@@ -47,28 +46,26 @@ fn amount(ui: &mut Screen<Action>, key: u32, title: &str, value: u32, primary: b
 
 impl App {
     fn chart(&self, ui: &mut Screen<Action>, t: Theme) {
-        let top = self.days.iter().copied().max().unwrap().max(1);
+        let days = &self.ledger.wallets[self.currency].days;
+        let top = days.iter().copied().max().unwrap().max(1);
         let fill = Space;
         let bar = |i: usize| {
-            let h = (self.days[i] as u64 * 84 / top as u64).max(3) as u16;
-            let tint = if i == self.selected { t.accent } else { t.track };
-            Layer(8 + 40 * i as u16, 86 - h, 24, h, Surface(solid(tint, 7), &fill))
+            let scaled = if top <= u64::MAX / 84 { days[i] * 84 / top } else { days[i] / (top / 84 + 1) };
+            let h = if days[i] == 0 { 0 } else { scaled.max(3) as u16 };
+            let tint = if h == 0 { t.track } else if i == self.selected { t.accent } else { t.muted };
+            Layer(8 + 40 * i as u16, 86 - h.max(1), 24, h.max(1), Surface(solid(tint, 7), &fill))
         };
         let bars = [bar(0), bar(1), bar(2), bar(3), bar(4), bar(5), bar(6)];
         let day = |i| Cell(0, Text(Style::Note, Center, if self.selected == i { t.accent } else { t.muted }, DAYS[i]));
         let labels = [day(0), day(1), day(2), day(3), day(4), day(5), day(6)];
-        let selected = money(self.days[self.selected]);
-        let heading = [Cell(0, Text(Style::Action, Start, t.ink, if self.ready { DAYS[self.selected] } else { "Spending" })),
-            Cell(ui.scaled(165), Text(Style::Action, End, t.accent, if self.ready { selected.as_str() } else { "Calculating" }))];
+        let selected = money(self.currency, days[self.selected]);
+        let heading = [Cell(ui.scaled(44), Text(Style::Action, Start, t.ink, DAYS[self.selected])),
+            Cell(0, Text(Style::Action, End, t.accent, selected.as_str()))];
         let items = [Cell(ui.scaled(27), Row(4, &heading)), Cell(90, Canvas(280, 90, &bars)),
             Cell(ui.scaled(24), Row(0, &labels))];
         ui.scene_action(5, Chart, false, ui.scaled(51) + 126,
             &Inset(0, 4, &Surface(solid(t.surface, 20), &Inset(12, 12, &Column(2, &items)))));
-        let height = ui.scaled(32);
-        let w = ui.width();
-        let indicator = Text(Style::Note, Start, t.muted, "All expenses by weekday");
-        ui.enter_panel(6, height, pose(w, height, 10, 0), pose(w, height, 0, 255),
-            Animation::tween(210, Easing::EaseOut).stagger(2, 40), &indicator);
+        ui.panel(6, ui.scaled(32), &Text(Style::Note, Start, t.muted, "Spending by weekday · all time"));
     }
     pub fn dashboard(&self, ui: &mut Screen<Action>) {
         let t = palette(ui);
@@ -77,91 +74,147 @@ impl App {
         let brand = [Cell(0, Styled(ui.adaptive_font(28, 38, Weight::Bold), Start, t.ink, "Forma")),
             Cell(ui.scaled(98), Text(Style::Body, End, t.muted, "Overview"))];
         ui.scroll_header(10, ui.scaled(64), ui.scaled(48), 30, &Surface(solid(t.canvas, 0), &Row(4, &brand)));
-        amount(ui, 2, "Checking", self.ledger.account.source, true);
-        amount(ui, 3, "Savings", self.ledger.account.target, false);
-        let activity = Text(Style::Action, Center, t.on_accent, "Activity");
-        let transfer = Text(Style::Action, Center, t.accent, "Transfer");
-        let a = Inset(4, 13, &activity);
-        let b = Inset(4, 13, &transfer);
-        ui.grid(116, 8, &[
-            Tile { key: 4, message: History, content: Surface(solid(t.accent, 16), &a) },
-            Tile { key: 7, message: Send(false), content: Surface(solid(t.surface, 16), &b) },
+        ui.tabs(40, t, self.currency, &[(Currency(0), "USD"), (Currency(1), "EUR"), (Currency(2), "JPY")]);
+        let w = &self.ledger.wallets[self.currency];
+        amount(ui, 2, "Checking", money(self.currency, w.balances[0] as u64).as_str(), true);
+        amount(ui, 3, "Savings", money(self.currency, w.balances[1] as u64).as_str(), false);
+        let a = Text(Style::Action, Center, t.on_accent, "Income");
+        let b = Text(Style::Action, Center, t.on_accent, "Expense");
+        let c = Text(Style::Action, Center, t.accent, "Activity");
+        let d = Text(Style::Action, Center, t.accent, "Transfer");
+        ui.grid(130, 8, &[
+            Tile { key: 8, message: Add(INCOME), content: Surface(solid(t.accent, 16), &a) },
+            Tile { key: 9, message: Add(0), content: Surface(solid(t.accent, 16), &b) },
+            Tile { key: 4, message: History, content: Surface(solid(t.surface, 16), &c) },
+            Tile { key: 7, message: Send(false), content: Surface(solid(t.surface, 16), &d) },
         ]);
+        ui.action_row(11, Budgets, t, "Budgets", "Spending by category");
         self.chart(ui, t);
-        ui.action_button(8, Refresh, t, Button::Secondary, if !self.pending.running() { "Recalculate" } else { "Calculating" });
+        ui.action_row(12, Files, t, "Import & export", "All accounts and currencies");
+    }
+    fn categories(&self, ui: &mut Screen<Action>, t: Theme, history: bool) {
+        let mut tiles = Vec::new();
+        let active = if history { self.category } else { self.kind };
+        for i in 0..(if history { 7 } else { 4 }) {
+            let name = if !history { TYPES[i] } else if i == 0 { "All" } else { TYPES[i - 1] };
+            let color = if i == active { t.accent } else { t.muted };
+            tiles.push(Tile { key: 20 + i as u32, message: Category(i),
+                content: Text(if i == active { Style::Action } else { Style::Body }, Center, color, name) });
+        }
+        ui.grid(88, 8, &tiles);
     }
     fn history(&self, ui: &mut Screen<Action>, t: Theme) {
         ui.themed_page(2, t);
         ui.transition(Transition::SlideLeft, Animation::tween(230, Easing::EaseOut));
         back(ui, t, "Overview");
-        let label = ui::Text::<32>::number("", self.matches.len() as u32, " purchases").unwrap();
-        let line = [Cell(0, Text(Style::Title, Start, t.ink, "Activity")),
-            Cell(ui.scaled(148), Text(Style::Note, End, t.muted, label.as_str()))];
-        let h = ui.scaled(48);
-        let w = ui.width();
-        ui.enter_panel(12, h, pose(w, h, 12, 0), pose(w, h, 0, 255), Animation::tween(180, Easing::EaseOut), &Row(2, &line));
-        let hint = if self.query.value.as_str().is_empty() { "Search merchants" } else { self.query.value.as_str() };
-        let editor = [Cell(0, Text(Style::Body, Start, t.ink, hint)), Cell(22, Icon(Symbol::Tune, t.accent))];
-        ui.scene_editor(13, Search, "Search merchants", &self.query.value, true, ui.scaled(28) + 30,
-            &Inset(0, 4, &Surface(solid(t.surface, 14), &Inset(14, 0, &Row(4, &editor)))));
-        let chip = |i, title| Tile { key: 20 + i as u32, message: Category(i),
-            content: Text(Style::Note, Center, if i == self.category { t.accent } else { t.muted }, title) };
-        if ui.width() >= ui.scaled(320) {
-            ui.tabs(20, t, self.category, &[(Category(0), "All"), (Category(1), "Food"),
-                (Category(2), "Transit"), (Category(3), "Home"), (Category(4), "Leisure")]);
-        } else {
-            ui.grid(84, 6, &[chip(0, "All"), chip(1, "Food"), chip(2, "Transit"), chip(3, "Home"), chip(4, "Leisure")]);
+        let label = format!("{} records · all currencies", self.total);
+        ui.section(33, t, "Activity", label.as_str(), 2);
+        ui.form_field(13, Search, t, "Description contains", &self.query);
+        ui.action_button(14, ApplySearch, t, Button::Secondary, "Apply search");
+        self.categories(ui, t, true);
+        if self.rows.is_empty() { ui.section(15, t, "No records", "Try another category or clear the search.", 2); return; }
+        if self.offset != 0 {
+            ui.action_button(16, Latest, t, Button::Secondary, "Newest");
+            ui.action_button(17, Newer, t, Button::Secondary, "Newer records");
         }
-        if self.matches.len() == 0 { ui.section(14, t, "No purchases", "Try another merchant or category.", 2); }
-        else { ui.virtual_list(self.matches.len(), ui.scaled(52) + 20); }
+        for (i, e) in self.rows.iter().enumerate() {
+            let value = money(e.currency, e.amount as u64);
+            let detail = format!("{} · {} · #{}", TYPES[e.kind], e.date, e.id);
+            let title = Text(Style::Action, Start, t.ink, e.title.as_str());
+            let price = Text(Style::Action, End, t.accent, value.as_str());
+            let stacked = ui.width() < ui.scaled(300) || value.len() > 13;
+            let cells = [Cell(0, title), Cell(if stacked { 0 } else { ui.scaled(134) }, price)];
+            let top = if stacked { Column(1, &cells) } else { Row(4, &cells) };
+            let h = ui.scaled(if stacked { 54 } else { 27 });
+            let lines = [Cell(h, top), Cell(0, Text(Style::Note, Start, t.muted, detail.as_str()))];
+            ui.card(100 + i as u32, Select(i), t, h + ui.scaled(26) + 16, &Column(2, &lines));
+        }
+        if self.offset + (self.rows.len() as u32) < self.total {
+            ui.action_button(18, Older, t, Button::Primary, "Older records");
+        }
     }
-    pub fn purchase(&self, i: usize, t: Theme, draw: impl FnOnce(&Element)) {
-        let value = money(self.ledger.cents(i));
-        let mut detail = ui::Text::<36>::number("#", i as u32 + 1, "  /  ").unwrap();
-        detail.push(CATEGORIES[i % 4]);
-        let text = [Cell(0, Text(Style::Action, Start, t.ink, MERCHANTS[i % 8])),
-            Cell(0, Text(Style::Note, Start, t.muted, detail.as_str()))];
-        let row = [Cell(0, Column(0, &text)), Cell(98, Text(Style::Action, End, t.ink, value.as_str()))];
-        draw(&Inset(0, 3, &Surface(solid(t.surface, 15), &Inset(15, 7, &Row(6, &row)))));
+    fn editor(&self, ui: &mut Screen<Action>, t: Theme) {
+        ui.themed_page(3, t);
+        ui.transition(Transition::WipeUp, Animation::tween(240, Easing::EaseOut));
+        back(ui, t, if self.edit_id == 0 { "Overview" } else { "Activity" });
+        let from = if self.savings { "Savings" } else { "Checking" };
+        let account = if self.kind != TRANSFER { from } else if self.savings { "Savings to Checking" } else { "Checking to Savings" };
+        let title = if self.edit_id != 0 { format!("{} #{}", TYPES[self.kind], self.edit_id) }
+            else if self.kind < INCOME { String::from("New expense") } else { String::from(TYPES[self.kind]) };
+        ui.section(33, t, title.as_str(), account, 2);
+        if self.kind == TRANSFER && self.edit_id != 0 {
+            let value = self.rows.iter().find(|r| r.id == self.edit_id).unwrap();
+            let detail = format!("{} · {}", value.date, value.title.as_str());
+            ui.section(34, t, money(self.currency, value.amount as u64).as_str(), detail.as_str(), 4);
+            ui.section(35, t, "Posted transfer", "To reverse it, transfer the same amount back.", 3);
+            return;
+        }
+        ui.action_button(32, Swap, t, Button::Secondary, "Switch accounts");
+        if self.edit_id == 0 && self.kind < INCOME { self.categories(ui, t, false); }
+        ui.form_field(34, Name, t, "Description", &self.title);
+        ui.number_field(35, Date, t, "Date · YYYYMMDD", &self.date);
+        self.amount_field(ui, t);
+        let label = if self.edit_id != 0 { "Save changes" } else if self.kind == TRANSFER { "Confirm transfer" }
+            else if self.kind == INCOME { "Add income" } else { "Add expense" };
+        ui.action_button(31, Confirm, t, Button::Primary, label);
+    }
+    fn amount_field(&self, ui: &mut Screen<Action>, t: Theme) {
+        let label = ["Amount · USD cents", "Amount · EUR cents", "Amount · JPY yen"][self.currency];
+        ui.number_field(30, Amount, t, label, &self.amount);
     }
     pub fn render(&self, ui: &mut Screen<Action>) {
-        if matches!(self.page, Page::Home) && !self.unsaved { return self.dashboard(ui); }
         let t = palette(ui);
-        if self.unsaved {
-            ui.themed_page(5, t);
-            ui.section(1, t, "Not saved", "Storage failed. Your changes are still in memory. Retry before leaving.", 4);
-            ui.action_button(2, Retry, t, Button::Primary, "Retry saving");
+        if let Some(reason) = self.issue {
+            ui.themed_page(7, t);
+            ui.section(10, t, "Check the ledger", reason, 5);
+            if self.pending.is_none() { ui.action_button(2, Retry, t, Button::Primary, "Reload"); }
+            return;
+        }
+        if self.pending.is_some() || self.revision == 0 {
+            ui.themed_page(8, t);
+            let text = if let Some(stream) = &self.stream {
+                format!("Processing {} records", stream.book.count.max(stream.offset))
+            } else { String::from("Opening ledger…") };
+            ui.section(10, t, "Forma", text.as_str(), 2);
             return;
         }
         match self.page {
-            Page::Home => return self.dashboard(ui),
-            Page::Activity => return self.history(ui, t),
-            Page::Transfer(reverse) => {
-                ui.themed_page(3, t);
-                ui.transition(Transition::WipeUp, Animation::tween(240, Easing::EaseOut));
-                back(ui, t, "Overview");
-                let from = if reverse { "Savings" } else { "Checking" };
-                let to = if reverse { "To Checking" } else { "To Savings" };
-                let balance = if reverse { self.ledger.account.target } else { self.ledger.account.source };
-                let value = money(balance);
-                let lines = [Cell(0, Text(Style::Body, Start, t.muted, from)),
-                    Cell(0, Text(Style::Action, Start, t.ink, value.as_str()))];
-                let hero = [Cell(0, Column(0, &lines)), Cell(0, Text(Style::Action, End, t.accent, to))];
-                let h = ui.scaled(84);
-                ui.shared_panel(if reverse { 3 } else { 2 }, h, pose(ui.width(), h, 0, 255), Animation::spring(440, 40),
-                    &Surface(solid(t.surface, 18), &Inset(16, 14, &Row(4, &hero))));
-                ui.action_button(32, Swap, t, Button::Secondary, "Swap accounts");
-            }
-            Page::Purchase(i) => {
+            Page::Home => self.dashboard(ui), Page::Activity => self.history(ui, t),
+            Page::Record => self.editor(ui, t),
+            Page::Limits => {
                 ui.themed_page(4, t);
-                ui.transition(Transition::SlideLeft, Animation::tween(200, Easing::EaseOut));
-                back(ui, t, "Activity");
-                let label = ui::Text::<32>::number("Purchase #", i as u32 + 1, "").unwrap();
-                ui.section(33, t, MERCHANTS[i % 8], label.as_str(), 1);
+                back(ui, t, "Overview");
+                let title = format!("{} budgets", CURRENCIES[self.currency]);
+                ui.section(10, t, title.as_str(), "All-time limits across both accounts. Transfers do not count.", 3);
+                let w = &self.ledger.wallets[self.currency];
+                for i in 0..4 {
+                    let limit = w.limits[i];
+                    let spent = w.spent[i];
+                    let value = money(self.currency, spent);
+                    let detail = if limit == 0 { format!("Spent {value} · no limit") }
+                        else if spent > limit as u64 { format!("Over by {}", money(self.currency, spent - limit as u64)) }
+                        else { format!("Left: {}", money(self.currency, limit as u64 - spent)) };
+                    ui.action_row(60 + i as u32, Limit(i), t, TYPES[i], detail.as_str());
+                    if limit != 0 { ui.goal_meter(70 + i as u32, t, "Spent", value.as_str(), spent.min(limit as u64) as u32, limit); }
+                }
+            }
+            Page::Budget => {
+                ui.themed_page(5, t);
+                back(ui, t, "Budgets");
+                ui.section(10, t, TYPES[self.kind], "Set a spending limit. Enter 0 to remove it.", 3);
+                self.amount_field(ui, t);
+                ui.action_button(31, Confirm, t, Button::Primary, "Save budget");
+            }
+            Page::Documents => {
+                ui.themed_page(6, t);
+                back(ui, t, "Overview");
+                let title = format!("{} records", self.ledger.count);
+                ui.section(10, t, title.as_str(), "Export all records and budgets as unencrypted text. Choose a private location.", 5);
+                ui.action_button(50, Export, t, Button::Primary, "Export file");
+                if self.empty() { ui.action_button(51, Import, t, Button::Secondary, "Restore file"); }
+                else { ui.section(11, t, "Restore", "Only available in an empty ledger with no budgets.", 3); }
+                if let Some(note) = self.notice { ui.section(12, t, note, "", 1); }
             }
         }
-        ui.number_field(30, Amount, t, "Amount in cents", &self.draft);
-        let button = if matches!(self.page, Page::Purchase(_)) { "Save purchase" } else { "Confirm transfer" };
-        ui.action_button(31, Confirm, t, Button::Primary, button);
     }
 }

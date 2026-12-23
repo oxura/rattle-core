@@ -23,6 +23,7 @@ const RELEASE: u64 = 21;
 const CANCEL: u64 = 22;
 const GLIDE: u64 = 23;
 const PREVIEW: u64 = 30;
+const REFLOW: u64 = 31;
 const PAGE: u64 = 0xffff_ffff_0000_0000;
 
 // Prefix of struct host in activity.h. The C owner allocates engine storage
@@ -74,7 +75,7 @@ struct Runtime {
     display: Display,
     nodes: Vec<u8>, access_stamp: Option<(u64, i32, i32, u32, i32, bool)>,
     page: Page, modal: Option<Page>,
-    viewport: u32, initial: i64, persistent: bool, active: bool,
+    viewport: u32, locale: u32, initial: i64, persistent: bool, active: bool,
     handle: Option<i32>, pull: i32, stop: i32, entering: Option<Travel>,
     list_position: Option<(u32, i32)>,
     leaving: Option<(Page, Travel)>,
@@ -87,7 +88,7 @@ struct Runtime {
 
 impl Runtime {
     fn new() -> Self {
-        Self { display: Display::new(), page: Page::new(), modal: None, viewport: 0, initial: 0,
+        Self { display: Display::new(), page: Page::new(), modal: None, viewport: 0, locale: 0, initial: 0,
             nodes: Vec::new(), access_stamp: None,
             handle: None, pull: 0, stop: 0, entering: None, leaving: None,
             list_position: None,
@@ -315,22 +316,20 @@ impl Runtime {
         if h.width <= 0 || h.height <= 0 { return Some(()); }
         let dp = (((h.width - 2*h.gutter()) as u32 * 160 + h.dpi/2) / h.dpi).max(1);
         let viewport = dp | (h.font << 16) | (h.rtl << 30) | (h.dark << 31);
-        if self.viewport != viewport {
+        if self.viewport != viewport || self.locale != h.locale {
             self.cancel(h)?;
-            let n = if self.viewport == 0 {
-                // The initial snapshot stays in model scratch until OPEN.
-                self.initial as u32
-            } else {
-                let n = h.model(4, 0, 0) as u32;
-                if n == 0 { return None; }
-                n
-            };
-            self.apply(h, h.model((h.locale as u64) << 32, viewport, n), true)?;
+            let locale = (h.locale as u64) << 32;
             if self.viewport == 0 {
+                // The initial snapshot stays in model scratch until OPEN.
+                self.apply(h, h.model(locale, viewport, self.initial as u32), true)?;
                 self.page.scroll = (self.initial >> 32) as i32;
                 self.storage(h, true)?;
+            } else {
+                self.display.interrupt();
+                self.apply(h, h.model(locale | REFLOW, viewport, 0), false)?;
             }
             self.viewport = viewport;
+            self.locale = h.locale;
         }
         self.page.scroll = self.page.scroll.min(self.page.limit(h));
         if let Some(ref mut modal) = self.modal {

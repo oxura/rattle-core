@@ -46,5 +46,7 @@ static int exercise(void) {
     frame = (uint32_t)rattle_entry(session, ar | 24, PHONE | (1u << 30), saved);
     CHECK(frame && memmem(session, frame, "سجل القراءة", sizeof "سجل القراءة" - 1));
     CHECK(memmem(session, frame, "أضف 5 دقائق", sizeof "أضف 5 دقائق" - 1));
+    frame = (uint32_t)rattle_entry(session, ru | 31, PHONE, 0);
+    CHECK(frame && memmem(session, frame, "5 минут", sizeof "5 минут" - 1));
     return 0;
 }

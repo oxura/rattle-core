@@ -1,130 +1,186 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Offline demo ledger. IDs are one-based; the first expense is the most recent.
-//! The two opening balances already include the synthetic purchase history.
+//! The only durable values are integer minor units. Each currency has its
+//! own two accounts, expense envelopes and weekday histogram. No implicit FX.
 use ui::{Reader, Text, Writer};
 use crate::transfer::{Accounts, transfer};
 
-pub const COUNT: usize = 30000;
-pub const HALF: usize = COUNT / 2;
-const PAGE: usize = 250;
-const CHECKING: u32 = 245000;
-const SAVINGS: u32 = 870000;
-pub const CATEGORIES: [&str; 4] = ["Food", "Transit", "Home", "Leisure"];
-pub const MERCHANTS: [&str; 8] = ["Market", "Metro", "Studio", "Cinema", "Bakery", "Taxi", "Garden", "Concert"];
+pub const CURRENCIES: [&str; 3] = ["USD", "EUR", "JPY"];
+pub const TYPES: [&str; 6] = ["Food", "Transit", "Home", "Leisure", "Income", "Transfer"];
+pub const INCOME: usize = 4;
+pub const TRANSFER: usize = 5;
 pub const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
-pub fn money(n: u32) -> Text<24> {
-    let mut label = Text::number("$", n / 100, if n % 100 < 10 { ".0" } else { "." }).unwrap();
-    label.push(Text::<2>::number("", n % 100, "").unwrap().as_str());
-    label
+pub fn money(currency: usize, n: u64) -> String {
+    let code = CURRENCIES[currency];
+    if currency == 2 { return format!("{code} {n}"); }
+    let pad = if n % 100 < 10 { "0" } else { "" };
+    format!("{code} {}.{pad}{}", n / 100, n % 100)
 }
 
-fn seed(index: usize) -> u16 {
-    let ceiling = [6500, 9200, 7000, 8300, 10500, 15900, 12300];
-    (100 + ((index + 1) * 7919) % ceiling[index % 7]) as u16
+// Gregorian, Monday = 0. Only called for validated dates.
+fn weekday(date: u32) -> usize {
+    let m = date / 100 % 100;
+    let y = date / 10000 - (m < 3) as u32;
+    let bias = [0u32,3,2,5,0,3,5,1,4,6,2,4];
+    ((y + y / 4 - y / 100 + y / 400 + bias[m as usize - 1] + date % 100 + 6) % 7) as usize
 }
 
-pub struct Ledger {
-    pub account: Accounts,
-    expenses: Vec<u16>,
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub id: u32,
+    pub date: u32,
+    pub title: Text<64>,
+    pub currency: usize,
+    pub kind: usize,
+    pub savings: bool,
+    pub amount: u32,
 }
 
-// Expense order and merchant/category repeat every eight IDs. This is an
-// index into the actual amounts, never a second copy of the history.
-pub struct Filter { slots: [usize; 8], width: usize }
-impl Filter {
-    pub fn new(category: usize, search: &str) -> Self {
-        let mut found = Self { slots: [0; 8], width: 0 };
-        let q = search.trim().as_bytes();
-        for i in 0..8 {
-            if category != 0 && i % 4 + 1 != category { continue; }
-            if q.is_empty() || MERCHANTS[i].as_bytes().windows(q.len()).any(|s| s.eq_ignore_ascii_case(q)) {
-                found.slots[found.width] = i;
-                found.width += 1;
+impl Entry {
+    pub fn valid(&self) -> bool {
+        let name = self.title.as_str();
+        self.currency < CURRENCIES.len() && self.kind < TYPES.len() && self.amount > 0
+            && self.date >= 10000101 && ui::widgets::valid_date(self.date)
+            && !name.trim().is_empty() && !name.as_bytes().iter().any(|&c| c < 32 || c == 127)
+    }
+    pub fn write(&self, out: &mut Writer) {
+        out.text(self.title.as_str());
+        out.word(self.date);
+        out.byte(self.currency as u8);
+        out.byte(self.savings as u8);
+        out.word(self.amount);
+    }
+    pub fn read(id: u32, bucket: u32, row: &mut Reader) -> Option<Self> {
+        let entry = Self { id, kind: bucket as usize, title: Text::new(row.text()?)?, date: row.word()?,
+            currency: row.byte()? as usize, savings: match row.byte()? { 0 => false, 1 => true, _ => return None },
+            amount: row.word()? };
+        if !entry.valid() { return None; }
+        Some(entry)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Wallet {
+    pub balances: [i64; 2],
+    pub income: u64,
+    pub spent: [u64; 4],
+    pub limits: [u32; 4],
+    pub days: [u64; 7],
+}
+
+impl Wallet {
+    /// Both projections must agree with the two cash accounts, even after an edit.
+    fn balanced(&self) -> bool {
+        if self.balances.iter().any(|&x| x < 0 || x > u32::MAX as i64) { return false; }
+        let funds = (self.balances[0] + self.balances[1]) as u64;
+        let Some(cost) = self.income.checked_sub(funds) else { return false; };
+        let mut by_day = cost;
+        let mut by_type = cost;
+        for &n in &self.days {
+            let Some(d) = by_day.checked_sub(n) else { return false; };
+            by_day = d;
+        }
+        for &n in &self.spent {
+            let Some(d) = by_type.checked_sub(n) else { return false; };
+            by_type = d;
+        }
+        by_day == 0 && by_type == 0
+    }
+
+    // During a restore an edited historical income may arrive after a debit.
+    // Signed intermediate balances are private until the entire book balances.
+    fn accumulate(&mut self, e: Entry, undo: bool) -> Option<()> {
+        let side = e.savings as usize;
+        let amount = e.amount as u64;
+        let adjust = |n: u64| if undo { n.checked_sub(amount) } else { n.checked_add(amount) };
+        let delta = if undo { -(e.amount as i64) } else { e.amount as i64 };
+        if e.kind == INCOME {
+            self.income = adjust(self.income)?;
+            self.balances[side] = self.balances[side].checked_add(delta)?;
+        } else {
+            self.balances[side] = self.balances[side].checked_sub(delta)?;
+            if e.kind == TRANSFER {
+                self.balances[1 - side] = self.balances[1 - side].checked_add(delta)?;
+            } else {
+                let d = weekday(e.date);
+                self.days[d] = adjust(self.days[d])?;
+                self.spent[e.kind] = adjust(self.spent[e.kind])?;
             }
         }
-        found
+        Some(())
     }
-    pub fn len(&self) -> usize { COUNT / 8 * self.width }
-    pub fn index(&self, slot: usize) -> Option<usize> {
-        if slot >= self.len() { return None; }
-        Some(slot / self.width * 8 + self.slots[slot % self.width])
-    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Ledger { pub wallets: [Wallet; 3], pub count: u32 }
+
+fn wide(out: &mut Writer, n: u64) { out.word(n as u32); out.word((n >> 32) as u32); }
+fn read_wide(input: &mut Reader) -> Option<u64> {
+    Some(input.word()? as u64 | ((input.word()? as u64) << 32))
 }
 
 impl Ledger {
     pub fn new() -> Self {
-        let mut expenses = Vec::with_capacity(COUNT);
-        for i in 0..COUNT { expenses.push(seed(i)); }
-        Self { account: Accounts { source: CHECKING, target: SAVINGS, revision: 0 }, expenses }
+        Self { wallets: [Wallet { balances: [0; 2], income: 0, spent: [0; 4], limits: [0; 4], days: [0; 7] }; 3], count: 0 }
     }
-    pub fn cents(&self, i: usize) -> u32 { self.expenses[i] as u32 }
-    pub fn send(&mut self, reverse: bool, revision: u32, cents: u32) -> bool {
-        let mut a = self.account;
-        if reverse { core::mem::swap(&mut a.source, &mut a.target); }
-        let mut next = transfer(a, revision, cents);
-        if next.revision == a.revision { return false; }
-        if reverse { core::mem::swap(&mut next.source, &mut next.target); }
-        self.account = next;
-        true
+    pub fn balanced(&self) -> bool {
+        self.wallets.iter().all(|w| w.balanced() && w.income <= self.count as u64 * u32::MAX as u64)
     }
-    pub fn edit(&mut self, i: usize, cents: u16) -> bool {
-        let credit = self.account.source as u64 + self.cents(i) as u64;
-        if cents == 0 || credit < cents as u64 || credit - cents as u64 > u32::MAX as u64
-            || self.account.revision == u32::MAX { return false; }
-        self.account.source = (credit - cents as u64) as u32;
-        self.account.revision += 1;
-        self.expenses[i] = cents;
-        true
+    pub fn replay(&mut self, e: Entry) -> Option<()> {
+        if !e.valid() || e.id != self.count.checked_add(1)? { return None; }
+        self.wallets[e.currency].accumulate(e, false)?;
+        self.count = e.id;
+        Some(())
     }
-    // Same wire format as two amounts per little-endian word. SQLite
-    // compares pages, so editing one purchase rewrites only that row and tail.
-    pub fn write(&self, out: &mut Writer) {
-        out.records((COUNT / PAGE) as u32, COUNT / PAGE);
-        for (page, amounts) in self.expenses.chunks_exact(PAGE).enumerate() {
-            out.record(page as u32 + 1, 0, |row| row.u16s(amounts));
-        }
-        out.word(self.account.source);
-        out.word(self.account.target);
-        out.word(self.account.revision);
-    }
-    pub fn read(input: &mut Reader) -> Option<Self> {
-        if input.records()? != ((COUNT / PAGE) as u32, COUNT / PAGE) { return None; }
-        let mut expenses = Vec::with_capacity(COUNT);
-        expenses.resize(COUNT, 0u16);
-        for (page, amounts) in expenses.chunks_exact_mut(PAGE).enumerate() {
-            input.record(|id, bucket, row| {
-                if id != page as u32 + 1 || bucket != 0 { return None; }
-                row.u16s(amounts)
-            })?;
-        }
-        let mut expected = CHECKING as u64 + SAVINGS as u64;
-        let mut spent = 0u64;
-        for (i, &amount) in expenses.iter().enumerate() {
-            if amount == 0 { return None; }
-            expected += seed(i) as u64;
-            spent += amount as u64;
-        }
-        let account = Accounts { source: input.word()?, target: input.word()?, revision: input.word()? };
-        if expected != spent + account.source as u64 + account.target as u64 { return None; }
-        Some(Self { account, expenses })
-    }
-    pub fn request(&self, half: usize, out: &mut Writer) {
-        let at = half * HALF;
-        out.u16s(&self.expenses[at..at + HALF]);
-    }
-}
 
-// Each lane owns a bounded snapshot. Fold the exact edited amounts, not the
-// generator, and rotate the second half back onto the same weekday calendar.
-pub fn summarize(half: usize, input: &mut Reader, out: &mut Writer) {
-    let mut totals = [0u32; 7];
-    let start = half * HALF;
-    for pair in 0..HALF / 2 {
-        let word = input.word().unwrap();
-        let i = start + 2 * pair;
-        totals[i % 7] += word & 65535;
-        totals[(i + 1) % 7] += word >> 16;
+    /// Prepare a replacement without touching the visible balance. Transfers
+    /// are immutable: a correction is an explicit transfer in the other direction.
+    pub fn post(&self, old: Option<Entry>, entry: Entry, revision: u32, expected: u32) -> Option<Self> {
+        if !entry.valid() || revision == 0 || revision != expected || revision == u32::MAX { return None; }
+        let mut next = *self;
+        if let Some(previous) = old {
+            if entry.id == 0 || entry.id > self.count || previous.id != entry.id || !previous.valid()
+                || previous.kind != entry.kind || previous.currency != entry.currency || entry.kind == TRANSFER { return None; }
+            next.wallets[entry.currency].accumulate(previous, true)?;
+        } else {
+            if entry.id != 0 { return None; }
+            next.count = next.count.checked_add(1)?;
+        }
+        let wallet = &mut next.wallets[entry.currency];
+        if entry.kind == TRANSFER {
+            let side = entry.savings as usize;
+            let before = Accounts { source: wallet.balances[side] as u32,
+                target: wallet.balances[1 - side] as u32, revision };
+            let after = transfer(before, expected, entry.amount);
+            if after.revision == revision { return None; }
+            wallet.balances[side] = after.source as i64;
+            wallet.balances[1 - side] = after.target as i64;
+        } else { wallet.accumulate(entry, false)?; }
+        if !next.balanced() { return None; }
+        Some(next)
     }
-    for value in totals { out.word(value); }
+    pub fn write(&self, out: &mut Writer) {
+        out.word(self.count);
+        for w in &self.wallets {
+            for value in w.balances { out.word(value as u32); }
+            wide(out, w.income);
+            for value in w.limits { out.word(value); }
+            for value in w.spent { wide(out, value); }
+            for value in w.days { wide(out, value); }
+        }
+    }
+    pub fn read(input: &mut Reader, last: u32) -> Option<Self> {
+        let mut book = Self::new();
+        book.count = input.word()?;
+        if book.count != last { return None; }
+        for w in &mut book.wallets {
+            for b in &mut w.balances { *b = input.word()? as i64; }
+            w.income = read_wide(input)?;
+            for b in &mut w.limits { *b = input.word()?; }
+            for b in &mut w.spent { *b = read_wide(input)?; }
+            for b in &mut w.days { *b = read_wide(input)?; }
+        }
+        if !book.balanced() { return None; }
+        Some(book)
+    }
 }

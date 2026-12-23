@@ -14,8 +14,8 @@
 #include <unistd.h>
 
 enum { PHOTO_NAME = 43, PHOTO_LIMIT = 8 << 20 };
-enum { CAMERA = 1, GALLERY, NOTIFY, LOCATION, MAP, COARSE, FINE, NOTIFICATIONS, OVERSIZE, REMOVE, HAPTIC };
-enum { INVALID = 1, UNAVAILABLE = 4, TOO_LARGE = 5, DISABLED = 7, PHOTO = 10, APPROXIMATE, PRECISE };
+enum { CAMERA = 1, GALLERY, NOTIFY, LOCATION, MAP, COARSE, FINE, NOTIFICATIONS, OVERSIZE, REMOVE, HAPTIC, OPEN_TEXT, NEXT_TEXT, CREATE_TEXT, WRITE_TEXT, CLOSE_TEXT };
+enum { INVALID = 1, UNAVAILABLE = 4, TOO_LARGE = 5, DISABLED = 7, PHOTO = 10, APPROXIMATE, PRECISE, TEXT_CHUNK };
 
 struct device {
     int ready;
@@ -23,7 +23,7 @@ struct device {
     pthread_mutex_t lock;
     uint64_t generation;
     uint32_t id, size;
-    uint8_t result[1 + PHOTO_NAME + 1];
+    uint8_t result[JOB_CAP];
 };
 
 static bool photo_name(const char *name) {
@@ -78,7 +78,7 @@ static bool raised(JNIEnv *e) {
 // No Java handles are retained. The Activity retires all callbacks before
 // super.onDestroy() asks the native looper to close this queue.
 static jboolean complete_device(JNIEnv *e, jclass cls, jlong handle, jlong generation, jint status,
-                                jint lat, jint lon, jint accuracy, jstring photo) {
+                                jint lat, jint lon, jint accuracy, jstring photo, jbyteArray chunk, jint length) {
     (void)cls;
     struct device *q = (void *)(uintptr_t)handle;
     pthread_mutex_lock(&q->lock);
@@ -94,6 +94,14 @@ static jboolean complete_device(JNIEnv *e, jclass cls, jlong handle, jlong gener
                 if (!raised(e) && photo_name(name)) q->size += PHOTO_NAME;
             }
             if (q->size == 1) { status = INVALID; accept = false; }
+        } else if (status == TEXT_CHUNK) {
+            if (!chunk || length < 0 || length > JOB_CAP - 1 || length > (*e)->GetArrayLength(e, chunk)) {
+                status = INVALID;
+            } else {
+                if (length) (*e)->GetByteArrayRegion(e, chunk, 0, length, (jbyte *)q->result + 1);
+                if (raised(e)) status = INVALID;
+                else q->size += length;
+            }
         } else if (status == APPROXIMATE || status == PRECISE) {
             int32_t point[] = { lat, lon, accuracy };
             memcpy(q->result + 1, point, sizeof point);
@@ -129,7 +137,7 @@ static struct device *open_device(struct host *h) {
     jclass cls = (*e)->GetObjectClass(e, h->app->activity->clazz);
     if (raised(e) || !cls) return NULL;
     jmethodID submit = (*e)->GetMethodID(e, cls, "submitDevice", "(JJIII[B[B)V");
-    JNINativeMethod method = { "completeDevice", "(JJIIIILjava/lang/String;)Z", (void *)complete_device };
+    JNINativeMethod method = { "completeDevice", "(JJIIIILjava/lang/String;[BI)Z", (void *)complete_device };
     bool ok = !raised(e) && submit && (*e)->RegisterNatives(e, cls, &method, 1) == JNI_OK;
     (*e)->DeleteLocalRef(e, cls);
     if (raised(e) || !ok) return NULL;
@@ -158,8 +166,8 @@ static uint32_t word(const uint8_t *p) {
 // Validate before posting to Android. A negative operation reports an error
 // through the same asynchronous path and still retires the previous request.
 static int operation(const uint8_t *p, uint32_t n) {
-    static const uint8_t requires[] = { 0, 1, 2, 4, 8, 16, 8, 8, 4, 4, 1 | 2, 64 };
-    if (!n || n > JOB_CAP || !*p || *p >= sizeof requires) return -INVALID;
+    static const uint16_t requires[] = { 0, 1, 2, 4, 8, 16, 8, 8, 4, 4, 1 | 2, 64, 256, 256, 256, 256, 256 };
+    if (!n || n > JOB_CAP || !*p || *p >= sizeof requires / sizeof *requires) return -INVALID;
     if (!(RATTLE_DEVICE & requires[*p])) return -DISABLED;
     switch (*p) {
         case NOTIFY: {
@@ -178,6 +186,7 @@ static int operation(const uint8_t *p, uint32_t n) {
         case REMOVE:
             if (n != 1 + PHOTO_NAME || !photo_name((const char *)p + 1)) return -INVALID;
             break;
+        case WRITE_TEXT: break;
         case OVERSIZE: return -TOO_LARGE;
         default: if (n != 1) return -INVALID;
     }
@@ -214,12 +223,13 @@ uint32_t device_request(struct host *h, uint32_t id, uint32_t n) {
         a = bytes(e, p + 5, size);
         if (!(*e)->ExceptionCheck(e)) b = bytes(e, p + 9 + size, n - 9 - size);
     } else if (op == REMOVE) a = bytes(e, p + 1, PHOTO_NAME);
+    else if (op == WRITE_TEXT) a = bytes(e, p + 1, n - 1);
     jlong handle = (jlong)(uintptr_t)q;
     if (!(*e)->ExceptionCheck(e))
         (*e)->CallVoidMethod(e, h->app->activity->clazz, q->submit, handle, generation, op, lat, lon, a, b);
     if (a) (*e)->DeleteLocalRef(e, a);
     if (b) (*e)->DeleteLocalRef(e, b);
-    if (raised(e) && id) complete_device(e, NULL, handle, generation, UNAVAILABLE, 0, 0, 0, NULL);
+    if (raised(e) && id) complete_device(e, NULL, handle, generation, UNAVAILABLE, 0, 0, 0, NULL, NULL, 0);
     return 1;
 }
 

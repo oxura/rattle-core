@@ -50,13 +50,23 @@ On an authorized ARM64 Android 8.0+ test device, run `rattle run android --hot` 
 | Gestures and selective updates | [Pulse](examples/pulse.rt) | `view` builds the scene. Use `PATCH` only if `redraw` covers every affected region. |
 | Lists, sheets and navigation | [Dispatch](examples/depot.rt) | The template name is `depot`. Verify scroll position, Back and canceled gestures. |
 | Variable-height rows, gestures and accessibility | [Lighttable](examples/lighttable/main.rt) | [Run with images](docs/platforms.md#native-scenes-and-accessibility). Check labels, slider ranges and a non-gesture path to each action. |
+| Ledger, paged reads, atomic updates, document streams | [Forma](examples/forma/) | [Test the model and real SQLite](docs/platforms.md#forma) separately. |
 | Multiple files, SQLite, HTTP, images, system actions | [Atlas](examples/atlas/) | Not a `new` template. Keep `--images ../fieldbook-images` on build and run. Use the NDK and declare only needed capabilities. |
 
 The builder snapshots regular `.rt` and `.rs` files under the project. Don't symlink source into the app or hide modules in `build/`. Keep the image directory separate: **all** its images are packaged. See [project rules and ABI options](docs/installation.md#create-an-android-app). For an editor, start `rattle lsp` in the app directory over stdio.
 
 ## Semantic workflow
 
-**Choose a launcher.** The following examples use a Linux source checkout after [setup](docs/installation.md#build-from-source). For a non-Android workspace you can substitute the installed `rattle-lsp` executable. To query an Android app without rebuilding the checkout, use its Linux kit's `lsp/dev.py` next to the resolved `rattle` executable, with `--workspace` pointing at the app. The `rattle` project command itself is not the agent CLI.
+**In an Android app**, the development kit provides a read-only shortcut to the same engine. Use saved files. For example, in `examples/forma`:
+
+```sh
+rattle search --source 'Check available funds' --kind method
+rattle search 'ledger post' --file ledger.rt
+```
+
+Copy a returned `id` into `rattle context ID --intent debug --max-bytes 4096` or `rattle inspect ID`. Query incoming calls with `rattle search --related ID --relation calls`. IDs are bound to a snapshot. A literal `match` is a navigation hint, **not** evidence of a call. Verify `via` and inspect individual sites. Record useful invariants next to declarations with `///` so they are discoverable even when the symbol name is unknown.
+
+**For the full protocol**, use a Linux source checkout after [setup](docs/installation.md#build-from-source), the kit’s `lsp/dev.py` or the installed `rattle-lsp` for non-Android workspaces.
 
 ```sh
 ./lsp/dev.py --workspace examples/warehouse diagnostics

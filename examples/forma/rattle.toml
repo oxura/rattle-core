@@ -1,6 +1,7 @@
 name = "forma"
-package = "org.oxura.forma"
-version_code = 1
-version_name = "1.0"
+package = "org.oxura.forma.ledger"
+version_code = 2
+version_name = "2.0"
+documents = true
 sqlite = true
 accessibility = true

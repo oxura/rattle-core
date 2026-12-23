@@ -25,6 +25,7 @@ const COMMAND: u64 = 27;
 const LIST_ITEM: u64 = 28;
 const SELECT_ITEM: u64 = 29;
 const PREVIEW: u64 = 30;
+const REFLOW: u64 = 31;
 const PAGE: u64 = 0xffff_ffff_0000_0000;
 const INERTIA: u32 = 1 << 30;
 const CANCELLED: u32 = 1 << 31;
@@ -104,11 +105,11 @@ pub(crate) fn complete<A: Application>(app: &mut A, id: u32, data: &[u8]) -> Opt
 /// WORK instead takes 64 KiB of independent scratch. WORK | ATTACH additionally
 /// borrows an aligned atomic u32 cancellation flag immediately after scratch.
 pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, value: u32) -> u64 {
-    // OPEN/RESTORE carry two language bytes and two region bytes above
+    // OPEN/RESTORE/REFLOW carry two language bytes and two region bytes above
     // the operation. Zero keeps older hosts on the application fallback.
     let locale = (op >> 32) as u32;
     let op = op & 0xffff_ffff;
-    if locale != 0 && op != OPEN && op != RESTORE { return 0; }
+    if locale != 0 && op != OPEN && op != RESTORE && op != REFLOW { return 0; }
     let attach = op & ATTACH != 0;
     let op = op & !ATTACH;
     let strict = op == RESTORE;
@@ -150,7 +151,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     }
     if *live == 0 { return 0; }
     let session = unsafe { &mut *ptr };
-    if op == OPEN { session.bindings.locale = crate::Locale::unpack(locale); }
+    if op == OPEN || op == REFLOW { session.bindings.locale = crate::Locale::unpack(locale); }
     if op == COMMAND { return session.commands.get(token as usize).copied().unwrap_or(0); }
     if op == PREVIEW { return preview(session, bytes, token); }
     if op == REQUEST {
@@ -239,6 +240,13 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
                 flags |= INERTIA;
             } else { session.capture = None; }
         }
+    } else if op == REFLOW {
+        // A viewport change is not a cold start. Keep caches, database jobs
+        // and active document streams. Screen::new invalidates old tokens.
+        session.viewport = token;
+        session.gesture = Touch::new();
+        session.capture = None;
+        session.commands = [0; 4];
     } else if op == COMPLETED {
         if n > PAYLOAD { return 0; }
         // The worker result already occupies scratch. Cancel the preview in

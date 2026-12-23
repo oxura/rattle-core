@@ -113,6 +113,33 @@ impl Request<'_> {
     }
 }
 
+/// A user-selected, UTF-8 line stream. `documents = true` grants no filesystem
+/// permissions. Open and Next return a chunk of at most 64 lines / 16 KiB,
+/// empty at EOF. Create, Write and Close return an ordinary Done response.
+/// One stream per activity. Closing the writer is part of a successful save.
+#[derive(Clone, Copy)]
+pub enum Document<'a> { Open, Next, Create, Write(&'a str), Close }
+
+impl Document<'_> {
+    pub fn write(self, out: &mut Writer) {
+        match self {
+            Self::Open => out.byte(12), Self::Next => out.byte(13),
+            Self::Create => out.byte(14),
+            Self::Write(text) => { out.byte(15); out.append(text.as_bytes()); }
+            Self::Close => out.byte(16),
+        }
+    }
+}
+
+pub fn lines<'a>(input: &mut Reader<'a>) -> Result<&'a str, Error> {
+    if input.rest.first() != Some(&13) {
+        return Err(response(input).err().unwrap_or(Error::Invalid));
+    }
+    let bytes = &input.rest[1..];
+    input.rest = &[];
+    core::str::from_utf8(bytes).map_err(|_| Error::Invalid)
+}
+
 /// Release a saved photo after committing the last reference's removal.
 pub fn remove_photo(out: &mut Writer, name: &str) {
     if !is_photo(name) { out.byte(0); return; }

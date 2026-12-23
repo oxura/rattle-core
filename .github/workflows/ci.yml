@@ -22,7 +22,7 @@ jobs:
       - name: Install bubblewrap
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y bubblewrap clang lld llvm gcc-mingw-w64-x86-64-posix qemu-user-static
+          sudo apt-get install -y bubblewrap clang lld llvm gcc-mingw-w64-x86-64-posix qemu-user-static libsqlite3-dev zlib1g-dev
           # Ubuntu 24.04 can restrict user namespaces even inside this disposable
           # runner. Leave the system-wide switch alone; allow only packaged bwrap.
           if ! bwrap --unshare-all --ro-bind / / -- /bin/true &&
@@ -81,6 +81,8 @@ jobs:
           python3 -B ports/android/tests/render.py
           ./ports/android/apk.py --native --probe ports/android/tests/tempo.c examples/tempo/main.rt
           ./ports/android/apk.py --native --probe ports/android/tests/forma.c examples/forma/main.rt
+          ./ports/android/apk.py --native --probe ports/android/tests/forma_bench.c ports/android/bench/formaRattle/main.rt
+          python3 -B ports/android/tests/database.py --forma 256
           ./ports/android/apk.py --native --probe ports/android/tests/reading.c examples/reading.rt
           for app in forma atlas; do (cd "examples/$app" && ../../rattle test); done
           ./ports/android/apk.py --native --probe ports/android/tests/pulse.c examples/pulse.rt

@@ -81,6 +81,34 @@ impl Query<'_> {
 
     pub fn delete(&self, out: &mut Writer, id: u32) { self.write(out, 2, id, 0, |_| {}); }
 
+    /// Commit a row and its derived balances under the same revision.
+    pub fn put_with_metadata(&self, out: &mut Writer, id: u32, bucket: u32,
+                             row: impl FnOnce(&mut Writer), metadata: impl FnOnce(&mut Writer)) {
+        self.write(out, 4, id, bucket, |out| {
+            let at = out.used;
+            out.word(0);
+            row(out);
+            if !out.failed {
+                let len = (out.used - at - 4) as u32;
+                out.bytes[at..at + 4].copy_from_slice(&len.to_le_bytes());
+                metadata(out);
+            }
+        });
+    }
+
+    /// Restore an empty table in bounded pages of consecutive records. Each
+    /// stage advances the revision but stays invisible to ordinary reads.
+    /// Offset zero replaces stale staging, never committed data.
+    pub fn stage(&self, out: &mut Writer, offset: u32, count: u32, rows: impl FnOnce(&mut Writer)) {
+        self.write(out, 5, offset, count, rows);
+    }
+
+    /// Publish the complete staged set and metadata together. A zero count
+    /// imports settings only; a previous interrupted stage is discarded.
+    pub fn publish(&self, out: &mut Writer, count: u32, metadata: impl FnOnce(&mut Writer)) {
+        self.write(out, 6, count, 0, metadata);
+    }
+
     /// Replace only the durable model tail (at most 8192 bytes).
     pub fn metadata(&self, out: &mut Writer, write: impl FnOnce(&mut Writer)) {
         self.write(out, 3, 0, 0, write);

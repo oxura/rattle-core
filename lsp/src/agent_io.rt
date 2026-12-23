@@ -9,7 +9,7 @@ fn tools() -> String {
     let common = r#""snapshot":{"type":"string","description":"Reject if disk inputs changed."},"unit":{"type":"string","description":"Crate name."}"#;
     let page = r#""limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0}"#;
     let target = r#""target":{"type":"string","description":"Snapshot id from search, exact path or unique name."}"#;
-    let search = r#""query":{"type":"string","description":"Name/path substring."},"kind":{"type":"string","enum":["function","method","struct","enum","variant","field","trait","module","constant","static","type","macro","ghost"]},"returns":{"type":"string","description":"Exact compiler display type of result."},"accepts":{"type":"string","description":"Exact compiler display type of one parameter."},"related":{"type":"string","description":"Declaration id. Return adjacent source declarations."},"relation":{"type":"string","enum":["calls","dispatches","reads","writes","borrows","constructs","references","uses_type"]},"direction":{"type":"string","enum":["incoming","outgoing"],"description":"Only with related; defaults to incoming."}"#;
+    let search = r#""query":{"type":"string","description":"Name/path substring or space-separated terms (ASCII case insensitive)."},"source":{"type":"string","minLength":1,"description":"Exact literal in the declaration, body, contract or leading /// docs. Not proof of a reference."},"kind":{"type":"string","enum":["function","method","struct","enum","variant","field","trait","module","constant","static","type","macro","ghost"]},"returns":{"type":"string","description":"Exact compiler display type of result."},"accepts":{"type":"string","description":"Exact compiler display type of one parameter."},"related":{"type":"string","description":"Declaration id. Return adjacent source declarations."},"relation":{"type":"string","enum":["calls","dispatches","reads","writes","borrows","constructs","references","uses_type"]},"direction":{"type":"string","enum":["incoming","outgoing"],"description":"Only with related; defaults to incoming."}"#;
     let context = r#""intent":{"type":"string","enum":["understand","implement","debug","review"]},"max_bytes":{"type":"integer","minimum":512,"maximum":1048576}"#;
     let file = r#""file":{"type":"string","description":"Workspace-relative path."}"#;
     let depth = r#""depth":{"type":"integer","minimum":1,"maximum":16,"default":3}"#;
@@ -30,7 +30,7 @@ fn tools() -> String {
         r#""require":{"enum":["check","trial","verify"],"default":"check","description":"Trial is diagnostic only, never a formal verdict."}}}"#);
     let mut result = String::from("{\"tools\":[");
     for (op, description, fields, required) in [
-        ("search", "Find Rattle declarations by name, signature or typed relation.", format!("{page},{search}"), false),
+        ("search", "Find Rattle declarations by name, source, signature or typed relation.", format!("{page},{file},{search}"), false),
         ("inspect", "Inspect signature, members and references. Use sites=true instead for structural edit targets.", format!("{page},{target},\"sites\":{{\"type\":\"boolean\"}}"), true),
         ("context", "Get a byte-bounded task slice with declarations and written contracts, not proofs.", format!("{target},{context}"), true),
         ("diagnostics", "Get compiler errors in UTF-16 positions, including failed dependencies.", format!("{page},{file}"), false),

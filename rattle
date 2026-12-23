@@ -279,6 +279,22 @@ def main():
     commands.add_parser('test', help='build and run test.rt in isolation on Linux, without Android')
     commands.add_parser('check', help='check this app with the Rattle compiler, without Android tools')
     commands.add_parser('lsp', help='serve the current project over LSP on stdio')
+    search = commands.add_parser('search', help='find declarations and source clues in this project as JSON')
+    search.add_argument('query', nargs='?', help='name, qualified path, or terms')
+    for field in ('source', 'file', 'kind', 'related', 'relation', 'direction', 'accepts', 'returns'):
+        search.add_argument('--' + field)
+    inspect = commands.add_parser('inspect', help='show the signature and resolved references as JSON')
+    context = commands.add_parser('context', help='obtain a byte-bounded task context as JSON')
+    context.add_argument('--max-bytes', type=int)
+    context.add_argument('--intent')
+    for command in (inspect, context):
+        command.add_argument('target', help='snapshot ID from search, exact path or unique name')
+    for command in (inspect, search):
+        command.add_argument('--limit', type=int)
+        command.add_argument('--offset', type=int)
+    for command in (context, inspect, search):
+        command.add_argument('--workspace', type=Path, default=Path.cwd())
+        command.add_argument('--snapshot')
     build = commands.add_parser('build', allow_abbrev=False, help='package an APK in build/')
     build.add_argument('format', choices=['apk'])
     build.add_argument('--abi', choices=[apk.ARM] if apk.WINDOWS else apk.TRIPLES, default=apk.ARM)
@@ -307,7 +323,7 @@ def main():
             doctor(args.install_android, args.full)
         elif args.command == 'test':
             test_app()
-        elif args.command in ('lsp', 'check'):
+        elif args.command in ('lsp', 'check', 'search', 'inspect', 'context'):
             server = [ROOT / 'lsp/dev.py']
             if apk.WINDOWS:
                 server = [sys.executable, '-EsSB', *server]
@@ -316,6 +332,9 @@ def main():
                 if apk.WINDOWS:
                     sys.exit(subprocess.call(command))
                 os.execv(command[0], command)
+            if args.command != 'check':
+                params = {k: v for k, v in vars(args).items() if v is not None and k not in ('command', 'workspace')}
+                sys.exit(subprocess.call([*server, args.command, '--workspace', args.workspace, '--params', json.dumps(params)]))
             project()
             report = subprocess.run([*server, 'diagnostics', '--workspace', Path.cwd()], stdout=subprocess.PIPE)
             sys.stdout.buffer.write(report.stdout)

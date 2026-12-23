@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: Apache-2.0
+//! UTF-8 TSV in posting order. No SQL, paths, native layouts or computed
+//! balances on the wire. The footer detects incomplete or damaged exports;
+//! it does not authenticate the sender.
+use crate::ledger::{CURRENCIES, Entry, Ledger, TYPES};
+use ui::Text;
+use std::fmt::Write;
+
+fn hash(mut value: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes { value = (value ^ b as u32).wrapping_mul(16777619); }
+    value
+}
+
+fn decimal(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 10 || !s.as_bytes().iter().all(|b| b.is_ascii_digit()) { return None; }
+    s.parse::<u32>().ok()
+}
+
+pub struct Stream {
+    pub book: Ledger,
+    pub rows: Vec<Entry>,
+    pub output: String,
+    checksum: u32,
+    started: bool,
+    finished: bool,
+    pub offset: u32,
+}
+
+impl Stream {
+    pub fn new() -> Self {
+        Self { book: Ledger::new(), rows: Vec::new(), output: String::new(), checksum: 2166136261,
+            started: false, finished: false, offset: 0 }
+    }
+    pub fn export(&mut self, book: &Ledger, rows: &[Entry]) -> Option<()> {
+        self.output.clear();
+        if !self.started {
+            self.output.push_str("Forma/1");
+            for wallet in &book.wallets {
+                for n in wallet.limits { write!(self.output, "\t{n}").ok()?; }
+            }
+            self.output.push('\n');
+            self.started = true;
+        }
+        for row in rows {
+            self.offset = self.offset.checked_add(1)?;
+            if row.id != self.offset || !row.valid() { return None; }
+            let side = if row.savings { "Savings" } else { "Checking" };
+            write!(self.output, "{}\t{}\t{}\t{side}\t{}\t{}\t{}\n", row.id, row.date,
+                CURRENCIES[row.currency], TYPES[row.kind], row.amount, row.title.as_str()).ok()?;
+        }
+        self.checksum = hash(self.checksum, self.output.as_bytes());
+        if self.offset == book.count {
+            write!(self.output, "End\t{}\t{}\n", self.offset, self.checksum).ok()?;
+        }
+        Some(())
+    }
+    pub fn import(&mut self, chunk: &str) -> Option<()> {
+        self.rows.clear();
+        self.offset = self.book.count;
+        if chunk.is_empty() {
+            if !self.finished || !self.book.balanced() { return None; }
+            return Some(());
+        }
+        let data = chunk.strip_suffix('\n')?;
+        for line in data.split('\n') {
+            if self.finished { return None; }
+            let mut fields = line.split('\t');
+            let first = fields.next()?;
+            if !self.started {
+                if first != "Forma/1" { return None; }
+                for w in &mut self.book.wallets {
+                    for n in &mut w.limits { *n = decimal(fields.next()?)?; }
+                }
+                self.started = true;
+            } else if first == "End" {
+                if decimal(fields.next()?)? != self.book.count || decimal(fields.next()?)? != self.checksum
+                    || fields.next().is_some() { return None; }
+                self.finished = true;
+                continue;
+            } else {
+                let id = decimal(first)?;
+                let date = decimal(fields.next()?)?;
+                let code = fields.next()?;
+                let currency = CURRENCIES.iter().position(|&s| s == code)?;
+                let savings = match fields.next()? { "Checking" => false, "Savings" => true, _ => return None };
+                let label = fields.next()?;
+                let kind = TYPES.iter().position(|&s| s == label)?;
+                let amount = decimal(fields.next()?)?;
+                let title = Text::new(fields.next()?)?;
+                let entry = Entry { id, date, currency, savings, kind, amount, title };
+                if self.rows.len() >= 64 { return None; }
+                self.book.replay(entry)?;
+                self.rows.push(entry);
+            }
+            if fields.next().is_some() { return None; }
+            self.checksum = hash(hash(self.checksum, line.as_bytes()), b"\n");
+        }
+        Some(())
+    }
+}

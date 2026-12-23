@@ -94,6 +94,7 @@ pub struct Request<'a> {
     pub file: Option<&'a str>,
     pub target: Option<&'a str>,
     pub query: &'a str,
+    pub source: Option<&'a str>,
     pub kind: Option<&'a str>,
     pub related: Option<&'a str>,
     pub returns: Option<&'a str>,
@@ -133,7 +134,8 @@ impl<'a> Request<'a> {
                 "candidate" | "proofs" => proving,
                 "depth" => op == "impact",
                 "limit" | "offset" => !matches!(op, "context" | "edit"),
-                "file" => op == "diagnostics",
+                "file" => matches!(op, "diagnostics" | "search"),
+                "source" => op == "search",
                 "target" => matches!(op, "context" | "inspect" | "impact" | "proof"),
                 "intent" | "max_bytes" => op == "context",
                 "kind" | "query" | "related" | "direction" | "relation" | "returns" | "accepts" => op == "search",
@@ -168,7 +170,7 @@ impl<'a> Request<'a> {
         let intent = text("intent").unwrap_or("understand");
         if !matches!(intent, "understand" | "implement" | "debug" | "review") { return Err(String::from("unknown intent")); }
         Ok(Request { op, unit: text("unit"), file: text("file"), target, query: text("query").unwrap_or(""),
-            kind, related, relation, outgoing: direction == Some("outgoing"), sites: matches!(params.get("sites"), Some(Value::Bool(true))),
+            source: text("source"), kind, related, relation, outgoing: direction == Some("outgoing"), sites: matches!(params.get("sites"), Some(Value::Bool(true))),
             intent, snapshot: text("snapshot"),
             returns: text("returns"), accepts: text("accepts"),
             budget: number(params, "max_bytes", 8192, 512, 1048576)?,
