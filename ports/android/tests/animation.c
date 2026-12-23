@@ -41,12 +41,22 @@ bool rattle_edit(struct host *host, uint32_t token, const uint8_t *title, uint32
     editor_token = token;
     return true;
 }
-void *rattle_images(struct host *) { abort(); }
-void rattle_images_close(void *) { abort(); }
-void rattle_images_presented(void *) { abort(); }
-uint64_t rattle_photo(void *, uint64_t, const uint8_t *, unsigned) { abort(); }
-uint64_t rattle_mask(struct host *, const uint8_t *, unsigned, unsigned, int) { abort(); }
-int rattle_upload(struct host *, uint64_t, int, int) { abort(); }
+static unsigned masks, photos;
+static bool ready;
+void *rattle_images(struct host *host) { assert(host == &h); return host; }
+void rattle_images_close(void *p) { assert(p == &h); }
+void rattle_images_presented(void *p) { assert(p == &h); }
+uint64_t rattle_photo(void *p, uint64_t, const uint8_t *name, unsigned n) {
+    assert(p == &h && n == 4 && !memcmp(name, "lake", n));
+    return ready ? 1 : 0;
+}
+uint64_t rattle_mask(struct host *host, const uint8_t *s, unsigned n, unsigned, int width) {
+    assert(host == &h && n == 8 && !memcmp(s, "Shipping", 8));
+    ++masks;
+    unsigned w = h.font == 100 ? 60 : 75;
+    return (10u << 16) | (width < (int)w ? (unsigned)width : (UINT64_C(1) << 62) | w);
+}
+int rattle_upload(struct host *host, uint64_t, int, int) { return host == &h; }
 
 void *rattle_vk_prepare(void) { return &h; }
 int32_t rattle_vk_open(void *ctx, struct host *host) { return ctx == host && host == &h; }
@@ -67,6 +77,7 @@ uint64_t rattle_vk_submit(void *ctx, const uint32_t *p, uint32_t bytes) {
     for (p += 7, bytes -= 28; bytes; p += 3 + p[2]/4) {
         assert(bytes >= 12 && p[2] <= bytes-12);
         bytes -= 12 + p[2];
+        if (*p == 12 && p[1] == 1) ++photos;
         if (*p == 5) {
             target = p[1];
             if (target == 1) ++frame.captured;
@@ -294,6 +305,54 @@ static void interaction(void) {
     tick(1200, false); at(500);
 }
 
+static unsigned coast(unsigned slow, unsigned fast) {
+    page(22);
+    assert(event(9, 122, 0) == 3); // Home, independent of route scroll restoration
+    tick(0, false);
+    assert(!snapshot()[5]);
+    assert(event(10, 120, 550) == 3);
+    h.now += 20;
+    assert(event(11, 120, 430) == 3);
+    assert(event(12, 120, 430) == 3);
+    unsigned i = 0;
+    do {
+        assert(++i < 160);
+        h.now += i % 2 ? slow : fast;
+        uint64_t status = event(6, 0, 0);
+        if (status == 1) break;
+        assert(status == 3);
+    } while (true);
+    return snapshot()[5];
+}
+
+static void scheduling(void) {
+    h.rtl = 0;
+    h.now = UINT32_MAX - 64;
+    unsigned a = coast(17, 16), b = coast(8, 9), c = coast(17, 8);
+    printf("Fling 60/120/switch (px): %u/%u/%u\n", a, b, c);
+    // 120px drag; gesture filter yields 3000px/s. Decelerate to 80px/s.
+    assert(a == 120 + (3000 - 80) / 5 && a == b && a == c);
+    page(35);
+    tick(0, false);
+    printf("Identical text, four widths: %u rasterizations\n", masks);
+    assert(masks == 2); // one uncut line, one ellipsized
+    tick(12, false);
+    assert(masks == 2);
+    h.font = 125;
+    tick(10, false);
+    assert(masks == 4); // font scale alone retires masks and retained commands
+    assert(event(16, 99, 0) == 1); // quiet completion
+    assert(event(10, 100, 220) == 3 && event(11, 100, 222) == 1);
+    assert(event(11, 100, 180) == 1); // already at limit, no pressed row
+    assert(event(13, 0, 0) == 3);
+    page(36);
+    tick(0, false); // an unfinished decode must not schedule another vsync
+    assert(!photos);
+    ready = true;
+    tick(35, false); // the worker notification supplies this frame
+    assert(photos == 1);
+}
+
 int main(void) {
     h.model = calloc(1, 81920);
     h.engine = malloc(rattle_entry(NULL, 0, 0, 0));
@@ -502,6 +561,7 @@ int main(void) {
     assert(event(21, 7, 65536) == 3 && editor_token);
     assert(event(15, editor_token, UINT32_MAX) == 1);
     interaction();
+    scheduling();
     assert(event(8, 0, 0) == 1);
     free(h.engine);
     free(h.model);

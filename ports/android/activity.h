@@ -5,6 +5,7 @@
 #include <android/log.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <sys/eventfd.h>
 #include "editor.h"
 
 // One instance per android_main thread. Only the prefix through `rtl` is
@@ -20,6 +21,7 @@ struct host {
     struct android_app *app;
     AChoreographer *clock;
     bool pending, dirty, failed;
+    uint32_t last_frame;
     JNIEnv *env;
     jobject resources, paint, medium, bitmap;
     jstring package;
@@ -48,6 +50,7 @@ struct host {
 #endif
 };
 
+#define IMAGE_READY (LOOPER_ID_USER + 2)
 #define ERROR(...) __android_log_print(ANDROID_LOG_ERROR, "Rattle", __VA_ARGS__)
 extern uint64_t rattle_entry(uint8_t *, uint64_t, uint32_t, uint32_t);
 bool init_masks(struct host *h);

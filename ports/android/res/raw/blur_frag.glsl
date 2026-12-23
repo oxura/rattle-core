@@ -9,25 +9,40 @@ uniform vec2 stepUV;
 uniform float radius;
 #endif
 in vec2 uv;
+flat in vec4 kernel;
+flat in vec2 taps;
 out vec4 outColor;
+
+// A direct 8:1 blit could lose six out of every eight source columns.
+// Filter the entire half-size capture while applying the Gaussian.
+vec4 box(vec2 p, vec2 a) {
+    vec2 b = vec2(a.x, -a.y);
+    return (texture(source, p - a) + texture(source, p + a))
+         + (texture(source, p - b) + texture(source, p + b));
+}
 void main() {
-    // Backdrop radius is in scratch texels. Sample adjacent pairs
-    // together rather than spacing a fixed number of taps farther apart.
     if (radius > 0.0) {
-        vec4 sum = texture(source, uv);
-        float total = 1.0;
-        // At i = 1.5, 3.5, ... the first squared distance is 2.25,
-        // the first difference 10, and every second difference 8.
-        vec3 kernel = exp(vec3(2.25, 10.0, 8.0) * (-4.5 / (radius * radius)));
-        float weight = 2.0 * kernel.x;
-        float ratio = kernel.y;
-        for (float i = 1.5; i <= radius; i += 2.0) {
-            sum += (texture(source, uv - stepUV * i) + texture(source, uv + stepUV * i)) * weight;
-            total += 2.0 * weight;
-            weight *= ratio;
-            ratio *= kernel.z;
+        float weight = kernel.y;
+        float ratio = kernel.z;
+        vec2 size = vec2(textureSize(source, 0));
+        if (stepUV.x * size.x > 3.5) {
+            vec2 d = 1.0 / size;
+            vec4 sum = box(uv, d) * kernel.x;
+            for (float i = 1.0; i <= radius; i += 1.0) {
+                sum += (box(uv - stepUV * i, d) + box(uv + stepUV * i, d)) * weight;
+                weight *= ratio;
+                ratio *= kernel.w;
+            }
+            outColor = 0.25 * sum;
+            return;
         }
-        outColor = sum / total;
+        vec4 sum = texture(source, uv) * kernel.x;
+        for (float i = taps.x; i <= radius; i += taps.y) {
+            sum += (texture(source, uv - stepUV * i) + texture(source, uv + stepUV * i)) * weight;
+            weight *= ratio;
+            ratio *= kernel.w;
+        }
+        outColor = sum;
         return;
     }
     if (stepUV == vec2(0.0)) { outColor = texture(source, uv); return; }

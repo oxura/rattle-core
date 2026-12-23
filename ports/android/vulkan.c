@@ -19,7 +19,7 @@
 #define COPY_FROM VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
 #define PRESENT VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
 
-enum { STRIDE = 40, BATCH = 512, FRAMES = 2, SLOTS = 9, PAGE_SIZE_BYTES = 65536 };
+enum { STRIDE = 40, BATCH = 512, FRAMES = 2, SLOTS = 9, PAGE_SIZE_BYTES = 65536, PARAMS = 5 };
 _Static_assert(BATCH * STRIDE <= PAGE_SIZE_BYTES, "Retained vertices must stay out of large transfer pages");
 static const VkImageSubresourceRange color_range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
@@ -34,6 +34,7 @@ struct image {
     VkExtent2D size;
     VkImageLayout layout;
     VkFramebuffer framebuffer;
+    bool scratch;
     VkSemaphore ready; // Presentation waits belong to swapchain images, not CPU frames.
     uint64_t presented;
     VkDeviceMemory memory;
@@ -65,8 +66,10 @@ struct batch {
 struct bindings {
     VkPipeline pipeline;
     VkDescriptorSet set, photo;
+    struct page *vertices;
+    VkDeviceSize base;
     VkRect2D clip;
-    float params[4];
+    float params[PARAMS];
     struct batch pending;
 };
 
@@ -77,6 +80,11 @@ struct frame {
     struct page *pages, *large;
     struct batch borrowed[SLOTS];
     struct image *retired;
+};
+
+struct backdrop {
+    struct image *layers[2];
+    uint64_t used;
 };
 
 struct renderer {
@@ -99,8 +107,9 @@ struct renderer {
     bool repairing;
     VkRect2D repair;
     struct image *windows, *atlas, *layers[2], *target;
-    struct image *backdrop[2], *spare[2], *canvas;
-    uint64_t backdrop_used, spare_used;
+    struct image *canvas;
+    struct backdrop effects[2];
+    unsigned next_effect, reuse;
     bool copy_window;
     struct image *photos[PHOTO_SLOTS];
     struct batch retained[SLOTS];
@@ -117,7 +126,7 @@ struct renderer {
     struct bindings bound;
     VkClearValue background;
     VkRect2D clip;
-    float params[4]; // viewport.xy, transition shift, retained scroll delta
+    float params[PARAMS]; // viewport.xy, transition shift, scroll, first-instance scroll
     int64_t x, bottom, width, height;
     bool initialized, acquired, recreate, suboptimal, drawing, clearing, clipped;
 };
@@ -382,6 +391,7 @@ static bool texture(struct renderer *v, struct image **out, VkExtent2D size, enu
     if (!im) return false;
     im->size = size;
     bool target = use == LAYER || use == BACKDROP;
+    im->scratch = use == BACKDROP;
     VkImageCreateInfo info = {INFO(IMAGE_CREATE_INFO), .imageType = VK_IMAGE_TYPE_2D,
         .format = use == MASK ? VK_FORMAT_R8_UNORM : use == PHOTO ? VK_FORMAT_R8G8B8A8_UNORM : v->format,
         .extent = {size.width, size.height, 1},
@@ -459,8 +469,7 @@ static void drop_pair(struct renderer *v, struct image **pair) {
 
 static void drop_backdrop(struct renderer *v) {
     retire(v, &v->canvas);
-    drop_pair(v, v->backdrop);
-    drop_pair(v, v->spare);
+    for (unsigned i = 0; i < 2; ++i) drop_pair(v, v->effects[i].layers);
 }
 
 int32_t rattle_vk_detach(void *ctx) {
@@ -647,7 +656,7 @@ static void start_pass(struct renderer *v) {
     im->layout = COLOR;
     VkRenderPassBeginInfo info = {INFO(RENDER_PASS_BEGIN_INFO), .renderPass = v->clearing ? v->clear : v->load,
         .framebuffer = im->framebuffer, .renderArea.extent = im->size, .clearValueCount = 1, .pClearValues = &v->background};
-    if (v->repairing || im == v->backdrop[0] || im == v->backdrop[1]) info.renderArea = v->clip;
+    if (v->repairing || im->scratch) info.renderArea = v->clip;
     vkCmdBeginRenderPass(v->cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
     v->clearing = false;
     v->drawing = true;
@@ -656,7 +665,8 @@ static void start_pass(struct renderer *v) {
 static void flush_draw(struct renderer *v) {
     struct batch *b = &v->bound.pending;
     if (!b->count) return;
-    vkCmdDraw(v->cmd, 4, b->count, 0, 0);
+    uint32_t first = b->page ? (b->offset - v->bound.base) / STRIDE : 0;
+    vkCmdDraw(v->cmd, b->page ? 4 : 3, b->count, 0, first);
     b->count = 0;
 }
 
@@ -850,10 +860,10 @@ static bool draw(struct renderer *v, struct image *source, struct image *photo, 
     VkDescriptorSet second = photo ? photo->set : source->set;
     bool new_clip = memcmp(&state->clip, &v->clip, sizeof v->clip) != 0;
     bool new_params = !state->pipeline || memcmp(state->params, params, sizeof state->params) != 0;
-    // Adjacent groups may share one draw, but a scrolled batch needs its own
-    // instance zero: the shader keeps that background stationary.
+    // Adjacent scrolling groups may merge; a page with a stationary
+    // background must still start at instance zero.
     if (prev->count && batch.page && prev->page == batch.page &&
-        prev->offset + STRIDE * prev->count == batch.offset && !params[3] &&
+        prev->offset + STRIDE * prev->count == batch.offset && params[3] == params[4] &&
         state->pipeline == pipeline && state->set == source->set && state->photo == second && !new_clip && !new_params) {
         prev->count += batch.count;
         return true;
@@ -885,62 +895,64 @@ static bool draw(struct renderer *v, struct image *source, struct image *photo, 
         vkCmdPushConstants(v->cmd, v->layout, STAGES, 0, sizeof state->params, params);
         memcpy(state->params, params, sizeof state->params);
     }
-    if (batch.page && (prev->page != batch.page || prev->offset != batch.offset))
+    // Reuse the page binding across intervening texture and pipeline
+    // changes. Only a stationary first instance needs firstInstance = 0.
+    if (batch.page && (state->vertices != batch.page || batch.offset < state->base ||
+        (batch.offset - state->base) % STRIDE || (params[3] != params[4] && batch.offset != state->base))) {
         vkCmdBindVertexBuffers(v->cmd, 0, 1, &batch.page->buffer, &batch.offset);
+        state->vertices = batch.page;
+        state->base = batch.offset;
+    }
     *prev = batch;
     return true;
 }
 
 // The first ten words are the final rounded instance. The remaining words
 // describe the scene viewport, scratch extent and two bottom-origin blit boxes.
-static bool backdrop(struct renderer *v, const uint32_t *p) {
+static bool backdrop(struct renderer *v, struct image **layers, const uint32_t *p) {
     struct image *scene = v->target;
     VkRect2D clip = v->clip;
     VkExtent2D size = {p[14], p[15]};
-    if (!scene || p[16] >= p[18] || p[17] >= p[19] || p[20] >= p[22] || p[21] >= p[23] ||
-        p[22] > size.width || p[23] > size.height) return false;
+    if (!scene || p[16] >= p[18] || p[17] >= p[19] || !size.width || !size.height ||
+        p[20] || p[21] || p[22] != size.width || p[23] != size.height) return false;
     if (p[18] > scene->size.width || p[19] > scene->size.height) {
         v->recreate = true; // Surface changed between layout and acquisition.
         return false;
     }
     if (!v->blur && !pipeline(v, true)) return false;
-    // Keep the last two exact crops. Alternating panels then reuse both
-    // pairs without changing the bilinear clamp at either crop boundary.
-    struct image *active = v->backdrop[0];
-    if (!active || active->size.width != size.width || active->size.height != size.height) {
-        struct image *spare = v->spare[0];
-        if (spare && (spare->size.width != size.width || spare->size.height != size.height))
-            drop_pair(v, v->spare);
-        for (int i = 0; i < 2; i++) {
-            struct image *saved = v->spare[i];
-            v->spare[i] = v->backdrop[i];
-            v->backdrop[i] = saved;
-            if (!saved && !texture(v, &v->backdrop[i], size, BACKDROP)) return false;
-        }
-        v->spare_used = v->backdrop_used;
+    // Match geometry::blur_scale. Do not blit a wide kernel straight to
+    // quarter size: that would miss entire rows and columns of the source.
+    float radius;
+    memcpy(&radius, p + 9, sizeof radius);
+    unsigned factor = radius < 4.f ? 1 : radius < 24.f ? 2 : radius < 48.f ? 4 : 8;
+    unsigned scale = factor > 2 ? factor / 2 : 1;
+    VkExtent2D capture = {size.width * scale, size.height * scale};
+    for (unsigned i = 0; i < 2; ++i) {
+        VkExtent2D need = i ? size : capture;
+        struct image *im = layers[i];
+        if (im && im->size.width == need.width && im->size.height == need.height) continue;
+        retire(v, &layers[i]);
+        if (!texture(v, &layers[i], need, BACKDROP)) return false;
     }
-    v->backdrop_used = v->presented;
     finish_target(v);
     barrier(v, scene, COPY_FROM);
-    barrier(v, v->backdrop[0], TRANSFER);
+    barrier(v, layers[0], TRANSFER);
     VkImageBlit region = {
         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
         .srcOffsets = {{p[16], scene->size.height - p[19], 0}, {p[18], scene->size.height - p[17], 1}},
         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-        .dstOffsets = {{p[20], size.height - p[23], 0}, {p[22], size.height - p[21], 1}},
+        .dstOffsets = {{0, 0, 0}, {capture.width, capture.height, 1}},
     };
-    vkCmdBlitImage(v->cmd, scene->handle, COPY_FROM, v->backdrop[0]->handle, TRANSFER, 1, &region, VK_FILTER_LINEAR);
+    vkCmdBlitImage(v->cmd, scene->handle, COPY_FROM, layers[0]->handle, TRANSFER, 1, &region, VK_FILTER_LINEAR);
     VkViewport viewport = {0, 0, size.width, size.height, 0, 1};
     vkCmdSetViewport(v->cmd, 0, 1, &viewport);
-    v->clip = (VkRect2D){{p[20], size.height - p[23]}, {p[22] - p[20], p[23] - p[21]}};
-    float radius;
-    memcpy(&radius, p + 9, sizeof radius);
+    v->clip = (VkRect2D){.extent = size};
     for (int i = 0; i < 2; i++) {
-        float step[4] = {0, 0, radius / (radius >= 40.f ? 4.f : 2.f), 0};
+        float step[PARAMS] = {0, 0, radius / factor};
         step[i] = 1.f / (i ? size.height : size.width);
-        v->target = v->backdrop[1-i];
+        v->target = layers[1-i];
         v->clearing = true;
-        if (!draw(v, v->backdrop[i], NULL, v->blur, step, (struct batch){.count = 1})) return false;
+        if (!draw(v, layers[i], NULL, v->blur, step, (struct batch){.count = 1})) return false;
         finish_target(v);
     }
     v->target = scene;
@@ -965,23 +977,28 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         struct batch *b = &v->retained[object];
         if (!b->page || b->count != p[0]) return false;
         memcpy(&v->params[3], p + 1, sizeof(float));
+        if (object) v->params[4] = v->params[3];
         struct frame *f = &v->frames[v->slot];
         if (!f->borrowed[object].page) f->borrowed[object] = *b;
         bool ok = draw(v, v->atlas, NULL, v->scene, v->params, *b);
-        v->params[3] = 0;
+        v->params[3] = v->params[4] = 0;
         return ok;
     }
     case 9: case 10: case 12: case 13: {
+        struct image *source = v->atlas;
         if (op == 13) {
             if (bytes != 24 * 4 || !v->target || !v->params[0]) return false;
+            unsigned index = v->next_effect++;
             if (!visible(v)) return true;
-            if (!backdrop(v, p)) return false;
+            struct backdrop *effect = &v->effects[index % 2];
+            if (index >= v->reuse && !backdrop(v, effect->layers, p)) return false;
+            effect->used = v->presented;
+            source = effect->layers[0];
             bytes = STRIDE;
         }
         if (!bytes || bytes > BATCH * STRIDE || bytes % STRIDE || !v->params[0]) return false;
         if (op == 10 && object >= SLOTS) return false;
         if (op == 12 && (!object || object > PHOTO_SLOTS)) return false;
-        struct image *source = op == 13 ? v->backdrop[0] : v->atlas;
         struct image *photo = op == 12 ? v->photos[object-1] : NULL;
         if (op == 12 && !photo) return false;
         // A clipped capture is still needed for future retained draws.
@@ -1003,7 +1020,7 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         if (bytes != 8 || p[1] > 2 || !v->layers[p[1] == 1]) return false;
         if (!v->blur && !pipeline(v, true)) return false;
         struct image *source = v->layers[p[1] == 1];
-        float step[4] = {0};
+        float step[PARAMS] = {0};
         if (p[1] != 2) step[p[1]] = 1.f / (p[1] ? source->size.height : source->size.width);
         return draw(v, source, NULL, v->blur, step, (struct batch){.count = 1});
     }
@@ -1069,6 +1086,12 @@ uint64_t rattle_vk_submit(void *ctx, const uint32_t *commands, uint32_t byte_cou
         v->repair = (VkRect2D){{x, v->extent.height - bottom - h}, {w, h}};
         v->repairing = true;
     }
+    v->next_effect = 0;
+    v->reuse = commands[5];
+    if (v->reuse > 2) return 0;
+    // Even a zero-area repair can be followed by a frame that needs to
+    // sample the same pair on another acquired image.
+    for (unsigned i = 0; i < v->reuse; ++i) v->effects[i].used = v->presented;
     commands += 7;
     byte_count -= 28;
     while (byte_count) {
@@ -1098,14 +1121,16 @@ uint64_t rattle_vk_present(void *ctx) {
         VkViewport viewport = {0, 0, v->extent.width, v->extent.height, 0, 1};
         vkCmdSetViewport(v->cmd, 0, 1, &viewport);
         v->clearing = true;
-        if (!draw(v, v->canvas, NULL, v->blur, (float[4]){0}, (struct batch){.count = 1})) return 0;
+        if (!draw(v, v->canvas, NULL, v->blur, (float[PARAMS]){0}, (struct batch){.count = 1})) return 0;
         finish_target(v);
     }
     // With empty damage there is no pass or layout transition, but the
     // acquire/present semaphores must still be consumed and signalled.
     if (im->layout != PRESENT) barrier(v, im, PRESENT);
-    if (v->spare[0] && v->presented - v->spare_used >= 4) drop_pair(v, v->spare);
-    if (v->backdrop[0] && v->presented - v->backdrop_used >= 4) drop_pair(v, v->backdrop);
+    for (unsigned i = 0; i < 2; ++i) {
+        struct backdrop *effect = &v->effects[i];
+        if (effect->layers[0] && v->presented - effect->used >= 4) drop_pair(v, effect->layers);
+    }
     struct frame *f = &v->frames[v->slot];
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo submit = {INFO(SUBMIT_INFO), .waitSemaphoreCount = 1, .pWaitSemaphores = &f->available,

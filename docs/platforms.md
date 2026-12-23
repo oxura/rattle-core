@@ -110,6 +110,8 @@ In the [installed kit](installation.md#move-the-android-sdk-to-another-machine),
 
 For optimized builds the APK builder runs the original compiler's MIR optimizer and checks its rewrites against the input bodies. This does not use the x86-only optimizing machine-code backend. Compare with `./ports/android/apk.py examples/tasks.rt --no-optimize` when investigating size or code generation; both commands replace the same output APK. Rebuild the cross-linker with `./ports/arm64/setup.sh` if coming from an older checkout.
 
+In a portable SDK Release build, optimization spans the app, UI library and model adapter. The prebuilt platform host remains a separate library. Debug and hot updates keep the model boundary and favor edit latency. The direct emitter can vectorize unit-stride unsigned reductions, counts and some single-buffer updates with NEON. It retains a scalar tail and declines unsupported control flow, strides and multi-buffer updates. See [the differential checks](../ports/android/bench/README.md#arm64-code-generation) for scope and reproduction.
+
 ### Native scenes and accessibility
 
 With the [Android SDK](installation.md#install-the-android-sdk) installed, extract the [Lighttable example](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.6/lighttable-example-0.2.0-rc.6.zip) or use a checkout. From the root, with an authorized ARM64 test device connected:
@@ -144,6 +146,8 @@ The [native host](../ports/android/src/native.rt) uses Android's `NativeActivity
 The APK contains one native library and no application Java classes. This does **not** remove the Android framework or ART. The [renderer](../ports/android/src/display.rt) assembles short ASCII numbers, percentages and numbered labels from cached glyphs and prefix runs. By default a [JNI adapter](../ports/android/masks.c) obtains glyph coverage, fractional advances and vector drawables from Android. Shaders ship as assets.
 
 The default GLES renderer starts loading the driver while Android prepares the window. On a surface change it releases the window and its buffers but can keep an idle EGL context, shaders and atlas for the next surface. This trades some background memory for faster resume. A low-memory callback while detached, a lost context or a changed atlas width discards the cache.
+
+The native host schedules one-shot Choreographer callbacks. On Android 13 and newer it samples motion at the preferred presentation time; older devices use the frame timestamp. A photo still decoding does not request continuous frames. The worker wakes the looper on completion. Single-line text can reuse a measured mask when it fits another width. Ellipsized and wrapped layouts keep their width constraint, and density or font-scale changes invalidate the masks. See [idle measurements](../ports/android/bench/README.md#idle-and-active-rendering).
 
 This mode is experimental. Set `Application::scene_only()` to true and emit only scenes. A widget app launched this way quits with a `Rattle` logcat error. Use the default host for a screen reader's virtual view hierarchy, inline editable fields, mixed screens or background scene work. Model updates and durable saves run on the native looper; blocking work delays input. `--probe` tests a separate static build of the same model, not the window or renderer.
 

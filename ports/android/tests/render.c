@@ -49,6 +49,7 @@ static void decoded(struct photo *p) {
     p->width = p->height = 128;
     p->rgba = calloc(128 * 128, 4);
     *(uint8_t *)p->rgba = p->path[7];
+    notify(&cache);
 }
 
 // Move a full viewport by one tile. Finish each decode between frames;
@@ -72,6 +73,26 @@ static unsigned tiles(unsigned first) {
     return cold;
 }
 
+// At a scrolling edge, all GPU slots were used last frame. A decoded
+// hint has to wait for present; no decoder will run again to wake us.
+static void deferred_ready(void) {
+    eventfd_t wakes;
+    assert(!eventfd_read(cache.ready, &wakes) && wakes == 2); // one per cold set
+    uint8_t id = 18;
+    assert(!rattle_photo(&cache, (uintptr_t)&cache, &id, PHOTO_HINT | 1));
+    struct photo *hint = &cache.photos[PHOTO_SLOTS];
+    assert(hint->state == QUEUED);
+    decoded(hint);
+    assert(eventfd_read(cache.ready, &wakes) < 0 && errno == EAGAIN);
+    assert(!rattle_photo(&cache, (uintptr_t)&cache, &id, 1));
+    for (uint8_t i = 1; i < PHOTO_SLOTS; i++) assert(rattle_photo(&cache, (uintptr_t)&cache, &i, 1));
+    assert(cache.waiting == 1 && hint->state == READY);
+    rattle_images_presented(&cache);
+    assert(!eventfd_read(cache.ready, &wakes) && wakes == 1);
+    assert(hint->state == EMPTY && rattle_photo(&cache, (uintptr_t)&cache, &id, 1) >> 32 == 1);
+    rattle_images_presented(&cache);
+}
+
 static uint8_t wire[65536];
 static unsigned length;
 static void record(uint8_t kind, uint32_t x, uint32_t size, const void *payload, uint16_t n) {
@@ -85,9 +106,32 @@ static void record(uint8_t kind, uint32_t x, uint32_t size, const void *payload,
     length += 11 + n;
 }
 
-// Positive = photo ID, negative = label ID, zero = shape, -1000/-1001 = shadows.
+// Positive = photo ID, negative = label ID, zero = shape,
+// -1000/-1001 = shadows, -2000 = exact color and translated y.
 static int order[1024];
-static unsigned total, drawn, batches, stream_bytes, mask_bytes, label, uv[600];
+static unsigned total, drawn, batches, stream_bytes, mask_bytes, label, uv[600], raster_calls;
+static unsigned captured, replayed, instance_bytes, instances, backdrops;
+static struct { unsigned count; uint32_t words[512 * 10]; } slots[9];
+static struct { uint32_t color; int y; } marker[1024];
+
+static void expect(uint32_t color, int y) {
+    assert(total < sizeof order / sizeof *order);
+    marker[total].color = color;
+    marker[total].y = y;
+    order[total++] = -2000;
+}
+static void shape(unsigned x, unsigned y, unsigned w, unsigned h, uint32_t color, uint32_t effect) {
+    uint32_t material[] = {color, color, effect};
+    record(32, y << 16 | x, h << 16 | w, material, sizeof material);
+}
+static void brush(unsigned x, unsigned y, unsigned w, unsigned h, uint32_t end, uint32_t effect) {
+    uint8_t payload[13];
+    uint32_t stops[] = {0xff2468ac, end};
+    memcpy(payload, stops, 8);
+    payload[8] = 1;
+    memcpy(payload + 9, &effect, 4);
+    record(60, y << 16 | x, h << 16 | w, payload, sizeof payload);
+}
 static void panel(void) {
     length = 0;
     total = 1; // stationary page background
@@ -100,16 +144,24 @@ static void photo(unsigned id) {
     record(50, 0, 16 << 16 | 16, payload, sizeof payload);
     order[total++] = id;
 }
-static void text(unsigned id) {
+static void caption(unsigned id, unsigned x, unsigned y, unsigned h) {
     char buf[32];
     int n = snprintf(buf, sizeof buf, "tile:%03u", id);
-    record(26, 0, 16 << 16 | 50, buf, n);
+    record(26, y << 16 | x, h << 16 | 50, buf, n);
+}
+static void text(unsigned id) {
+    caption(id, 0, 0, 16);
     order[total++] = -(int)id;
 }
 
 uint64_t rattle_model(uint8_t *data, uint64_t op, uint32_t a, uint32_t b) {
     if (op == 6) return 2;
-    if (op == 5) return 0;
+    if (op == 5 || op == 10) return 0;
+    if (op == 11) return (1ull << 32) | (400 - ((uint32_t *)data)[1]); // scroll delta
+    if (op == 18) {
+        memcpy(data, wire, length);
+        return (1ull << 60) | length; // PATCH
+    }
     assert(op == 0 && a && !b);
     memcpy(data, wire, length);
     return length;
@@ -123,14 +175,15 @@ bool rattle_edit(struct host *, uint32_t, const uint8_t *, uint32_t, const uint8
                  uint32_t, uint32_t, const int32_t *) { abort(); }
 unsigned rattle_schedule(struct host *h, unsigned id, unsigned n) { assert(h->engine && !id && !n); return 1; }
 uint64_t rattle_mask(struct host *h, const uint8_t *s, uint32_t n, uint32_t style, int width) {
-    assert(h->engine && !style && width == 50 && n == 8 && !memcmp(s, "tile:", 5));
+    assert(h->engine && (!style || style == 512) && width == 50 && n == 8 && !memcmp(s, "tile:", 5));
+    ++raster_calls;
     label = (s[5]-'0') * 100 + (s[6]-'0') * 10 + s[7]-'0';
-    return 8 << 16 | 22;
+    return (label == 599 ? 600 : 8) << 16 | 22;
 }
 int rattle_upload(struct host *h, uint64_t texture, int x, int y) {
     assert(h->engine && texture == (uintptr_t)&cache && label < 600);
     uv[label] = (y+1) << 16 | (x+1);
-    mask_bytes += 24 * 10;
+    mask_bytes += 24 * (label == 599 ? 602 : 10);
     return 1;
 }
 
@@ -146,6 +199,12 @@ uint64_t rattle_vk_present(void *ctx) {
     drawn = 0;
     return 1;
 }
+static float scalar(uint32_t bits) {
+    float f;
+    memcpy(&f, &bits, sizeof f);
+    return f;
+}
+
 uint64_t rattle_vk_submit(void *ctx, const uint32_t *p, uint32_t bytes) {
     assert(ctx == &cache && bytes >= 28);
     memcpy(&repair, p, sizeof repair);
@@ -154,26 +213,55 @@ uint64_t rattle_vk_submit(void *ctx, const uint32_t *p, uint32_t bytes) {
         assert(bytes >= 12 && p[2] <= bytes-12);
         bytes -= 12 + p[2];
         if (*p == 4) memset(uv, 0, sizeof uv);
-        if (*p != 9 && *p != 12) { assert(*p <= 6); continue; }
+        if (*p == 13) {
+            assert(p[2] == 24 * 4 && drawn == 2);
+            ++backdrops;
+            continue;
+        }
+        if (*p < 9) { assert(*p <= 6); continue; }
         ++batches;
-        assert(p[2] && p[2] <= 512 * 40 && !(p[2] % 40));
-        for (unsigned i = 0; i < p[2]/40; ++i) {
-            const uint32_t *q = p + 3 + 10*i;
+        const uint32_t *q = p + 3;
+        unsigned count = p[2] / 40;
+        float delta = 0;
+        if (*p == 11) {
+            assert(p[1] < 9 && p[2] == 8 && p[3] && p[3] == slots[p[1]].count);
+            q = slots[p[1]].words;
+            count = p[3];
+            delta = scalar(p[4]);
+            ++replayed;
+        } else {
+            assert(*p == 9 || *p == 10 || *p == 12);
+            assert(count && count <= 512 && !(p[2] % 40));
+            instance_bytes += p[2];
+            if (*p == 10) {
+                assert(p[1] < 9);
+                slots[p[1]].count = count;
+                memcpy(slots[p[1]].words, q, p[2]);
+                ++captured;
+            }
+        }
+        instances += count;
+        for (unsigned i = 0; i < count; ++i, q += 10) {
             assert(drawn < total);
+            // Only the first instance of slot zero is stationary.
+            float y = scalar(q[1]) + (p[1] || i ? delta : 0);
+            if (!drawn) assert(y == 0);
             int id = order[drawn++];
-            if (id > 0) {
+            if (id == -2000) {
+                assert(q[6] == marker[drawn-1].color && y == marker[drawn-1].y);
+            } else if (id > 0) {
                 assert(*p == 12 && p[1] && p[1] <= PHOTO_SLOTS && textures[p[1]-1] == (unsigned)id);
                 assert(q[8] == 0x40800000 && q[9] == 0xbf800000); // radius 4, photo sampling
             } else if (id == -1000) assert(q[9] == 0x40000000); // softness 2
             else if (id == -1001) assert(q[5] >> 16 == 65535 && q[9] == 0x40800000);
-            else if (id < 0) assert(q[4] && q[4] == uv[-id] && q[5] == (8 << 16 | 22));
+            else if (id < 0) assert(q[4] && q[4] == uv[-id] && q[5] == ((id == -599 ? 600u : 8u) << 16 | 22));
             else assert(!q[5] && !q[9]);
         }
     }
     return 1;
 }
 
-static struct host host = {.width = 628, .height = 720, .dpi = 160, .font = 100};
+static struct host host = {.width = 628, .height = 720, .dpi = 160, .font = 100, .other = -1};
 static void event(unsigned op, unsigned a) { assert(rattle_entry((uint8_t *)&host, op, a, 0) == 1); }
 static void show(void) {
     wire[length++] = 0;
@@ -188,6 +276,18 @@ static void show(void) {
         event(19, length);
         event(6, 0);
     }
+}
+
+static void patch(void) {
+    wire[length++] = 0;
+    assert(rattle_entry((uint8_t *)&host, 16, 1, 0) == 3);
+    event(6, 0);
+}
+static void scroll(int dy) {
+    assert(rattle_entry((uint8_t *)&host, 10, 150, 400) == 3);
+    assert(rattle_entry((uint8_t *)&host, 11, 150, 400 - dy) == 3);
+    assert(rattle_entry((uint8_t *)&host, 13, 0, 0) == 3);
+    event(6, 0);
 }
 
 static void moving(unsigned x) {
@@ -259,6 +359,214 @@ static void damage(void) {
     age = 0;
 }
 
+static void occlusion(void) {
+    panel();
+    shape(16, 16, 20, 20, 0xffaa1100, 0);
+    brush(0, 0, 120, 80, 0xfe345678, 0);
+    expect(0xffaa1100, 28); // translucent gradient stop
+    expect(0xff2468ac, 12);
+    show();
+
+    panel();
+    shape(16, 16, 20, 20, 0xffaa1100, 0);
+    brush(0, 0, 120, 80, 0xff345678, 2 << 16);
+    expect(0xffaa1100, 28); // outline, not an opaque fill
+    expect(0xff2468ac, 12);
+    show();
+
+    panel();
+    shape(2, 2, 8, 8, 0xff112233, 0);
+    shape(30, 16, 20, 20, 0xffaa1100, 2 << 16);
+    uint32_t shadow[] = {0x88001122, 4 << 16 | 2, (uint16_t)-40, 2};
+    record(61, 24 << 16 | 32, 16 << 16 | 16, shadow, sizeof shadow);
+    brush(0, 0, 120, 80, 0xff345678, 40);
+    expect(0xff112233, 14); // corner is not inside the round panel
+    order[total++] = -1000; // the covered caster's shadow escapes
+    order[total++] = -1001; // signed offset extends past the left edge
+    expect(0xff2468ac, 12);
+    show();
+
+    panel();
+    caption(5, 25, 3, 2); // the eight-pixel mask extends above the opaque interior
+    caption(6, 25, 20, 16);
+    shape(0, 0, 100, 48, 0xff112233, 0);
+    order[total++] = -5;
+    expect(0xff112233, 12);
+    show();
+
+    panel();
+    shape(30, 16, 20, 20, 0xffaa1100, 0);
+    uint32_t blur = 12 << 16;
+    record(59, 0, 80 << 16 | 180, &blur, sizeof blur);
+    shape(40, 16, 20, 20, 0xff00aa11, 0);
+    brush(0, 0, 120, 80, 0xff345678, 0);
+    expect(0xffaa1100, 28); // required by the intervening backdrop
+    expect(0xff2468ac, 12);
+    show();
+    assert(backdrops == 1);
+
+    panel();
+    shape(30, 16, 20, 20, 0xffaa1100, 0);
+    brush(0, 0, 120, 80, 0xff345678, 0);
+    expect(0xff2468ac, 12);
+    show();
+    length = 0;
+    total = 1;
+    record(53, 0, 640 << 16 | 580, NULL, 0);
+    record(54, 128 << 16 | 100, 0, NULL, 0);
+    record(23, 1, 0, NULL, 0);
+    record(25, 580, 640, NULL, 0);
+    shape(30, 16, 20, 20, 0xffaa1100, 0);
+    brush(0, 0, 120, 80, 0xff345678, 0);
+    expect(0x80aa1100, 28); // the patch faded the whole row
+    expect(0x802468ac, 12);
+    patch();
+    event(6, 0);
+}
+
+static void covered_text(void) {
+    host.height = 2400;
+    length = 0;
+    total = 1;
+    record(35, 0, 5, NULL, 0);
+    record(23, 1, 0, NULL, 0);
+    record(25, 580, 2352, NULL, 0);
+    for (unsigned i = 0; i < 24; ++i) {
+        uint32_t type[] = {0xff123456, 9};
+        char caption[24];
+        memcpy(caption, type, sizeof type);
+        snprintf(caption + 8, 16, "tile:%03u", i + 501);
+        record(39, (1060 + i/6*50) << 16 | (32 + i%6*85), 16 << 16 | 50, caption, 16);
+    }
+    brush(0, 0, 580, 2352, 0xffabcdef, 12);
+    expect(0xff2468ac, 12);
+    raster_calls = mask_bytes = instances = 0;
+    show();
+    printf("Opaque sheet, 24 cold captions: %u instances, %u raster calls, %u mask bytes\n",
+           instances, raster_calls, mask_bytes);
+    assert(instances == 2 && !raster_calls && !mask_bytes);
+    host.height = 720;
+}
+
+static void expected_cards(int scroll_y) {
+    total = 1;
+    for (int i = 0; i < 18; i++) {
+        int top = 12 + 96*i - scroll_y;
+        if (top >= 720 || top + 96 <= 0) continue;
+        expect(0xff2468ac, top + 10);
+        for (int j = 0; j < 12; j++) expect(0xff220000 + 32*i + j, top + 64);
+        order[total++] = -(10 + i);
+    }
+}
+
+static void cards(void) {
+    length = 0;
+    record(35, 0, 6, NULL, 0);
+    for (unsigned i = 0; i < 18; ++i) {
+        if (!(i % 6)) record(52, i/6 + 1, 0, NULL, 0);
+        record(23, 10 + i, 0, NULL, 0);
+        record(25, 580, 96, NULL, 0);
+        // A sheet covers the chart and its title, not the footer.
+        for (unsigned j = 0; j < 24; ++j)
+            shape(40 + j%12*32, 20 + j/12*14, 18, 8, 0xff110000 + 32*i + j, 2);
+        caption(100 + i, 430, 18, 16);
+        brush(16, 10, 478, 44, 0xff345678, 4);
+        for (unsigned j = 0; j < 12; ++j) shape(96 + j*36, 64, 24, 8, 0xff220000 + 32*i + j, 2);
+        caption(10 + i, 20, 60, 16);
+    }
+    expected_cards(0);
+    show();
+    captured = replayed = instances = instance_bytes = stream_bytes = 0;
+    clock_t start = clock();
+    for (int i = 1; i <= 120; i++) {
+        expected_cards(2*i);
+        scroll(2);
+    }
+    printf("18 layered cards, 120 scroll frames: %u captures, %u replays, %u instances, "
+           "%u streamed instance bytes, %u command bytes, %ld QEMU CPU us/frame\n",
+           captured, replayed, instances, instance_bytes, stream_bytes,
+           (long)((clock() - start) * 1000000 / CLOCKS_PER_SEC / 120));
+    assert(captured && replayed > 200 && instance_bytes < 30000);
+    // Traverse the same visibility boundaries in reverse.
+    for (int i = 119; i >= 0; i--) {
+        expected_cards(2*i);
+        scroll(-2);
+    }
+}
+
+static void expected_chart(int scroll_y) {
+    total = 1;
+    for (int i = 0; i < 620; i++) expect(0xff001000 + i, 20 + i/25*24 - scroll_y);
+    expect(0xff557799, 648 - scroll_y);
+}
+
+static void chart(unsigned groups) {
+    bool grouped = groups != 0;
+    length = 0;
+    record(35, 0, 7 + groups, NULL, 0);
+    if (grouped) record(52, 3, 0, NULL, 0);
+    record(23, 11, 0, NULL, 0);
+    record(25, 580, 624, NULL, 0);
+    for (unsigned i = 0; i < 620; i++)
+        shape(12 + i%25*21, 8 + i/25*24, 19, 14, 0xff001000 + i, 3);
+    if (grouped) record(52, 1, 0, NULL, 0); // reserved; the first group cannot borrow it
+    record(23, 12, 0, NULL, 0);
+    record(25, 580, 600, NULL, 0);
+    shape(24, 12, 240, 28, 0xff557799, 4);
+    if (groups == 8) {
+        for (unsigned i = 2; i <= 8; i++) if (i != 3) record(52, i, 0, NULL, 0);
+    }
+    expected_chart(0);
+    show();
+    if (groups == 8) {
+        // No spare slot for the chart. Stream the entire chart again,
+        // not a retained suffix, and still reuse the smaller second group.
+        captured = replayed = instance_bytes = 0;
+        event(6, 0);
+        assert(!captured && replayed == 1 && instance_bytes == 621 * 40);
+        return;
+    }
+    unsigned warm = allocs, growth = resizes;
+    captured = replayed = instances = instance_bytes = stream_bytes = 0;
+    clock_t start = clock();
+    for (int i = 1; i <= 90; i++) {
+        expected_chart(2*i);
+        scroll(2);
+    }
+    printf("622 instances, 90 %s scroll frames: %u captures, %u replays, %u streamed instance bytes, "
+           "%u command bytes, %ld QEMU CPU us/frame\n", grouped ? "group" : "page", captured,
+           replayed, instance_bytes, stream_bytes, (long)((clock() - start) * 1000000 / CLOCKS_PER_SEC / 90));
+    assert(instances == 622 * 90 && !captured && replayed == (grouped ? 3 : 2) * 90);
+    assert(instance_bytes == (grouped ? 40 : 0) * 90 && warm == allocs && growth == resizes);
+}
+
+static void recycle(void) {
+    length = 0;
+    total = 1;
+    record(35, 0, 9, NULL, 0);
+    record(52, 1, 0, NULL, 0);
+    record(23, 1, 0, NULL, 0);
+    record(25, 580, 60, NULL, 0);
+    text(570);
+    record(52, 2, 0, NULL, 0);
+    record(23, 2, 0, NULL, 0);
+    record(25, 580, 620, NULL, 0);
+    show();
+    replayed = captured = 0;
+    length = 0;
+    record(23, 2, 0, NULL, 0);
+    record(25, 580, 620, NULL, 0);
+    shape(16, 0, 8, 8, 0xff123456, 0);
+    expect(0xff123456, 72);
+    text(599); // forces atlas growth in the middle of the second group
+    patch();
+    assert(replayed == 1 && !captured && !uv[570]);
+    event(6, 0);
+    assert(uv[570] && captured == 2 && replayed == 1);
+    event(6, 0);
+    assert(replayed == 3 && captured == 2);
+}
+
 static void lookahead(void) {
     panel();
     photo(2);
@@ -287,6 +595,8 @@ static void lookahead(void) {
 }
 
 int main(void) {
+    cache.ready = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    assert(cache.ready >= 0);
     assert(tiles(2) == PHOTO_SLOTS && !tiles(2));
     photo_bytes = 0;
     unsigned cold = tiles(1);
@@ -294,6 +604,7 @@ int main(void) {
     unsigned replaced = photo_bytes;
     printf("12 visible 128x128 photos, one leading insert: %u cold, %u RGBA bytes\n", cold, replaced);
     assert(cold == 1 && replaced == 128 * 128 * 4);
+    deferred_ready();
     panel();
     for (unsigned i = 1; i <= 6; i++) {
         for (unsigned j = 0; j < 8; j++) {
@@ -342,8 +653,16 @@ int main(void) {
     event(6, 0);
     assert(!mask_bytes);
     damage();
+    occlusion();
+    covered_text();
+    cards();
+    chart(0);
+    chart(2);
+    chart(8);
+    recycle();
     lookahead();
     event(8, 0);
+    close(cache.ready);
     assert(allocs == frees);
     printf("Rattle allocations at teardown: %u allocated, %u resized, %u freed\n", allocs, resizes, frees);
     for (unsigned alignment = 8; alignment <= 64; alignment *= 8) {

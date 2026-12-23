@@ -8,14 +8,13 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-import statistics
 import subprocess
 import time
 from contextlib import ExitStack
 from zipfile import ZipFile
 
 from atlas import BENCH, ROOT, replace
-from atlas_run import process_time
+from atlas_run import HostGPU, process_time
 import measure
 
 APPS = {'rattle': 'org.oxura.bench.formart/org.oxura.rattle.DeviceActivity',
@@ -118,6 +117,30 @@ def tap(pulse, box):
     return int(measure.shell(f'{pulse} tap {(x+right)//2} {(y+bottom)//2}'))
 
 
+def idle(package, layer, seconds, gpu):
+    # Only count new presentations. A fresh SurfaceFlinger query can include
+    # old buffers, and an empty history on a destroyed surface isn't idleness.
+    period, shown = measure.timings(layer)
+    last = shown[-1]
+    pid, cpu, clock = process_time(package)
+    meter = HostGPU(gpu)
+    meter.sample()
+    frames = 0
+    for _ in range(seconds * 4):
+        time.sleep(.25)
+        meter.sample()
+        hz, shown = measure.timings(layer)
+        if not shown or shown[-1] < last or (len(shown) >= 126 and shown[0] > last):
+            raise RuntimeError('lost idle presentation history')
+        frames += sum(t > last for t in shown)
+        last = shown[-1]
+    current, end, stop = process_time(package)
+    if current != pid or end < cpu or stop <= clock:
+        raise RuntimeError('lost idle CPU counter')
+    return dict(frames=frames, duration_s=round(stop - clock, 2), cpu_ms=round(1000 * (end - cpu)),
+                start_period_ns=period, end_period_ns=hz, **meter.finish())
+
+
 def run_one(args, pulse, component):
     pkg = component.split('/')[0]
     shell = measure.shell
@@ -131,6 +154,8 @@ def run_one(args, pulse, component):
     result = dict(activity_ms=int(re.search(r'TotalTime: (\d+)', launch)[1]),
                   first_buffer_ms=round(initial[0] / 1e6 - float(launch.split()[0]) * 1000),
                   home_pss_kib=measure.pss_kib(pkg))
+    if args.idle:
+        result['idle'] = idle(pkg, layer, args.idle, args.host_gpu)
     # Timed second pass: the data already exists and the worker pool has run.
     tap(pulse, find(home, 'Recalculate'))
     nodes = measure.controls()
@@ -152,17 +177,14 @@ def run_one(args, pulse, component):
     bottom = (lower[1] + lower[3]) // 2
     if bottom <= y:
         raise RuntimeError('four visible rows required')
-    gpu = []
-    def sample():
-        if args.host_gpu:
-            gpu.append(int((args.host_gpu / 'gpu_busy_percent').read_text()))
+    meter = HostGPU(args.host_gpu)
     mem = [measure.pss_kib(pkg)]
-    before = measure.thermal()
+    before = None if args.emulator else measure.thermal()
     windows = []
     for i in range(args.windows):
         command = f'{pulse} {bottom} {y} {x} scroll {args.seconds}'
         pid, cpu, clock = process_time(pkg)
-        data = measure.presentations(command, layer, period, args.seconds, sample)
+        data = measure.presentations(command, layer, period, args.seconds, meter.sample)
         current, end, stop = process_time(pkg)
         if pid != current or end < cpu or stop <= clock:
             raise RuntimeError('lost process or CPU counter')
@@ -171,9 +193,8 @@ def run_one(args, pulse, component):
         mem.append(measure.pss_kib(pkg))
     if not any('#' in text for text in measure.controls()):
         raise RuntimeError('list no longer visible')
-    result.update(windows=windows, pss_kib=mem, thermal_before=before, thermal_after=measure.thermal())
-    if gpu:
-        result['host_gpu_busy_pct'] = round(statistics.mean(gpu), 2)
+    result.update(windows=windows, pss_kib=mem, thermal_before=before,
+                  thermal_after=None if args.emulator else measure.thermal(), **meter.finish())
     # PSS can grow on cache warm-up. Flag sustained growth only across
     # multiple later windows. This is a leak signal, not proof of a leak.
     if len(mem) >= 5 and all(b > a for a, b in zip(mem[1:], mem[2:])) and mem[-1] - mem[1] > args.max_growth_kib:
@@ -188,7 +209,7 @@ def run(work, args):
     measure.args = args
     adb = ['adb', '-s', args.serial]
     abi = measure.shell('getprop ro.product.cpu.abi').strip()
-    emulator = measure.shell('getprop ro.kernel.qemu').strip() == '1'
+    args.emulator = emulator = measure.shell('getprop ro.kernel.qemu').strip() == '1'
     if abi != report['abi'] or args.host_gpu and not emulator:
         raise ValueError('use the primary ABI; host GPU sampling is only for an emulator')
     device = dict(abi=abi, emulator=emulator, model=measure.shell('getprop ro.product.model').strip(),
@@ -237,10 +258,11 @@ if __name__ == '__main__':
     trial.add_argument('--max-growth-kib', type=int, default=16384)
     trial.add_argument('--max-p99-ms', type=float)
     trial.add_argument('--host-gpu', type=Path)
+    trial.add_argument('--idle', type=int, default=0, help='measure settled home in seconds before input')
     options = parser.parse_args()
     if options.mode == 'build':
         build(options.work.resolve(), options)
-    elif options.runs < 1 or options.windows < 1 or options.seconds not in range(1, 600, 2):
+    elif options.idle < 0 or options.runs < 1 or options.windows < 1 or options.seconds not in range(1, 600, 2):
         parser.error('use positive runs/windows and odd seconds from 1 through 599')
     else:
         run(options.work.resolve(), options)

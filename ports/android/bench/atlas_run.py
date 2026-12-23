@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from itertools import pairwise
 import json
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import struct
 from statistics import median
 import subprocess
 from threading import Thread
+import time
 from urllib.parse import parse_qs, urlsplit
 
 from atlas import APPS, PORT
@@ -45,29 +47,51 @@ def process_time(package):
     return (stat.split()[0], fields[19]), (int(fields[11]) + int(fields[12])) / int(hz), float(uptime.split()[0])
 
 
+class HostGPU:
+    """Optional whole-board samples, never guest device or per-app energy."""
+    def __init__(self, sensor):
+        self.sensor = sensor
+        self.power = next(sensor.glob('hwmon/hwmon*/power1_average'), None) if sensor else None
+        self.temp = next(sensor.glob('hwmon/hwmon*/temp1_input'), None) if sensor else None
+        self.busy = []
+        self.watts = []
+        self.temps = []
+
+    def sample(self):
+        if self.sensor:
+            self.busy.append(int((self.sensor / 'gpu_busy_percent').read_text()))
+        if self.power:
+            self.watts.append((time.monotonic(), int(self.power.read_text()) / 1e6))
+        if self.temp:
+            self.temps.append(int(self.temp.read_text()) / 1000)
+
+    def finish(self):
+        if not self.busy:
+            return {}
+        stats = dict(host_gpu_busy_pct=round(sum(self.busy) / len(self.busy), 2), host_samples=len(self.busy))
+        if len(self.watts) > 1:
+            # Integrate over the actual sample span, not the requested gesture duration.
+            seconds = self.watts[-1][0] - self.watts[0][0]
+            joules = sum((b-a) * (u+v) * .5 for (a, u), (b, v) in pairwise(self.watts))
+            stats.update(host_gpu_watts=round(joules / seconds, 2), host_gpu_joules_est=round(joules, 2),
+                         host_sample_s=round(seconds, 3))
+        if self.temps:
+            stats.update(host_gpu_start_c=self.temps[0], host_gpu_peak_c=max(self.temps), host_gpu_end_c=self.temps[-1])
+        return stats
+
+
 def scroll(package, layer, period):
     args = measure.args
-    gpu, power = [], []
-    sensor = args.host_gpu
-    meter = next(sensor.glob('hwmon/hwmon*/power1_average'), None) if sensor else None
-
-    def sample():
-        if sensor:
-            gpu.append(int((sensor / 'gpu_busy_percent').read_text()))
-        if meter:
-            power.append(int(meter.read_text()))
+    meter = HostGPU(args.host_gpu)
 
     app, cpu, start = process_time(package)
     command = f'CLASSPATH=/data/local/tmp/pulse.jar app_process /system/bin Pulse 1050 850 370 scroll {args.scroll_seconds}'
-    stats = measure.presentations(command, layer, period, args.scroll_seconds, sample)
+    stats = measure.presentations(command, layer, period, args.scroll_seconds, meter.sample)
     current, total, stop = process_time(package)
     if current != app or total < cpu or stop <= start:
         raise RuntimeError('application restarted or CPU counter reset')
     stats['cpu_pct_one_core'] = round(100 * (total - cpu) / (stop - start), 2)
-    if gpu:
-        stats['host_gpu_busy_pct'] = round(sum(gpu) / len(gpu), 2)
-    if power:
-        stats['host_gpu_watts'] = round(sum(power) / len(power) / 1e6, 2)
+    stats.update(meter.finish())
     return stats
 
 

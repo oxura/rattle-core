@@ -6,6 +6,8 @@
 - Preview destinations on interactive drags, link elements across screens, stagger entrances and collapse headers. Native scenes support logical RTL layout, reusable themes and more keyboard types.
 - Repair previously presented Vulkan images, prefetch nearby photos and trim idle textures. Run the [Forma comparison](docs/platforms.md#forma) on a dedicated Android device without root.
 - Use APK v2 signing for local debug builds and a private close-notified pipe/file exchange for Hot Reload. Release signing is unchanged.
+- Optimize portable Release models across modules and use NEON for eligible unsigned loops. [Compare ARM64 code generation](ports/android/bench/README.md#arm64-code-generation) against the LLVM path, Rust and Clang.
+- Keep fling distances consistent across frame rates, wake on photo completion instead of polling, and invalidate cached text when the system font scale changes. Measure [idle presentations and host GPU counters](ports/android/bench/README.md#idle-and-active-rendering) separately.
 
 ## Android SDK 0.2.0-rc.6
 

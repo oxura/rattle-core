@@ -47,8 +47,6 @@ unsafe extern "C" {
     fn glCheckFramebufferStatus(target: u32) -> u32;
     fn glBlitFramebuffer(x0: i32, y0: i32, x1: i32, y1: i32, left: i32, bottom: i32,
                          right: i32, top: i32, mask: u32, filter: u32);
-    fn glIsEnabled(cap: u32) -> u8;
-    fn glGetIntegerv(name: u32, values: *mut i32);
     fn glViewport(x: i32, y: i32, w: i32, h: i32);
     fn glScissor(x: i32, y: i32, w: i32, h: i32);
     fn glClearColor(r: f32, g: f32, b: f32, a: f32);
@@ -142,11 +140,11 @@ impl Resources {
 // Separate from the transition layers: a captured page may itself contain
 // glass. These names belong to the native EGL context, not the Java header.
 struct Backdrop {
-    fbo: u32, layers: [u32; 2], width: u32, height: u32, idle: u32,
+    fbo: u32, layers: [u32; 2], width: u32, height: u32, scale: u32, idle: u32,
 }
 
 impl Backdrop {
-    fn new() -> Self { Self { fbo: 0, layers: [0; 2], width: 0, height: 0, idle: 0 } }
+    fn new() -> Self { Self { fbo: 0, layers: [0; 2], width: 0, height: 0, scale: 0, idle: 0 } }
 
     fn presented(&mut self) {
         if self.fbo == 0 { return; }
@@ -160,10 +158,13 @@ impl Backdrop {
         }
     }
 
-    unsafe fn capture(&mut self, p: &[u32], blur: (u32, i32, i32)) -> bool {
+    unsafe fn capture(&mut self, p: &[u32], blur: (u32, i32, i32), clipped: bool) -> bool {
         const DRAW: u32 = 0x8ca9;
         let (program, step, radius) = blur;
         let (w, h) = (p[14], p[15]);
+        let pixels = f32::from_bits(p[9]);
+        let factor = geometry::blur_scale(pixels);
+        let scale = (factor / 2).max(1);
         self.idle = 0;
         unsafe {
             if self.fbo == 0 {
@@ -173,41 +174,36 @@ impl Backdrop {
             // Leave READ bound to the current scene. Copy only the padded
             // region; a modal scissor must not cut off the kernel's inputs.
             glBindFramebuffer(DRAW, self.fbo);
-            if self.width != w || self.height != h {
+            if self.width != w || self.height != h || self.scale != scale {
                 for i in [1, 0] {
-                    texture(self.layers[i], w, h, false);
+                    let s = if i == 0 { scale } else { 1 };
+                    texture(self.layers[i], w * s, h * s, false);
                     glFramebufferTexture2D(DRAW, 0x8ce0, TEXTURE, self.layers[i], 0);
                     if glCheckFramebufferStatus(DRAW) != 0x8cd5 { return false; }
                 }
                 self.width = w;
                 self.height = h;
+                self.scale = scale;
             }
-            let clipped = glIsEnabled(SCISSOR) != 0;
-            let mut clip = [0; 4];
-            if clipped {
-                glGetIntegerv(0x0c10, clip.as_mut_ptr());
-                glDisable(SCISSOR);
-            }
+            if clipped { glDisable(SCISSOR); }
             glBlitFramebuffer(p[16] as i32, p[17] as i32, p[18] as i32, p[19] as i32,
-                              p[20] as i32, p[21] as i32, p[22] as i32, p[23] as i32, 0x4000, 0x2601);
+                              0, 0, (w * scale) as i32, (h * scale) as i32, 0x4000, 0x2601);
+            // The viewport limits both passes, including the final write
+            // into the lower-left corner of a wide capture.
             glViewport(0, 0, w as i32, h as i32);
-            glEnable(SCISSOR);
-            glScissor(p[20] as i32, p[21] as i32, (p[22] - p[20]) as i32, (p[23] - p[21]) as i32);
             glDisable(BLEND);
             glUseProgram(program);
-            let pixels = f32::from_bits(p[9]);
-            glUniform1f(radius, pixels / if pixels >= 40.0 { 4.0 } else { 2.0 });
+            glUniform1f(radius, pixels / factor as f32);
             for i in 0..2 {
                 glFramebufferTexture2D(DRAW, 0x8ce0, TEXTURE, self.layers[1-i], 0);
                 glBindTexture(TEXTURE, self.layers[i]);
                 if i == 0 { glUniform2f(step, 1.0 / w as f32, 0.0); }
                 else { glUniform2f(step, 0.0, 1.0 / h as f32); }
-                glDrawArrays(STRIP, 0, 4);
+                glDrawArrays(STRIP, 0, 3);
             }
             glUniform1f(radius, 0.0); // Restore the fixed transition kernel.
             glEnable(BLEND);
-            if clipped { glScissor(clip[0], clip[1], clip[2], clip[3]); }
-            else { glDisable(SCISSOR); }
+            if clipped { glEnable(SCISSOR); }
             glViewport(p[10] as i32, p[11] as i32, p[12] as i32, p[13] as i32);
         }
         true
@@ -260,7 +256,7 @@ unsafe fn command(res: &mut Resources, data: *mut u8, op: u32, object: u32, byte
                 if pass == 2 { glUniform2f(*p as i32, 0.0, 0.0); }
                 else if pass == 0 { glUniform2f(*p as i32, 1.0 / res.width as f32, 0.0); }
                 else { glUniform2f(*p as i32, 0.0, 1.0 / res.height as f32); }
-                glDrawArrays(STRIP, 0, 4);
+                glDrawArrays(STRIP, 0, 3);
             }
             4 if bytes == 8 => texture(res.atlas, *p, *p.add(1), true),
             5 if bytes == 8 && object <= 3 => {
@@ -298,6 +294,8 @@ unsafe fn submit(mut data: *mut u8, mut bytes: u32, mut native: Option<&mut Rend
     let res = unsafe { &mut *resources };
     data = unsafe { data.add(header_size) };
     bytes -= header_size as u32;
+    let mut effect = 0usize;
+    let mut scroll = [0.0; 2];
     while bytes != 0 {
         if bytes < 12 { return 0; }
         unsafe {
@@ -316,15 +314,19 @@ unsafe fn submit(mut data: *mut u8, mut bytes: u32, mut native: Option<&mut Rend
             if op == 13 {
                 let Some(renderer) = &mut native else { return 0; };
                 if size != 24 * 4 || object > 2 { return 0; }
-                let Some(blur) = renderer.blur() else { return 0; };
                 let args = core::slice::from_raw_parts(data as *const u32, 24);
-                if renderer.backdrop.width != args[14] || renderer.backdrop.height != args[15] {
-                    core::mem::swap(&mut renderer.backdrop, &mut renderer.spare);
+                if args[20..24] != [0, 0, args[14], args[15]] { return 0; }
+                // Use the ordinal, not dimensions: two identical panels
+                // can sit over entirely different earlier content.
+                let index = effect % 2;
+                if effect >= renderer.damage.reuse as usize {
+                    let Some(blur) = renderer.blur() else { return 0; };
+                    if !renderer.backdrops[index].capture(args, blur, renderer.clipped) { return 0; }
+                    glBindFramebuffer(FBO, if object == 0 { 0 } else { res.fbo });
+                    glUseProgram(renderer.scene);
                 }
-                if !renderer.backdrop.capture(args, blur) { return 0; }
-                glBindFramebuffer(FBO, if object == 0 { 0 } else { res.fbo });
-                glUseProgram(renderer.scene);
-                glBindTexture(TEXTURE, renderer.backdrop.layers[0]);
+                effect += 1;
+                glBindTexture(TEXTURE, renderer.backdrops[index].layers[0]);
                 if command(res, data, 9, 0, STRIDE) == 0 { return 0; }
                 glBindTexture(TEXTURE, res.atlas);
             } else if op == 10 || op == 11 {
@@ -344,19 +346,37 @@ unsafe fn submit(mut data: *mut u8, mut bytes: u32, mut native: Option<&mut Rend
                     glBindBuffer(BUFFER, *buffer);
                     if fresh { instances(); }
                     glBufferData(BUFFER, size as isize, data, STREAM);
+                    renderer.counts[slot] = size / STRIDE;
                     size / STRIDE
                 } else {
                     if *array == 0 || size != 8 { return 0; }
                     let count = *(data as *const u32);
-                    if count == 0 || count > BATCH { return 0; }
+                    if count == 0 || count != renderer.counts[slot] { return 0; }
                     glBindVertexArray(*array);
-                    if slot == 0 { glUniform1f(renderer.scroll, *(data.add(4) as *const f32)); }
                     count
                 };
+                let dy = if op == 11 { *(data.add(4) as *const f32) } else { 0.0 };
+                let delta = [if slot == 0 { 0.0 } else { dy }, dy];
+                if delta != scroll {
+                    glUniform2f(renderer.scroll, delta[0], delta[1]);
+                    scroll = delta;
+                }
                 glDrawArraysInstanced(STRIP, 0, 4, count as i32);
-                if op == 11 && slot == 0 { glUniform1f(renderer.scroll, 0.0); }
-                glBindVertexArray(0);
-            } else if command(res, data, op, object, size) == 0 { return 0; }
+                // Consecutive retained groups can share a scroll uniform
+                // and switch VAOs directly without restoring the stream.
+                if bytes - size < 12 || !matches!(*(data.add(size as usize) as *const u32), 10 | 11) {
+                    if scroll != [0.0; 2] {
+                        glUniform2f(renderer.scroll, 0.0, 0.0);
+                        scroll = [0.0; 2];
+                    }
+                    glBindVertexArray(0);
+                }
+            } else {
+                if command(res, data, op, object, size) == 0 { return 0; }
+                if (op == 7 || op == 8) && let Some(renderer) = &mut native {
+                    renderer.clipped = op == 7;
+                }
+            }
             data = data.add(size as usize);
             bytes -= size;
         }

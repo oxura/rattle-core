@@ -4,14 +4,16 @@ precision highp float;
 layout(location = 0) in vec4 rect;
 #ifdef VULKAN
 layout(location = 1) in uvec4 uv;
-layout(push_constant) uniform Scene { vec2 viewport; float shift; float scroll; };
+layout(push_constant) uniform Scene { vec2 viewport; float shift; float dy; float firstDy; };
 #define INSTANCE_ID gl_InstanceIndex
 #define VERTEX_ID gl_VertexIndex
 #else
 layout(location = 1) in vec4 uv;
 uniform vec2 viewport;
 uniform float shift;
-uniform float scroll;
+uniform vec2 scroll;
+#define firstDy scroll.x
+#define dy scroll.y
 #define INSTANCE_ID gl_InstanceID
 #define VERTEX_ID gl_VertexID
 #endif
@@ -39,34 +41,54 @@ void main() {
     float mode = data.w == 65535.0 ? 6.0 : data.z == 0.0 ? data.x : 0.0;
     float spread = data.z - 32768.0;
     vec2 offset = mode == 6.0 ? data.xy - 32768.0 : vec2(0.0);
-    float pad = mode == 6.0 ? max(0.0, params.y * 2.5 + spread) + 1.0
+    float falloff = max(0.65, params.y * 2.5);
+    // At negative spread the entire soft edge can lie inside the old
+    // bounds. Shrink the shadow quad too, keeping the full AA footprint.
+    float pad = mode == 6.0 ? falloff + spread
               : mode == 0.0 ? max(params.y, 0.0) * 3.0 : 0.0;
     // Negative spread can erase a small or shrinking caster entirely.
     if (mode == 6.0 && -2.0 * spread >= min(rect.z, rect.w)) corner = vec2(0.0);
     local = corner * (rect.zw + 2.0 * pad) - pad + offset;
-    // Instance zero in a retained batch is the stationary page background.
-    vec2 point = rect.xy + local + vec2(shift, INSTANCE_ID == 0 ? 0.0 : scroll);
+    // Only whole pages have a stationary first instance.
+    vec2 point = rect.xy + local + vec2(shift, INSTANCE_ID == 0 ? firstDy : dy);
     gl_Position = vec4(point / viewport * vec2(2.0, -2.0) + vec2(-1.0, 1.0), 0.0, 1.0);
 #ifdef VULKAN
     gl_Position.y = -gl_Position.y;
 #endif
-    extent = rect.zw;
+    vec2 halfSize = 0.5 * rect.zw;
+    float radius = data.z > 0.0 && mode == 0.0 ? params.x : min(params.x, min(halfSize.x, halfSize.y));
+    // Center once per vertex. The fragment shader needs only abs(p) and
+    // the straight section of each side to evaluate the rounded distance.
+    local -= halfSize;
+    extent = halfSize - radius;
+    effect = vec4(radius, params.y, data.z, mode);
     if (mode == 5.0) {
-        vec2 grid = ceil(viewport / (params.y >= 40.0 ? 4.0 : 2.0));
+        float factor = params.y < 4.0 ? 1.0 : params.y < 24.0 ? 2.0 : params.y < 48.0 ? 4.0 : 8.0;
+        vec2 grid = ceil(viewport / factor);
         vec2 sampleAt = point / viewport;
         sampleAt.y = 1.0 - sampleAt.y;
-        texel = (sampleAt * grid - data.yw) / vec2(textureSize(atlas, 0));
+        vec2 size = vec2(textureSize(atlas, 0));
+        texel = (sampleAt * grid - data.yw) / size;
+        // A wide capture reuses a corner for the filtered result.
+        // Clamp at its last texel, never the unfiltered neighbor.
+        float span = min(2.0 / factor, 1.0);
+        effect.yz = span - 0.5 / size;
 #ifdef VULKAN
-        texel.y = 1.0 - texel.y;
+        texel.y = span - texel.y;
 #endif
     } else if (mode == 6.0) {
         texel = offset;
+        effect.yz = vec2(0.5 / falloff, spread);
     } else if (params.y < 0.0) {
         // Center crop is affine; compute it at four vertices, not per pixel.
-        vec2 ratio = extent / vec2(textureSize(photo, 0));
+        vec2 ratio = rect.zw / vec2(textureSize(photo, 0));
         texel = (corner - 0.5) * ratio / max(ratio.x, ratio.y) + 0.5;
     } else if (data.z > 0.0) {
         texel = (data.xy + data.zw * corner) / vec2(textureSize(atlas, 0));
+        local = corner; // normalized vector brush coordinates
+    } else if (mode == 0.0) {
+        texel = vec2(dot(corner, vec2(0.7, 0.3)), 0.0);
+        if (params.y > 0.0) effect.y = 1.0 / params.y;
     } else {
         texel = corner;
     }
@@ -78,6 +100,4 @@ void main() {
         firstColor.rgb *= firstColor.a;
         lastColor.rgb *= lastColor.a;
     }
-    float radius = data.z > 0.0 && mode == 0.0 ? params.x : min(params.x, min(extent.x, extent.y) * 0.5);
-    effect = vec4(radius, params.y, mode == 6.0 ? spread : data.z, mode);
 }

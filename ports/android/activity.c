@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Android calls C function pointers. App, scene, gesture and lifetime policy
 // live in native.rt; this adapter owns only OS handles and callback plumbing.
+#define __ANDROID_UNAVAILABLE_SYMBOLS_ARE_WEAK__ 1
 #include "activity.h"
 #include "jobs.h"
 #ifdef RATTLE_SQLITE
@@ -222,6 +223,28 @@ static void access_frame(struct host *h, bool force) {
 
 static void frame(long ns, void *opaque);
 
+// Android 13+ selects a presentation timeline per frame, including during
+// refresh switches. Never predict it from the previous display period.
+static void timeline(const AChoreographerFrameCallbackData *data, void *opaque)
+        __attribute__((availability(android, introduced=33)));
+static void timeline(const AChoreographerFrameCallbackData *data, void *opaque) {
+    size_t i = AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex(data);
+    frame(AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos(data, i), opaque);
+}
+
+static void post_frame(struct host *h) {
+    if (__builtin_available(android 33, *)) {
+        AChoreographer_postVsyncCallback(h->clock, timeline, h);
+    } else {
+#if __ANDROID_API__ >= 29
+        AChoreographer_postFrameCallback64(h->clock, frame, h);
+#else
+        // Both supported ABIs have a 64-bit long on API 26–28.
+        AChoreographer_postFrameCallback(h->clock, frame, h);
+#endif
+    }
+}
+
 static int complete(struct host *h, unsigned op, int status, bool leading) {
     if (!(status & OK) || (status & FINISH)) {
         if (status == 16) ERROR("--native requires Application::scene_only(); use the default host for widgets");
@@ -233,20 +256,23 @@ static int complete(struct host *h, unsigned op, int status, bool leading) {
         h->dirty |= (status & REDRAW) != 0;
         if (!h->pending && (h->dirty || leading)) {
             h->pending = true;
-#if __ANDROID_API__ >= 29
-            AChoreographer_postFrameCallback64(h->clock, frame, h);
-#else
-            // On arm64 long is already 64-bit, including on API 26–28.
-            AChoreographer_postFrameCallback(h->clock, frame, h);
-#endif
+            post_frame(h);
         }
     }
     return !(status & PASS);
 }
 
+// A leading input frame can arrive before the last predicted presentation.
+// Clamp small reversals only while animating, not across long idle periods.
+static void frame_time(struct host *h) {
+    if (h->last_frame - h->now < 250u) h->now = h->last_frame;
+    h->last_frame = h->now;
+}
+
 static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
     // Even after finish(), release EGL before the framework takes the window back.
     if (h->failed && op != TERM) return 0;
+    if (op == FRAME) frame_time(h);
     int status = (int)rattle_entry((uint8_t *)h, op, a, b);
     // Complete a tap or key immediately, including a DOWN/UP pair that
     // arrived before its first tick. Keep continuous moves gated to vsync.
@@ -254,6 +280,7 @@ static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
                    ((op == MOVE && !h->pending) || op == UP || op == KEY);
     if (leading) {
         h->dirty = false;
+        frame_time(h);
         status = (int)rattle_entry((uint8_t *)h, FRAME, 0, 0);
     }
     // Only a stream of moves needs a tick to throttle the next sample.
@@ -425,8 +452,13 @@ void android_main(struct android_app *app) {
     // acknowledgement. No callback can run outside this thread's looper.
     while (!app->destroyRequested) {
         struct android_poll_source *source = NULL;
-        int events;
-        int id = ALooper_pollOnce(-1, NULL, &events, (void **)&source);
+        int events, fd;
+        int id = ALooper_pollOnce(-1, &fd, &events, (void **)&source);
+        if (id == IMAGE_READY) {
+            eventfd_t count;
+            if (TEMP_FAILURE_RETRY(eventfd_read(fd, &count)) == 0 && !h.failed)
+                complete(&h, FRAME, OK | REDRAW, false);
+        }
         // A wake can coincide with another source, including a save request.
         if (h.editor.submitted && !h.failed) {
             result_time(&h);

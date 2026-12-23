@@ -59,3 +59,19 @@ A proof about a Rattle function at the MIR level does not verify a new code gene
 ## 6. Make releases usable from a clean machine
 
 Provide a versioned installer with checksums, compatibility checks and optional target components. Test installation, upgrades, relocation and rollback. The end-to-end release test is a fresh user creating, editing, testing, verifying and packaging the warehouse application for a supported target using the documented commands.
+
+## Android milestone 32: production readiness
+
+Use the [Forma workload](platforms.md#forma) alongside isolated measurements. These are engineering goals, not benchmark results. The first two workstreams cover the existing compiler and rendering paths.
+
+| Workstream | Scope and acceptance criteria |
+| --- | --- |
+| 32.1 ARM64 | Improve register lifetimes, temporary storage, loops, collections and cross-module code. Keep checks unless their preconditions are established. Compare behavior and emitted code with independent backends. |
+| 32.2 GPU and power | Reduce overdraw, transfers, repeated text layout and effects work. Respect display timing, stop idle work, check both renderers against pixels and measure energy only on devices with suitable counters. |
+| 32.3 UI authoring | Simplify component composition, motion, typography and accessible controls. Measure steady-state allocation and rendering cost. |
+| 32.4 Edit cycle | Shorten checked rebuilds, linking, signing and hot updates without reusing stale code or losing state. Investigate sub-8 ms signed edits and sub-12 ms reloads on Level, and sub-50 ms reloads on Forma. |
+| 32.5 Application SDK | Unify state, navigation, storage, networking, media, device, task, localization and testing APIs around demonstrated app needs. |
+| 32.6 Forma | Extend the ledger with full records, paged SQLite, budgets, currencies, import/export and additional invariants. Test 100,000 and one million records without materializing the history. |
+| 32.7 Agent workflow | Connect semantic exploration, edits, tests, device interaction and verification using existing interfaces first. Keep writes under client control. |
+| 32.8 Comparisons | Compare equivalent workloads across Android toolkits, including sustained runs on multiple hardware tiers. Report the protocol, sample counts and limitations alongside results. |
+| 32.9 Distribution | Validate clean installs, upgrades, rollback, SDK discovery, release signing and app bundles. Exercise the documented workflow from Linux and Windows. |

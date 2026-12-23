@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Reverse a live backdrop, then move a translucent fill beside a photo and text.
+//! Repaint above and below glass, then move a translucent fill beside a photo and text.
 #![dialect(Rust)]
 use ui::{Application, Event, Reader, Reply, Screen, Writer};
 use ui::controls::solid;
@@ -14,19 +14,19 @@ impl Application for App {
     fn scene_only() -> bool { true }
     fn init() -> Self { Self { phase: 0 } }
     fn update(&mut self, _: Event<u32>) -> Reply {
-        self.phase = if self.phase == 3 { 2 } else { self.phase + 1 };
+        self.phase = if self.phase == 5 { 4 } else { self.phase + 1 };
         Reply::RENDER
     }
     fn view(&self, ui: &mut Screen<u32>) {
         ui.scene_page(1);
         let black = solid(0xff000000, 0);
         let white = solid(0xffffffff, 0);
-        if self.phase >= 2 {
+        if self.phase >= 4 {
             ui.scene_action(1, 1, false, 256, &Pin(256, 256, Align::Center, Align::Start,
                 &Canvas(256, 256, &[
                     Layer(0, 0, 256, 256, Surface(black, &Space)),
                     Layer(0, 0, 256, 6, Surface(solid(0xffff00ff, 0), &Space)),
-                    Layer(24, 24, 208, 48, ProgressTo(if self.phase == 3 { 100 } else { 25 }, 0x80ff0000, 280)),
+                    Layer(24, 24, 208, 48, ProgressTo(if self.phase == 5 { 100 } else { 25 }, 0x80ff0000, 280)),
                     Layer(24, 120, 96, 64, Image("cyan.png", 6, "Cyan")),
                     Layer(128, 120, 96, 64, Text(Style::Title, Align::Center, 0xffffffff, "M")),
                 ])));
@@ -37,17 +37,23 @@ impl Application for App {
             .shadow(Shadow { x: -14, y: 8, spread: 4, softness: 3, color: 0xff0044ee });
         let erased = Panel::new(0, Brush::Solid(0))
             .shadow(Shadow { x: 40, y: 0, spread: -6, softness: 8, color: 0xffff0000 });
+        let narrow = Panel::new(0, Brush::Solid(0))
+            .shadow(Shadow { x: 50, y: 0, spread: -4, softness: 0, color: 0xff0000ff });
+        let reversed = self.phase >= 2;
+        let marker = solid(if self.phase % 2 == 0 { 0xff00ff00 } else { 0xff00ffff }, 0);
         ui.scene_action(1, 1, false, 256, &Pin(256, 256, Align::Center, Align::Start,
             &Canvas(256, 256, &[
                 Layer(0, 0, 256, 6, Surface(solid(0xffff00ff, 0), &Space)),
-                Layer(0, 8, 128, 100, Surface(if self.phase == 1 { white } else { black }, &Space)),
-                Layer(128, 8, 128, 100, Surface(if self.phase == 1 { black } else { white }, &Space)),
+                Layer(0, 8, 128, 100, Surface(if reversed { white } else { black }, &Space)),
+                Layer(128, 8, 128, 100, Surface(if reversed { black } else { white }, &Space)),
                 Layer(48, 30, 160, 56, Element::Panel(&clear,
                     &Pin(32, 8, Align::Center, Align::Center, &Surface(solid(0xff00ff00, 0), &Space)))),
                 Layer(0, 116, 128, 140, Surface(black, &Space)),
                 Layer(128, 116, 128, 140, Surface(white, &Space)),
-                Layer(48, 144, 160, 60, Element::Panel(&red, &Space)),
+                Layer(48, 144, 160, 60, Element::Panel(&red,
+                    &Pin(32, 8, Align::Center, Align::Center, &Surface(marker, &Space)))),
                 Layer(40, 232, 20, 10, Element::Panel(&erased, &Space)),
+                Layer(120, 228, 40, 20, Element::Panel(&narrow, &Space)),
             ])));
     }
     fn save(&self, out: &mut Writer) { out.byte(self.phase); }

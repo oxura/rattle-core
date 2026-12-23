@@ -310,13 +310,40 @@ impl<T: Tween> Tracks<T> {
     }
 }
 
+// Byte offsets in one row, never pointers into the model's scratch buffer.
+// Keep one large opaque cover. A backdrop can observe everything before
+// it, so only consider parts in the final uninterrupted run.
+#[derive(Clone, Copy)]
+pub struct Cover { pub start: u16, pub at: u16 }
+
+impl Cover {
+    const EMPTY: Self = Self { start: 0, at: 0 };
+
+    fn observe(&mut self, area: &mut u32, offset: usize, op: u8, size: u32, p: &[u8]) {
+        if op == 59 {
+            self.start = (offset + 11 + p.len()) as u16;
+            self.at = 0;
+            *area = 0;
+            return;
+        }
+        if offset <= self.start as usize || !(op == 32 && p.len() == 12
+            || op == 60 && p.len() == 13 && p[8] <= 3 && word(&p[9..]) >> 16 == 0)
+            || p[3] != 255 || p[7] != 255 { return; }
+        let pixels = (size & 65535) * (size >> 16);
+        if pixels >= *area {
+            self.at = offset as u16;
+            *area = pixels;
+        }
+    }
+}
+
 pub struct Row {
     pub kind: u8, pub key: u32, pub token: u32, pub checked: bool,
     pub value: u32, pub max: u32,
     pub width: u32, pub height: u32, pub column: u32, pub columns: u32,
     pub top: i32, pub bottom: i32,
     pub image: bool, pub header: bool, pub shared: bool, meter: u16, motion: u16,
-    pub link: u32, pub arc: i16, parts: Parts,
+    pub link: u32, pub arc: i16, pub cover: Cover, parts: Parts,
 }
 
 impl Row {
@@ -522,8 +549,12 @@ impl Page {
             // page offset cannot express that change.
             let mut image = header;
             let mut target = None;
+            let mut cover = Cover::EMPTY;
+            let mut area = 0;
             while matches!(data.first(), Some(26..=32 | 36..=41 | 50 | 51 | 55 | 59..=61)) {
-                let (part, _, _, bytes) = record(data)?;
+                let offset = frame.len() - data.len() - start;
+                let (part, _, span, bytes) = record(data)?;
+                if matches!(part, 32 | 59 | 60) { cover.observe(&mut area, offset, part, span, bytes); }
                 if matches!(part, 50 | 59) { image = true; }
                 if part == 51 {
                     if target.is_some() || bytes.len() != 8 { return None; }
@@ -585,7 +616,7 @@ impl Page {
             };
             let row = Row { kind, key, token, checked: flags >= 128, value, max,
                 width: size & 65535, height, column, columns, top, bottom, image, header, shared,
-                link, arc, meter, motion, parts: storage };
+                link, arc, meter, motion, cover, parts: storage };
             if patch { self.rows[index] = row; } else { self.rows.push(row); }
             index += 1;
         }
@@ -712,8 +743,12 @@ impl Page {
             let parts = data.strip_suffix(&[0])?;
             let mut check = parts;
             let mut image = false;
+            let mut cover = Cover::EMPTY;
+            let mut area = 0;
             while !check.is_empty() {
-                let (op, _, _, _) = record(&mut check)?;
+                let offset = parts.len() - check.len();
+                let (op, _, span, bytes) = record(&mut check)?;
+                if matches!(op, 32 | 59 | 60) { cover.observe(&mut area, offset, op, span, bytes); }
                 image |= matches!(op, 50 | 59);
                 if !matches!(op, 26..=32 | 36..=41 | 50 | 55 | 59..=61) { return None; }
             }
@@ -722,7 +757,7 @@ impl Page {
             self.rows.push(Row { kind: 65, key: 0x0100_0000 + i, token: i + 1, checked: false,
                 value: 0, max: 0, width, height, column, columns, top, bottom: top + step,
                 image, header: false, shared: false, link: 0, arc: 0,
-                meter: NONE, motion: NONE, parts: Parts::Edited(parts.to_vec()) });
+                meter: NONE, motion: NONE, cover, parts: Parts::Edited(parts.to_vec()) });
         }
         if begin < old { self.rows[self.prefix..].sort_unstable_by_key(|r| r.token); }
         self.first = begin;

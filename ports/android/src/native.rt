@@ -82,7 +82,7 @@ struct Runtime {
     preview: Option<Page>, preview_direction: i32,
     editor: Option<u32>,
     pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<(i32, u32)>, outside: bool,
-    velocity: i32, last: u32,
+    velocity: i32, last: u32, // 1/64 px/s, monotonic milliseconds
 }
 
 impl Runtime {
@@ -539,9 +539,15 @@ impl Runtime {
             self.drag_page(h, x)?;
         }
         match result >> 32 {
-            1 => { self.pressed = 0; self.scroll(h, result as i32); }
+            0 if op == 11 => return Some(OK),
+            1 => {
+                let before = self.top().scroll;
+                self.scroll(h, result as i32);
+                if self.pressed == 0 && before == self.top().scroll { return Some(OK); }
+                self.pressed = 0;
+            }
             2 if h.animate != 0 => {
-                self.velocity = (result as i32).clamp(-16000, 16000);
+                self.velocity = (result as i32).clamp(-16000, 16000) * 64;
                 self.last = h.now;
             }
             3 => {
@@ -681,11 +687,17 @@ impl Runtime {
         if self.velocity != 0 {
             let elapsed = (h.now.wrapping_sub(self.last) as i32).clamp(0, 40);
             if elapsed > 0 { self.last = h.now; }
-            let travel = self.velocity * elapsed + self.remainder;
-            self.remainder = travel % 1000;
-            self.scroll(h, travel / 1000);
-            self.velocity = self.velocity * (400 - elapsed) / (400 + elapsed);
-            if self.velocity.abs() < 80 { self.velocity = 0; }
+            // dv/dt = -5v, so displacement is the velocity drop divided by
+            // five. Integrating the pre-frame speed instead made long frames
+            // coast farther. Retain fractional pixels and stop at the same
+            // threshold even if the final frame spans a refresh change.
+            let speed = self.velocity.abs();
+            let next = (speed * (400 - elapsed) / (400 + elapsed)).max(80 * 64).min(speed);
+            let sign = if self.velocity < 0 { -1 } else { 1 };
+            let travel = sign * (speed - next) + self.remainder;
+            self.remainder = travel % 320;
+            self.velocity = if next <= 80 * 64 { 0 } else { sign * next };
+            if travel.abs() >= 320 { self.scroll(h, travel / 320); }
         }
         self.page.populate(h)?;
         let selected = if self.slide.is_some() { 0 } else { self.pressed.max(self.focused) };
@@ -798,9 +810,14 @@ impl Runtime {
             14 if !self.display.live() => self.display.close(),
             16 => {
                 // COMPLETED owns scratch and cancels the model preview itself.
-                if self.capture.take().is_some() || self.preview_direction != 0 { self.cancel(h)?; }
-                self.apply(h, h.model(18, a, b), false)?;
-                return Some(FRAME);
+                let interrupted = self.capture.take().is_some() || self.preview_direction != 0;
+                if interrupted { self.cancel(h)?; }
+                let result = h.model(18, a, b);
+                self.apply(h, result, false)?;
+                // A save failure can replace a quiet reply with an error page.
+                let flags = (result >> 32) as u32;
+                let quiet = flags & (1 << 25) != 0 && flags & (1 << 26) == 0;
+                return Some(if quiet && !interrupted { OK } else { FRAME });
             }
             15 => {
                 // Editor results may arrive after a configuration change. Never

@@ -8,6 +8,25 @@ Commands below start at the repository root on Linux. The recorded host was a Co
 
 For a matched SQLite, chart and 30,000-purchase list workload, see [Forma](../../../docs/platforms.md#forma). It supports dedicated ARM64 devices without root and keeps new measurements separate from the historical samples above.
 
+## ARM64 code generation
+
+After [building the direct compiler](../../../docs/platforms.md#experimental-arm64-builds) and the [Android LLVM translator](../../../docs/platforms.md#optional-android-llvm-experiment), install the Rust `aarch64-linux-android` target, NDK 28.2.13676358 and a `qemu-aarch64-static` that supports `-one-insn-per-tb`. Run:
+
+```sh
+python3 -B ports/arm64/test_loops.py
+python3 -ISB ports/arm64/compare.py
+```
+
+[Compare](../../arm64/compare.py) builds one kernel per static executable. Input, return values and every output byte, including the guards, are checked against a scalar oracle at 160 lengths and varying alignments. Rust and Rattle share the loop bodies; the C version implements the same operations. Rust and NDK Clang use `-O2` or equivalent. The direct path uses the checked Release MIR rewrites; the optional LLVM path translates the original MIR.
+
+`instructions_1024` counts guest instructions for a separate 1,024-byte call, not host instructions, cycles or wall time. The address filter includes the entry wrapper and kernel but excludes the test driver. `text_bytes` measures the linked `.text` section. The [loop tests](../../arm64/test_loops.py) separately exercise protected page boundaries, overflow, aliases and fallback. A lower count does not guarantee lower latency on a phone.
+
+## Idle and active rendering
+
+For the [Forma protocol](../../../docs/platforms.md#forma), add `--idle 5` to count new presentations and process CPU time before the first gesture. CPU readings have the granularity of the device's process clock. Zero observed ticks is not proof of zero power consumption.
+
+On an emulator, `--host-gpu /sys/class/drm/cardN/device` samples a Linux GPU. When available, the runner integrates successive `power1_average` readings over `host_sample_s` and reports `temp1_input` start, peak and end temperatures. Check the driver's sensor labels. These are shared host readings, including other processes and any gaps between windows. They are **not** app energy, battery drain or phone temperature. For device-wide rail measurements use [a phone with ODPM](../../../docs/platforms.md#measure-device-energy).
+
 ## Edit to signed APK
 
 [Level](level.rt) has a slider, percentage label and Reset action. Compare [Java Views](javaViews/), [Kotlin Views](views/) and [Kotlin Compose](compose/). [The runner](builds.py) works on temporary copies. It changes the visible string `Reset` to `Reset N`, starts the clock immediately before writing the file and stops when the builder reports that it is watching again. It rejects unchanged DEX/native payloads and calls `apksigner verify` outside the timed interval. The initial build and first edit are excluded.

@@ -16,7 +16,7 @@ flat in vec4 lastColor;
 flat in vec4 effect;
 out vec4 outColor;
 float distanceToPanel(vec2 p) {
-    vec2 q = abs(p - 0.5 * extent) - 0.5 * extent + effect.x;
+    vec2 q = abs(p) - extent;
     return (min(q.x, q.y) <= 0.0 ? max(q.x, q.y) : length(q)) - effect.x;
 }
 float coverage(float d) { return 1.0 - smoothstep(-0.65, 0.65, d); }
@@ -32,14 +32,14 @@ void main() {
     if (effect.w == 6.0) {
         // Cut out the unshifted panel: translucent glass must not reveal
         // its own shadow. Spread dilates or erodes the rounded silhouette.
-        float outside = 1.0 - coverage(distanceToPanel(local));
-        if (outside == 0.0) { outColor = vec4(0.0); return; }
-        float d = distanceToPanel(local - texel) - effect.z;
-        float falloff = max(0.65, effect.y * 2.5);
-        outColor = color * ((1.0 - smoothstep(-falloff, falloff, d)) * outside);
+        float panel = distanceToPanel(local);
+        if (panel <= -0.65) { outColor = vec4(0.0); return; }
+        float d = (texel == vec2(0.0) ? panel : distanceToPanel(local - texel)) - effect.z;
+        float shadow = 1.0 - smoothstep(0.0, 1.0, 0.5 + d * effect.y);
+        outColor = color * (shadow * smoothstep(-0.65, 0.65, panel));
         return;
     } else if (effect.w == 5.0) {
-        outColor = texture(atlas, texel) * (color.a * coverage(distanceToPanel(local)));
+        outColor = texture(atlas, min(texel, effect.yz)) * (color.a * coverage(distanceToPanel(local)));
         return;
     } else if (effect.w > 0.0) {
         float d = distanceToPanel(local);
@@ -53,17 +53,17 @@ void main() {
         return;
     } else if (effect.z > 0.5) {
         float alpha = texture(atlas, texel).r;
-        outColor = (effect.x > 0.5 ? brush(effect.x, local / extent) : firstColor) * alpha;
+        outColor = (effect.x > 0.5 ? brush(effect.x, local) : firstColor) * alpha;
         return;
     } else {
         float d = distanceToPanel(local);
         if (effect.y > 0.0) {
             if (d > 0.0) {
-                float s = d / effect.y;
+                float s = d * effect.y;
                 color.a *= exp(-0.5 * s * s);
             }
         } else {
-            color = mix(firstColor, lastColor, dot(texel, vec2(0.7, 0.3)));
+            color = mix(firstColor, lastColor, texel.x);
             color.a *= coverage(d);
         }
     }

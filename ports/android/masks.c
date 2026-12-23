@@ -273,7 +273,10 @@ static jobject vector_mask(JNIEnv *e, const uint8_t *p, unsigned n, int width, i
 }
 
 // Low word: dimensions excluding the transparent guard. High word: optional
-// advance in 1/64 px for ASCII fragments. Bit 63 marks an RTL paragraph.
+// Advance in 1/64 px for ASCII fragments. Bit 63 marks an RTL paragraph.
+// Bit 62 certifies an untruncated line with width-independent pixels. Never
+// reuse an Android fallback when a wider box could select native text.
+#define INTRINSIC (UINT64_C(1) << 62)
 uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t style, int width) {
     JNIEnv *e = h->env;
     if (style & 0x80000000u) {
@@ -303,12 +306,15 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     if (style < 256) {
 #ifdef RATTLE_NATIVE_TEXT
         uint64_t mask = layout_spec ? 0 : text_mask(h, bytes, n, style, px, width);
-        if (mask) return mask;
+        if (mask) return fragment ? mask : mask | INTRINSIC;
 #endif
         if (!h->paint && !init_paint(h)) return 0;
     }
     if ((*e)->PushLocalFrame(e, 48) < 0) return 0;
     int height = width, baseline = 0;
+#ifndef RATTLE_NATIVE_TEXT
+    int available = width;
+#endif
     jobject shape = style >= 256 ? icon(h, style - 256, width)
                                  : line(h, bytes, n, style, px, &width, &height,
                                         &advance, &baseline, layout_spec, fragment, rtl);
@@ -327,7 +333,12 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     }
     if (failed(e)) image = NULL;
     h->bitmap = (*e)->PopLocalFrame(e, image);
-    return h->bitmap ? (uint64_t)advance << 32 | (uint32_t)height << 16 | (uint32_t)width : 0;
+    if (!h->bitmap) return 0;
+    uint64_t mask = (uint64_t)advance << 32 | (uint32_t)height << 16 | (uint32_t)width;
+#ifndef RATTLE_NATIVE_TEXT
+    if (!layout_spec && !fragment && style < 256 && width < available) mask |= INTRINSIC;
+#endif
+    return mask;
 }
 
 static int upload(uint64_t texture, int x, int y, int w, int h, const uint8_t *pixels, int stride) {

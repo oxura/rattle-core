@@ -50,6 +50,7 @@ impl Renderer {
         // for an optional repair rectangle without shifting the stream.
         commands[0] = 0;
         let clip = self.damage.clip(commands, complete, uploaded, || Some(unsafe { rattle_vk_age(ctx) } as usize));
+        commands[5] = self.damage.reuse;
         if let Some([x, y, w, h]) = clip {
             commands[..5].copy_from_slice(&[1, x as u32, y as u32, w as u32, h as u32]);
             if w == 0 && !self.damage.capture { words = 7; }

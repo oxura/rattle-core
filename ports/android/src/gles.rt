@@ -46,18 +46,19 @@ fn program(assets: *mut u8, vert: &[u8], frag: &[u8]) -> Option<u32> {
 }
 
 pub struct Renderer {
-    window: Window, assets: *mut u8, damage: Damage,
+    window: Window, assets: *mut u8, pub(crate) damage: Damage,
     pub(crate) scene: u32, viewport: u32, shift: u32, blur: u32, step: i32, radius: i32,
-    pub(crate) backdrop: crate::Backdrop, pub(crate) spare: crate::Backdrop,
+    pub(crate) backdrops: [crate::Backdrop; 2], pub(crate) clipped: bool,
     pub(crate) scroll: i32, pub(crate) arrays: [u32; 9], pub(crate) retained: [u32; 9],
+    pub(crate) counts: [u32; 9],
 }
 
 impl Renderer {
     pub fn new() -> Self {
         Self { window: Window::new(), assets: core::ptr::null_mut(), damage: Damage::new(),
             scene: 0, viewport: 0, shift: 0, blur: 0, step: -1, radius: -1,
-            backdrop: crate::Backdrop::new(), spare: crate::Backdrop::new(),
-            scroll: -1, arrays: [0; 9], retained: [0; 9] }
+            backdrops: [crate::Backdrop::new(), crate::Backdrop::new()], clipped: false,
+            scroll: -1, arrays: [0; 9], retained: [0; 9], counts: [0; 9] }
     }
 
     pub fn live(&self) -> bool { self.scene != 0 && self.window.attached() }
@@ -117,6 +118,9 @@ impl Renderer {
         let size = commands.len() as u32 * 4;
         let window = &self.window;
         let clip = self.damage.clip(commands, complete, uploaded, || window.age());
+        // Empty damage can skip the whole stream. Keep its two sampled
+        // textures alive even when the driver needs no new draw this frame.
+        for layer in &mut self.backdrops[..self.damage.reuse as usize] { layer.idle = 0; }
         unsafe {
             if let Some([x, y, w, h]) = clip {
                 if w == 0 && !self.damage.capture { return true; }
@@ -130,8 +134,7 @@ impl Renderer {
     }
 
     pub fn present(&mut self) -> u64 {
-        self.backdrop.presented();
-        self.spare.presented();
+        for layer in &mut self.backdrops { layer.presented(); }
         match unsafe { self.window.present() } {
             1 => 1,
             0x300e | 0x300d => 2, // context lost or bad surface: reattach

@@ -7,6 +7,12 @@ pub const PANEL: u32 = 12;
 pub const SHADOW: u32 = 13;
 pub const BACKDROP: u32 = 5; // Panel brush tags 1..4 are the four SDK brushes.
 
+// Match scene_vert.glsl. A narrow kernel needs individual pixels. Broad
+// kernels still read at half size, then fold a second box into pass one.
+pub fn blur_scale(radius: f32) -> u32 {
+    if radius < 4.0 { 1 } else if radius < 24.0 { 2 } else if radius < 48.0 { 4 } else { 8 }
+}
+
 #[repr(C)]
 struct Instance {
     x: f32, y: f32, w: f32, h: f32,
@@ -214,11 +220,13 @@ fn changes(mut a: &[u32], mut b: &[u32], full: Rect) -> Rect {
 pub(crate) struct Damage {
     viewport: [u32; 4], previous: Vec<u32>, history: [Rect; 3], supported: bool,
     pub(crate) capture: bool,
+    prefix: usize, pub(crate) reuse: u32,
 }
 
 impl Damage {
     pub(crate) fn new() -> Self {
-        Self { viewport: [0; 4], previous: Vec::new(), history: [Rect::EMPTY; 3], supported: true, capture: false }
+        Self { viewport: [0; 4], previous: Vec::new(), history: [Rect::EMPTY; 3], supported: true,
+            capture: false, prefix: 0, reuse: 0 }
     }
 
     pub(crate) fn reset(&mut self) {
@@ -226,12 +234,13 @@ impl Damage {
         self.supported = true;
     }
 
-    // Accept only a complete window pass with one unshifted scene. A
-    // transition, scissor, live backdrop or extra target invalidates the
-    // chain. Never infer buffer contents from the previous CPU frame.
+    // Only an unshifted, complete window pass can seed the next comparison.
+    // Compare every input through the final glass capture, not just its
+    // rectangle. Later children cannot alter the captured textures. Unlike
+    // window repair, this optimization does not depend on buffer age.
     pub(crate) fn clip(&mut self, commands: &[u32], complete: bool, uploaded: bool,
                        age: impl FnOnce() -> Option<usize>) -> Option<[i32; 4]> {
-        if !self.supported { return None; }
+        self.reuse = 0;
         let pass = &commands[7..];
         if !complete || pass.len() < 23 || pass[..3] != [5, 0, 16] || pass[7..13] != [6, 1, 0, 2, 0, 20]
             || pass[17] != 0 || pass[3..5] != pass[14..16] {
@@ -239,39 +248,64 @@ impl Damage {
             return None;
         }
         let rows = &pass[18..];
+        let viewport = [pass[3], pass[4], pass[5], pass[6]];
+        let cold = uploaded || self.previous.is_empty() || viewport != self.viewport;
         let mut batch = rows;
-        self.capture = false;
+        let mut captures = 0u32;
+        let mut replays = 0u32;
+        let mut prefix = 0;
+        let mut effects = 0;
+        let mut matched = 0;
         while !batch.is_empty() {
             let size = batch[2] as usize;
-            if !(matches!(batch[0], 9 | 10 | 12) && size % 40 == 0 || batch[0] == 11 && size == 8) {
-                self.previous.clear();
-                return None;
+            match batch[0] {
+                9 | 12 if size % 40 == 0 => {}
+                10 if size % 40 == 0 => captures |= 1 << batch[1],
+                11 if size == 8 => replays |= 1 << batch[1],
+                13 if size == 96 && effects < 2 => {
+                    let end = rows.len() - batch.len() + 3 + size / 4;
+                    if !cold && matched == effects && end <= self.prefix &&
+                        self.previous[prefix..end] == rows[prefix..end] {
+                        matched += 1;
+                    }
+                    effects += 1;
+                    prefix = end;
+                }
+                _ => { self.previous.clear(); return None; }
             }
-            self.capture |= batch[0] == 10;
             batch = &batch[3 + size / 4..];
         }
-        let viewport = [pass[3], pass[4], pass[5], pass[6]];
+        // A replay before or after replacement in the same stream cannot
+        // be identified by slot and offset alone.
+        if captures & replays != 0 || !self.supported && effects == 0 {
+            self.previous.clear();
+            return None;
+        }
+        self.capture = captures != 0;
+        self.reuse = matched;
         let full = Rect { left: 0, top: 0, right: pass[3] as i32, bottom: pass[4] as i32 };
         // Uploads invalidate incoming pixels, not the outgoing snapshot.
         // Seed comparison storage during the cold draw; the very next
         // acquired image can be repaired if it contains that presentation.
-        if uploaded || self.previous.is_empty() || viewport != self.viewport {
+        if cold || prefix != self.prefix || matched != effects {
             self.viewport = viewport;
+            self.prefix = prefix;
             self.history = [full; 3];
             self.previous.clear();
             self.previous.extend_from_slice(rows);
             return None;
         }
+        if !self.supported { return None; }
         let Some(age) = age() else {
             self.supported = false; // EGL rejected buffer age; retry on attach.
-            self.previous.clear();
+            self.previous.truncate(prefix);
             return None;
         };
         let mut delta = Rect::EMPTY;
-        if self.previous.as_slice() != rows {
-            delta = changes(&self.previous, rows, full);
-            self.previous.clear();
-            self.previous.extend_from_slice(rows);
+        if self.previous[prefix..] != rows[prefix..] {
+            delta = changes(&self.previous[prefix..], &rows[prefix..], full);
+            self.previous.truncate(prefix);
+            self.previous.extend_from_slice(&rows[prefix..]);
         }
         self.repair(delta, full, age)
     }

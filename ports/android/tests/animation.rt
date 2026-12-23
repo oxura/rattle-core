@@ -75,6 +75,7 @@ impl Application for App {
         } else { Reply::QUIET }
     }
     fn completed(&mut self, id: u32, _: &mut Reader) -> Reply {
+        if id == 99 { return Reply::QUIET; }
         if matches!(id, 17 | 26) && self.page != id { self.open = false; }
         self.page = id;
         Reply::RENDER
@@ -140,6 +141,20 @@ impl Application for App {
             ui.layout_rtl(true);
             ui.scene_input(8, 8, "Amount", &ui::Text::<16>::new("12.50").unwrap(),
                 ui::scene::Keyboard::Decimal, 52, &Space);
+            return;
+        }
+        if self.page == 35 {
+            use ui::scene::{Cell, Element::{Text, Row}, Style, Align};
+            ui.transition_page(35, Transition::SlideLeft, Animation::SNAP);
+            for width in [112u32, 96, 32, 140] {
+                let cells = [Cell(width, Text(Style::Body, Align::Start, 0xffffffff, "Shipping")), Cell(0, Space)];
+                ui.panel(width, 48, &Row(0, &cells));
+            }
+            return;
+        }
+        if self.page == 36 {
+            ui.transition_page(36, Transition::SlideLeft, Animation::SNAP);
+            ui.panel(10, 100, &ui::scene::Element::Image("lake", 8, "Shipping"));
             return;
         }
         if self.page == 34 {

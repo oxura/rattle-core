@@ -31,11 +31,58 @@ const BATCH: usize = 512;
 // switching between two different photos requires a batch boundary.
 enum Sample { Shape, Paint(u32), Shadow(u32, u32), Mask(u32, u32), Photo(u32) }
 
-// Slot zero holds an overscanned page; slots 1..8 hold explicit groups.
+// All coordinates here are relative to the same untransformed row. Use
+// an inscribed rectangle, not the outer bounds of the rounded panel.
+// 0.3 > 1 - 1/sqrt(2); leave two more pixels for AA and vertex rounding.
+struct Interior { left: f32, top: f32, right: f32, bottom: f32, dx: f32, dy: f32 }
+
+impl Interior {
+    fn read(mut bytes: &[u8], dx: f32, dy: f32) -> Option<Self> {
+        let (op, xy, size, p) = record(&mut bytes)?;
+        let radius = word(&p[if op == 32 { 8 } else { 9 }..]) & 65535;
+        let pad = 2.0 + radius as f32 * dy * 0.3;
+        let x = (xy & 65535) as f32 * dx;
+        let y = (xy >> 16) as f32 * dy;
+        let w = (size & 65535) as f32 * dx - 2.0 * pad;
+        let h = (size >> 16) as f32 * dy - 2.0 * pad;
+        // A tiny badge rarely hides another instance. Avoid a containment
+        // check on every preceding part for less than a 16x16 tile of fill.
+        if w <= 0.0 || h <= 0.0 || w * h < 256.0 { return None; }
+        Some(Self { left: x + pad, top: y + pad, right: x + pad + w, bottom: y + pad + h, dx, dy })
+    }
+
+    fn contains(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        x >= self.left && y >= self.top && x + w <= self.right && y + h <= self.bottom
+    }
+
+    fn covers(&self, [x,y,w,h]: [f32; 4]) -> bool {
+        self.contains(x*self.dx, y*self.dy, w*self.dx, h*self.dy)
+    }
+
+    // A label is not clipped to its layout box. Match geometry::pack's
+    // alignment with the actual raster size, even for digit fragments.
+    fn mask(&self, [x,y,w,h]: [f32; 4], kind: u32, size: u32) -> bool {
+        let width = (size & 65535) as f32;
+        let height = (size >> 16) as f32;
+        let offset = (w*self.dx - width) * (kind - 6) as f32 * 0.5;
+        self.contains(x*self.dx + offset, y*self.dy + (h*self.dy - height)*0.5, width, height)
+    }
+
+    // Before shaping, only a single whole-line mask has a known width
+    // bound. Allow the full 2046-pixel atlas height and width rounding.
+    fn line(&self, [x,y,w,h]: [f32; 4], font: u32, text: &[u8]) -> bool {
+        self.contains(x*self.dx - 1.0, (y + h*0.5)*self.dy - 1023.0, w*self.dx + 2.0, 2046.0)
+            && (font >= 512 || text.len() > 24 || !text.iter().any(|b| b.is_ascii_digit()))
+    }
+}
+
+// Slot zero holds an overscanned page. Groups reserve their SDK slots;
+// spare slots can hold continuation batches in the same draw order.
+const SPARES: u32 = 0x1fe;
 #[derive(Clone, Copy)]
 struct Retained {
     revision: u64, generation: u32, width: i32, height: i32,
-    offset: i32, slack: i32, instances: u32,
+    offset: i32, first: i32, last: i32, extra: u32,
 }
 
 pub struct Display {
@@ -43,13 +90,16 @@ pub struct Display {
     commands: Vec<u32>, start: usize, photo: u32, basis: [u32; 11], need_basis: bool,
     uploaded: bool,
     viewport: [u32; 5], shift: f32,
+    interior: Option<Interior>,
+    recording: u32, instances: [u32; 9],
     masks: Vec<Mask>, keys: Vec<u8>, heads: [u16; HEADS],
     generation: u32, skyline: [u16; 64], width: i32, height: i32,
     transition: Option<(Transition, Travel)>, retained: [Option<Retained>; 9],
     turn: Option<(Page, Travel, i32)>,
     shared: Vec<(u32, Option<(Transform, usize)>)>,
     departed: Option<Page>,
-    images: *mut u8, pending: bool,
+    images: *mut u8, pending: bool, waiting: bool,
+    metrics: (u32, u32),
     background: Option<(u64, i32, i32, i32)>,
 }
 
@@ -59,10 +109,11 @@ impl Display {
             commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, photo: 0, uploaded: false,
             basis: [0; 11], need_basis: true,
             viewport: [0; 5], shift: 0.0,
+            interior: None, recording: 0, instances: [0; 9],
             masks: Vec::new(), keys: Vec::new(), heads: [0; HEADS],
             generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, retained: [None; 9],
             shared: Vec::new(), turn: None, departed: None,
-            images: core::ptr::null_mut(), pending: false, background: None }
+            images: core::ptr::null_mut(), pending: false, waiting: false, metrics: (0, 0), background: None }
     }
     pub fn live(&self) -> bool { self.renderer.live() }
     pub fn detach(&mut self) {
@@ -79,6 +130,8 @@ impl Display {
         self.background = None;
         self.pending = false;
         self.retained = [None; 9];
+        self.recording = 0;
+        self.interior = None;
         self.interrupt();
         self.start = 0;
         self.need_basis = true;
@@ -171,6 +224,7 @@ impl Display {
 
     fn submit(&mut self, last: bool) -> Option<()> {
         self.seal();
+        self.recording = 0; // A partial submission can never become a retained layer.
         // A recycled mask or photo slot can change pixels without changing
         // any geometry. Never compare across uploads or a split pass.
         if !self.renderer.submit(self.commands.as_mut_slice(), last, self.uploaded) { return None; }
@@ -197,7 +251,11 @@ impl Display {
         let bucket = if (128..134).contains(&style) && text.len() == 1 && text[0].is_ascii_digit() {
             (style - 128) as usize * 10 + (text[0] - b'0') as usize
         } else {
-            let mut hash = style.wrapping_mul(0x9e3779b1) ^ width as u32;
+            // Only measured single lines may match a second width. Keep
+            // vectors, icons and explicit paragraphs in width-specific buckets.
+            let kind = style & 0x7fff;
+            let flexible = style >> 16 == 0 && (kind < 6 || kind >= 512);
+            let mut hash = style.wrapping_mul(0x9e3779b1) ^ if flexible { 0 } else { width as u32 };
             for &byte in text { hash = (hash ^ byte as u32).wrapping_mul(16777619); }
             DIGITS + (hash >> 24) as usize
         };
@@ -206,7 +264,8 @@ impl Display {
             let i = hit as usize - 1;
             if bucket < DIGITS { return Some(i); }
             let old = &self.masks[i];
-            if old.style == style && old.width == width && old.len == text.len()
+            let fits = old.advance & (1 << 30) != 0 && (old.size & 65535) <= width as u32;
+            if old.style == style && (old.width == width || fits) && old.len == text.len()
                 && &self.keys[old.offset..old.offset + old.len] == text { return Some(i); }
             hit = old.next;
         }
@@ -327,10 +386,17 @@ impl Display {
             Sample::Mask(xy, size) => (0, xy, size),
             Sample::Photo(texture) => (texture, 0, 0),
         };
+        if let Some(c) = &self.interior && (6..=8).contains(&kind) && c.mask(rect, kind, size) {
+            return Some(());
+        }
         if self.start != 0 {
             let extra = if self.need_basis && kind != 0 { 22 } else { 11 };
-            if self.commands.len() - self.start + extra > BATCH * 11 { self.flush()?; }
-            else if photo != 0 && self.photo != 0 && self.photo != photo { self.seal(); }
+            if self.commands.len() - self.start + extra > BATCH * 11 {
+                if self.recording > 1 {
+                    self.recording -= 1;
+                    self.seal();
+                } else { self.flush()?; }
+            } else if photo != 0 && self.photo != 0 && self.photo != photo { self.seal(); }
         }
         if self.start == 0 {
             self.command(9, 0, &[]);
@@ -366,7 +432,7 @@ impl Display {
         // The halo includes both bilinear footprints. Keep origins integral
         // on the downsample grid so scrolling cannot move the blur kernel.
         let radius = f32::from_bits(q[9]);
-        let factor = if radius >= 40.0 { 4u32 } else { 2u32 };
+        let factor = scene_gpu::geometry::blur_scale(radius);
         let pad = radius + 3.0 * factor as f32;
         let axis = |lo: f32, hi: f32, size: u32| {
             let grid = (size + factor - 1) / factor;
@@ -457,14 +523,32 @@ impl Display {
 
     fn paint(&mut self, h: &Host, page: &Page, r: &Row, selected: bool, scale: f32) -> Option<()> {
         let mut data = page.parts(r);
+        let bytes = data.len();
+        // A motion basis can change opacity, geometry and glyph zoom
+        // independently. Never reuse the layout-space coverage in that case.
+        let mut boundary = if r.cover.at != 0 && self.basis[0] != scene_gpu::geometry::MOTION {
+            bytes - r.cover.start as usize
+        } else { 0 };
         if matches!(r.kind, 42 | 49 | 69) { record(&mut data)?; record(&mut data)?; }
         let mut inverse = false;
         while !data.is_empty() {
+            // Enter once after the last backdrop; leave before the cover.
+            if data.len() <= boundary {
+                let at = r.cover.at as usize;
+                if bytes - data.len() < at {
+                    self.interior = Interior::read(&page.parts(r)[at..], scale, h.dp());
+                    boundary = bytes - at;
+                } else {
+                    self.interior = None;
+                    boundary = 0;
+                }
+            }
             let (op, xy, size, p) = record(&mut data)?;
             let rect = [(xy & 65535) as f32, (xy >> 16) as f32, (size & 65535) as f32, (size >> 16) as f32];
+            let hidden = if let Some(c) = &self.interior { c.covers(rect) } else { false };
             if op == 55 {
                 if p.len() < 21 || p[8] > 3 { return None; }
-                if (word(p) | word(&p[4..])) >> 24 == 0 { continue; }
+                if hidden || (word(p) | word(&p[4..])) >> 24 == 0 { continue; }
                 // Cache at layout size: moving, resizing or recoloring a
                 // retained vector needs no new path raster during a tween.
                 let width = (rect[2] * scale + 0.5) as i32;
@@ -475,6 +559,7 @@ impl Display {
             } else if op == 51 {
                 let (amount, color, running) = page.meter(r, h);
                 self.pending |= running;
+                if hidden { continue; }
                 let bg = if inverse { 0x52ffffff } else { (h.ink() & 0xffffff) | 0x26000000 };
                 self.draw(4, rect, bg, bg, 0.0, 0.0, Sample::Shape)?;
                 if amount > 0 {
@@ -489,10 +574,11 @@ impl Display {
                 let asset = p.get(8..end)?;
                 let texture = self.image(h, asset, false)?;
                 if texture == 0 || texture == u64::MAX {
-                    self.pending |= texture == 0;
+                    self.waiting |= texture == 0;
                     self.label(h, &p[end..], 2, 1, h.muted(), rect, scale)?;
                 } else {
                     self.uploaded |= texture >> 32 != 0;
+                    if hidden { continue; }
                     self.draw(2, rect, 0xffffffff, 0xffffffff, radius, -1.0, Sample::Photo(texture as u32))?;
                 }
             } else if op == 59 {
@@ -501,6 +587,7 @@ impl Display {
                 self.backdrop(h, rect, (effect & 65535) as f32, (effect >> 16) as f32)?;
             } else if op == 60 {
                 if p.len() != 13 || p[8] > 3 { return None; }
+                if hidden { continue; }
                 let effect = word(&p[9..]);
                 self.draw(scene_gpu::geometry::PANEL, rect, word(p), word(&p[4..]),
                     (effect & 65535) as f32, (effect >> 16) as f32, Sample::Paint(1 + p[8] as u32))?;
@@ -517,8 +604,10 @@ impl Display {
                 if effect >> 16 != 0 {
                     self.draw(3, rect, 0x35061723, 0x35061723, radius, (effect >> 16) as f32, Sample::Shape)?;
                 }
-                self.draw(2, rect, word(p), word(&p[4..]), radius, 0.0, Sample::Shape)?;
+                // A caster can be covered while its shadow remains visible.
+                if !hidden { self.draw(2, rect, word(p), word(&p[4..]), radius, 0.0, Sample::Shape)?; }
             } else if op == 30 || op == 31 {
+                if hidden { continue; }
                 let color = if op == 30 { if inverse { 0x52ffffff } else { (h.ink() & 0xffffff) | 0x26000000 } }
                     else if inverse { 0xff86ebc9 } else { h.accent() };
                 self.draw(4, rect, color, color, 0.0, 0.0, Sample::Shape)?;
@@ -529,6 +618,7 @@ impl Display {
                     if word(p) >> 24 == 0 { continue; }
                     let spec = word(&p[4..]);
                     if spec & 65536 != 0 {
+                        if hidden { continue; }
                         let index = self.mask(h, &[], 256 + (spec & 255), h.px(26))?;
                         let mask = &self.masks[index];
                         self.draw(5, rect, word(p), word(p), 0.0, 0.0, Sample::Mask(mask.xy, mask.size))?;
@@ -555,6 +645,7 @@ impl Display {
                 // The SDK has already mirrored explicit alignment. Do not
                 // apply the paragraph-direction adjustment a second time.
                 let align = if !page.rtl { align } else if op == 39 { align | 4 } else { (2 - align) | 4 };
+                if let Some(c) = &self.interior && c.line(rect, font, text) { continue; }
                 self.label(h, text, font, align, color, rect, scale)?;
             }
         }
@@ -565,44 +656,95 @@ impl Display {
         }
         Some(())
     }
-    fn reuse(&mut self, h: &Host, slot: usize, revision: u64, scroll: i32) -> bool {
-        if let Some(saved) = self.retained[slot] {
-            let distance = saved.offset - scroll;
-            if saved.revision == revision && saved.generation == self.generation
-                && saved.width == h.width && saved.height == h.height && distance.abs() <= saved.slack {
-                self.command(11, slot as u32, &[saved.instances, (distance as f32).to_bits()]);
-                return true;
-            }
+    fn reuse(&mut self, h: &Host, slot: usize, revision: u64, scroll: i32, spare: &mut u32) -> bool {
+        let Some(saved) = self.retained[slot] else { return false; };
+        if saved.revision != revision || saved.generation != self.generation
+            || saved.width != h.width || saved.height != h.height || saved.extra & !*spare != 0
+            || scroll < saved.first || scroll > saved.last { return false; }
+        let delta = ((saved.offset - scroll) as f32).to_bits();
+        self.command(11, slot as u32, &[self.instances[slot], delta]);
+        *spare &= !saved.extra;
+        let mut more = saved.extra;
+        while more != 0 {
+            let next = more.trailing_zeros();
+            self.command(11, next, &[self.instances[next as usize], delta]);
+            more &= more - 1;
         }
-        false
+        true
     }
 
-    fn retain(&mut self, h: &Host, base: usize, slot: usize, revision: u64, scroll: i32, slack: i32) {
-        if self.start != base + 3 { return; }
+    // A capture contains only ordinary batches. Never retain a prefix
+    // after a capacity flush or UV eviction, or an intermediate pose.
+    fn retain(&mut self, h: &Host, mut base: usize, slot: usize, revision: u64, scroll: i32,
+              first: i32, last: i32, spare: &mut u32) {
+        if self.recording == 0 { return; }
+        self.recording = 0;
+        if self.pending || self.start == 0 { return; }
         self.seal();
-        self.commands[base] = 10;
-        self.commands[base + 1] = slot as u32;
+        let mut extra = 0;
+        let mut next = slot;
+        loop {
+            let size = self.commands[base + 2];
+            self.commands[base] = 10;
+            self.commands[base + 1] = next as u32;
+            self.instances[next] = size / 40;
+            base += 3 + size as usize / 4;
+            if base == self.commands.len() { break; }
+            next = spare.trailing_zeros() as usize;
+            extra |= 1 << next;
+            *spare &= *spare - 1;
+        }
+        // A slot previously used by another layer (or one of its tails)
+        // must invalidate that entire replay, not just the overwritten batch.
+        let used = extra | (1 << slot);
+        for (i, saved) in self.retained.iter_mut().enumerate() {
+            if used & (1 << i) != 0 || saved.is_some_and(|s| s.extra & used != 0) { *saved = None; }
+        }
         self.retained[slot] = Some(Retained { revision, generation: self.generation,
-            width: h.width, height: h.height, offset: scroll, slack, instances: self.commands[base + 2] / 40 });
+            width: h.width, height: h.height, offset: scroll, first, last, extra });
     }
 
     fn grouped(&mut self, h: &Host, p: &Page, selected: u32) -> Option<()> {
+        let mut spare = SPARES;
+        for group in &p.groups { spare &= !(1 << group.slot); }
         for group in &p.groups {
             let rows = &p.rows[group.start..group.end];
-            let cache = group.slot != 0 && !rows.iter().any(|r| r.image || r.key == selected
-                || r.shared && !self.shared.is_empty());
-            if cache && self.reuse(h, group.slot, group.revision, p.scroll) { continue; }
-            if cache { self.seal(); }
+            // On a normal scroll the revision already proves the group
+            // has no live textures. Do not scan all its offscreen rows.
+            let eligible = group.slot != 0 && (selected == 0 && self.shared.is_empty()
+                || !rows.iter().any(|r| r.key == selected || r.shared && !self.shared.is_empty()));
+            if eligible && self.reuse(h, group.slot, group.revision, p.scroll, &mut spare) { continue; }
+            let cache = eligible && !rows.iter().any(|r| r.image || r.key == 0);
+            if cache {
+                self.seal();
+                self.recording = 1 + spare.count_ones();
+            }
             let base = self.commands.len();
             let pending = self.pending;
             self.pending = false;
+            // Intersect the exact scroll intervals where every row has
+            // today's visibility. Overscanning a new row could leak a
+            // shadow into the viewport before its layout box enters it.
+            let mut first = 0;
+            let mut last = i32::MAX;
             for row in rows {
                 if row.header { continue; }
-                if row.bottom > p.scroll && row.top < p.scroll + h.height || p.transformed(row) {
+                let visible = row.bottom > p.scroll && row.top < p.scroll + h.height;
+                let motion = p.transformed(row);
+                if cache {
+                    if motion { first = p.scroll; last = p.scroll; }
+                    else if row.bottom <= p.scroll { first = first.max(row.bottom); }
+                    else if !visible { last = last.min(row.top - h.height); }
+                    else {
+                        first = first.max(row.top - h.height + 1);
+                        last = last.min(row.bottom - 1);
+                    }
+                }
+                if visible || motion {
                     self.item(h, p, row, row.top - p.scroll, selected == row.key, 0)?;
                 } else { self.preload(h, p, row, h.height); }
             }
-            if cache && !self.pending && base > HEADER { self.retain(h, base, group.slot, group.revision, p.scroll, 0); }
+            if cache { self.retain(h, base, group.slot, group.revision, p.scroll, first, last, &mut spare); }
             self.pending |= pending;
         }
         Some(())
@@ -623,11 +765,13 @@ impl Display {
         let overlay = selected >= 0x0100_0000 && p.step != 0;
         let cache = p.layer == 35 && p.bar == 0 && (selected == 0 || overlay) && p.images == 0
             && p.groups.is_empty() && self.shared.is_empty();
-        if cache && self.reuse(h, 0, p.revision, p.scroll) {
+        let mut spare = SPARES;
+        if cache && self.reuse(h, 0, p.revision, p.scroll, &mut spare) {
             if overlay { self.highlight(h, p, selected)?; }
             return Some(());
         }
         let base = self.commands.len();
+        if cache { self.recording = 9; }
         // Populate changes the revision before a row outside the prefetched
         // window can enter the viewport. Reuse that window for sub-row moves.
         let slack = if cache { view / 3 } else { 0 };
@@ -674,10 +818,13 @@ impl Display {
             self.label(h, text, 1, if p.rtl { 6 } else { 0 }, h.ink(), [0.0, 0.0, 1.0, p.step as f32/h.dp()], scale)?;
         }
         self.header(h, p)?;
-        // A flush (atlas recycle or capacity) leaves a new batch at HEADER,
-        // never at the original position following the page setup command.
-        // Only the final sample may be retained, never an intermediate pose.
-        if cache && !self.pending { self.retain(h, base, 0, p.revision, p.scroll, slack); }
+        if cache {
+            // Without a background the first instance is content. Slot
+            // zero's stationary first instance cannot follow a scroll delta.
+            let travel = if p.color >> 24 != 0 { slack } else { 0 };
+            self.retain(h, base, 0, p.revision, p.scroll, p.scroll - travel,
+                        p.scroll.saturating_add(travel), &mut spare);
+        }
         if overlay { self.highlight(h, p, selected)?; }
         if p.layer != 35 { self.command(8, 0, &[]); }
         Some(())
@@ -796,6 +943,12 @@ impl Display {
     }
     pub fn present(&mut self, h: &Host, page: &Page, modal: Option<&Page>, selected: u32, pull: i32,
                    drag: i32, preview: Option<&Page>) -> Option<u64> {
+        if self.metrics != (h.dpi, h.font) {
+            self.invalidate();
+            self.reset_masks();
+            self.metrics = (h.dpi, h.font);
+        }
+        self.waiting = false;
         self.pending = false;
         if modal.is_some() || h.animate == 0 || drag != 0 && preview.is_none() { self.interrupt(); }
         // Modal frames only change the scrim and sheet. Keep a sharp, full
@@ -808,7 +961,7 @@ impl Display {
             self.command(5, 3, &[h.width as u32, h.height as u32]);
             self.command(6, 0, &[]);
             self.page(h, page, 0, 0.0, 0)?;
-            self.background = if self.pending { None } else { Some(stamp) };
+            self.background = if self.pending || self.waiting { None } else { Some(stamp) };
         }
         self.command(5, 0, &[h.width as u32, h.height as u32, h.left, h.bottom]);
         let mut left = 0.0;

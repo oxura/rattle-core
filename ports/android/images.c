@@ -7,7 +7,6 @@
 #include "device.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #endif
 #include <android/asset_manager.h>
 #include <android/bitmap.h>
@@ -15,6 +14,8 @@
 #include <GLES3/gl3.h>
 #endif
 #include <pthread.h>
+#include <errno.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -40,7 +41,8 @@ struct images {
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t work;
-    bool stop;
+    bool stop, awaiting;
+    int ready;
     uint64_t frame;
     struct photo photos[PHOTO_SLOTS + LOOKAHEAD];
     uint32_t resident, budget;
@@ -130,6 +132,16 @@ static bool decode(JNIEnv *e, struct images *c, struct photo *p) {
     return p->rgba != NULL;
 }
 
+// Called with the queue locked. Consume one visible miss per wake; the next
+// frame rearms it if another photo is still outstanding. Hints alone never
+// drive the renderer. A failed decode must settle the placeholder too.
+static void notify(struct images *c) {
+    if (!c->awaiting) return;
+    c->awaiting = false;
+    // The fd stays live until after join; EAGAIN means a wake is pending.
+    (void)TEMP_FAILURE_RETRY(eventfd_write(c->ready, 1));
+}
+
 static void *reader(void *arg) {
     struct images *c = arg;
     JNIEnv *e = NULL;
@@ -156,6 +168,7 @@ static void *reader(void *arg) {
         if (!ok) ERROR("Cannot decode %s", p->path);
         pthread_mutex_lock(&c->lock);
         p->state = ok ? READY : FAILED;
+        notify(c);
     }
     pthread_mutex_unlock(&c->lock);
     if (attached) (*c->vm)->DetachCurrentThread(c->vm);
@@ -173,6 +186,14 @@ struct images *rattle_images(struct host *h) {
     // always wins, even on a small screen showing twelve full-size photos.
     uint64_t bytes = (uint64_t)h->width * h->height * 4;
     c->budget = bytes < (1 << 20) ? 1 << 20 : bytes > (8 << 20) ? 8 << 20 : bytes;
+    c->ready = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (c->ready < 0) { free(c); return NULL; }
+    ALooper *looper = ALooper_forThread();
+    if (ALooper_addFd(looper, c->ready, IMAGE_READY, ALOOPER_EVENT_INPUT, NULL, NULL) != 1) {
+        close(c->ready);
+        free(c);
+        return NULL;
+    }
     if (!pthread_mutex_init(&c->lock, NULL)) {
         if (!pthread_cond_init(&c->work, NULL)) {
             if (!pthread_create(&c->thread, NULL, reader, c)) return c;
@@ -180,6 +201,8 @@ struct images *rattle_images(struct host *h) {
         }
         pthread_mutex_destroy(&c->lock);
     }
+    ALooper_removeFd(looper, c->ready);
+    close(c->ready);
     free(c);
     return NULL;
 }
@@ -190,6 +213,8 @@ void rattle_images_close(struct images *c) {
     pthread_cond_signal(&c->work);
     pthread_mutex_unlock(&c->lock);
     pthread_join(c->thread, NULL);
+    ALooper_removeFd(ALooper_forThread(), c->ready);
+    close(c->ready);
     pthread_cond_destroy(&c->work);
     pthread_mutex_destroy(&c->lock);
     // The renderer releases the textures with its context (also on context loss).
@@ -268,10 +293,12 @@ void rattle_images_presented(struct images *c) {
         for (unsigned i = 0; i < PHOTO_SLOTS && c->waiting; ++i) {
             struct photo *p = &c->photos[i];
             if (p->used == c->frame || p->state == READING) continue;
-            if (demand(c, p, c->deferred[--c->waiting])) p->used = c->frame;
+            if (demand(c, p, c->deferred[--c->waiting])) {
+                p->used = c->frame;
+                // An already decoded hint will have no future worker wake.
+                if (p->state == READY || p->state == FAILED) notify(c);
+            }
         }
-        // A worker still decoding a displaced tile can delay the miss
-        // another frame. The recorder already requested that redraw.
         c->waiting = 0;
         pthread_mutex_unlock(&c->lock);
     }
@@ -348,6 +375,7 @@ uint64_t rattle_photo(struct images *c, uint64_t renderer, const uint8_t *name, 
         // At the leading edge of a scroll the next eleven requests may
         // still use those eleven old tiles. Evict only after seeing them.
         if (!old || (old->used && old->used + 1 == c->frame) || !demand(c, old, path)) {
+            c->awaiting = true;
             memcpy(c->deferred[c->waiting++], path, sizeof path);
             pthread_mutex_unlock(&c->lock);
             return 0;
@@ -356,6 +384,7 @@ uint64_t rattle_photo(struct images *c, uint64_t renderer, const uint8_t *name, 
     }
     p->used = c->frame;
     enum state state = p->state;
+    if (state == QUEUED || state == READING) c->awaiting = true;
     pthread_mutex_unlock(&c->lock);
     if (state == READY) {
         uint32_t texture = upload(c, p, renderer);
