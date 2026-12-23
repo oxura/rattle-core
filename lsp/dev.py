@@ -513,7 +513,7 @@ if __name__ == '__main__':
     platform = 'aarch64-linux experimental' if ARM_PACKAGE else 'x86_64-linux'
     if WIN:
         platform = 'x86_64-windows'
-    parser.add_argument('--version', action='version', version=f'rattle-lsp 0.1.0 (Rattle 3237c14, {platform})')
+    parser.add_argument('--version', action='version', version=f'rattle-lsp 0.2.0 (Rattle 3237c14, {platform})')
     parser.add_argument('action', nargs='?', choices=actions)
     parser.add_argument('--stdio', action='store_true', help='serve LSP on standard input/output (default)')
     parser.add_argument('--workspace', type=Path, help='read-only project directory or Bazel package')

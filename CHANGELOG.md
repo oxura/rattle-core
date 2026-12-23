@@ -1,5 +1,11 @@
 # Changelog
 
+## rattle-lsp 0.2.0
+
+- [Search by task, source text, UI label or location](docs/agents.md#task-discovery). Use a project map to choose a target, then follow compiler-resolved calls within a byte budget. A ranked match is not evidence that a path executed.
+- Inspect candidate tests, precise expression sites and the provenance of an edit plan. Replay it against the same snapshot before applying changes. The nine MCP operations remain read-only.
+- The [standalone Linux installer](docs/installation.md#install-a-release) is independent of the Android kit. Use the kit for Android project discovery, app tests, device commands and APK builds.
+
 ## Android SDK 0.2.0-rc.7
 
 - Build repeated vector literals and `extend_zeroed` with the Android allocator. Assertions and formatted panics use tracked source locations without linking Linux panic hooks. [Target limits](docs/platforms.md#android-standard-library).

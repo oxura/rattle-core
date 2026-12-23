@@ -1,6 +1,6 @@
 # Platforms and remote use
 
-The standalone **rattle-lsp v0.1.0** release runs on **x86-64 Linux with AVX2**. Use an x86-64-v3 CPU, a kernel with working user namespaces, `memfd_create` and `pidfd_open`, and [bubblewrap](installation.md). The installer checks architecture and AVX2, creates a sandbox and type-checks a small program. For the separate [Android SDK](installation.md#create-an-android-app), choose a Linux or Windows build host below.
+The standalone **rattle-lsp v0.2.0** release runs on **x86-64 Linux with AVX2**. Use an x86-64-v3 CPU, a kernel with working user namespaces, `memfd_create` and `pidfd_open`, and [bubblewrap](installation.md). The installer checks architecture and AVX2, creates a sandbox and type-checks a small program. For the separate [Android SDK](installation.md#create-an-android-app), choose a Linux or Windows build host below.
 
 | Client machine | Where the server can run |
 | --- | --- |

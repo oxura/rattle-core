@@ -73,7 +73,7 @@ Find the signed debug APK in `build/`. With an authorized ARM64 device (Android 
 
 ## Code intelligence for developers and agents
 
-Run `rattle lsp` in an app directory for completion, navigation, references, rename and diagnostics. The separate [rattle-lsp v0.1.0](https://github.com/oxura/rattle-core/releases/tag/v0.1.0) is a Linux server for non-Android projects. [CLI/JSON and MCP](docs/agents.md) let an agent trace a dependency, compare alternatives and request an edit plan. **Only the client applies changes.**
+Run `rattle lsp` in an app directory for completion, navigation, references, rename and diagnostics. The separate [rattle-lsp v0.2.0](https://github.com/oxura/rattle-core/releases/tag/v0.2.0) is a Linux server for non-Android projects. [CLI/JSON and MCP](docs/agents.md) let an agent trace a dependency, compare alternatives and request an edit plan. **Only the client applies changes.**
 
 ### A bug the type checker accepts
 

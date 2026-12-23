@@ -15,20 +15,22 @@ See [create an app](#create-an-android-app), [offline installation](#move-the-an
 On [supported Linux hosts](platforms.md), the base release requires Python 3.11+, bubblewrap with working user namespaces, Bash, curl, gzip, GNU tar and standard GNU utilities (`sha256sum`, `env`, `diff` and `mv`). No package manager, Python dependencies or compiler binaries are installed by the script. See the Ubuntu namespace note below before installing on a restricted host.
 
 ```sh
-curl -fsSL https://github.com/oxura/rattle-core/releases/download/v0.1.0/install.sh | bash
+curl -fsSL https://github.com/oxura/rattle-core/releases/download/v0.2.0/install.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 rattle-lsp --version
 ```
 
-By default, the installer creates `~/.local/lib/rattle-lsp/0.1.0/` and a relative symlink at `~/.local/bin/rattle-lsp`. Set `RATTLE_LSP_PREFIX` to an absolute directory in your environment to change the prefix. No privileged installation, shell profile edits or background service. Move the whole prefix or run the archive's `rattle-lsp` launcher in its extracted directory. To uninstall, remove the link if it still points to this version, then remove that version's directory. The optional proof cache is separate.
+By default, the installer creates `~/.local/lib/rattle-lsp/0.2.0/` and a relative symlink at `~/.local/bin/rattle-lsp`. Set `RATTLE_LSP_PREFIX` to an absolute directory in your environment to change the prefix. No privileged installation, shell profile edits or background service. Move the whole prefix or run the archive's `rattle-lsp` launcher in its extracted directory. To uninstall, remove the link if it still points to this version, then remove that version's directory. The optional proof cache is separate.
+
+Upgrading from 0.1.0? Use a separate `RATTLE_LSP_PREFIX` to keep both versions, or check `readlink ~/.local/bin/rattle-lsp` and remove **only the old managed symlink** before installing in the same prefix. The installer will not replace an existing command for you.
 
 ### Inspect and install offline
 
-Running an installer fetched over HTTPS trusts that release and its publisher. For a manual installation, download the three files from [v0.1.0](https://github.com/oxura/rattle-core/releases/tag/v0.1.0) into a new directory. Inspect `install.sh` before running it:
+Running an installer fetched over HTTPS trusts that release and its publisher. For a manual installation, download the three files from [v0.2.0](https://github.com/oxura/rattle-core/releases/tag/v0.2.0) into a new directory. Inspect `install.sh` before running it:
 
 ```sh
 sha256sum -c SHA256SUMS
-bash install.sh rattle-lsp-0.1.0-linux-x86_64.tar.gz
+bash install.sh rattle-lsp-0.2.0-linux-x86_64.tar.gz
 ```
 
 The release installer contains the SHA-256 of the archive. It checks the digest, extracts to a temporary directory and checks a small project before linking the command. It refuses a conflicting command or a different installation at the same path. Checksums downloaded from the same release are **not** independent signatures.
