@@ -43,9 +43,11 @@ cp ports/arm64/src/scalar_elf.rt "$backend/scalar/elf.rt"
 sed -i '/^    deps = \[$/a\        "//compiler/encoding",' "$backend/../BUILD.bazel"
 printf '\n// Modified by rattle-lsp contributors: freestanding C entry.\npub mod scalar;\n' >> "$backend/lib.rt"
 # Overlay an empty build directory. Never consume or mutate a live bootstrap.
+# Debian's awk symlink traverses /etc/alternatives, outside the sandbox.
 bwrap --unshare-all --die-with-parent --new-session --clearenv --proc /proc --dev /dev --tmpfs /tmp \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
-    --ro-bind "$PWD/lsp/.toolchain/rattle" /sdk --setenv PATH /sdk/bin:/usr/bin --setenv ANTT_HOME /up/antt \
+    --ro-bind "$(realpath "$(command -v awk)")" /tools/awk --setenv PATH /tools:/sdk/bin:/usr/bin \
+    --ro-bind "$PWD/lsp/.toolchain/rattle" /sdk --setenv ANTT_HOME /up/antt \
     --ro-bind "$PWD/language" /up --bind "$work/gen" /up/rattle/build \
     --ro-bind "$work/src/rattle/compiler/backend/arm64" /arm64 \
     --ro-bind "$PWD/ports/arm64" /port --ro-bind "$PWD/ports/windows" /windows \
