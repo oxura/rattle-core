@@ -86,7 +86,13 @@ impl<'a, M: Copy> Screen<'a, M> {
             bindings.count = if body_only { bindings.prefix } else { 0 };
             bindings.first = 0;
         }
-        Self { out: Writer::new(bytes), label: 0, bindings, viewport, patch, dirty: 0, region: None, seen: 0 }
+        Self { patch, ..Self::parts(bytes, bindings, viewport) }
+    }
+
+    // A virtual row only serializes Element parts. Borrow the existing table
+    // instead of resetting or rebuilding 128 bindings for each visible item.
+    pub(crate) fn parts(bytes: &'a mut [u8], bindings: &'a mut Bindings<M>, viewport: u32) -> Self {
+        Self { out: Writer::new(bytes), label: 0, bindings, viewport, patch: None, dirty: 0, region: None, seen: 0 }
     }
 
     /// Stable, disjoint groups of retained rows. Only rerun groups that

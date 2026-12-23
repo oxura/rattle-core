@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Source snapshots for a standalone Android crate. The compiler resolves modules."""
 
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -39,6 +40,11 @@ class Sources:
         self.folder.mkdir()
         self.files = {}
 
+    def snapshot(self):
+        # Exact file names (including case) and contents, independent of walk
+        # order. A sibling that changes module lookup changes the key too.
+        return frozenset(identity for _, identity in self.files.values())
+
     def capture(self, root):
         """Update the private tree between requests, never during a compiler pass."""
         seen = set()
@@ -56,7 +62,7 @@ class Sources:
                 stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
                 # Windows ctime is creation time. A same-size edit can restore
                 # mtime, so don't reuse a snapshot based on those fields.
-                if fd is not None and self.files.get(relative) == stamp:
+                if fd is not None and relative in self.files and self.files[relative][0] == stamp:
                     continue
                 target = self.folder / relative
                 target.parent.mkdir(exist_ok=True, parents=True)
@@ -78,7 +84,7 @@ class Sources:
                         raise ValueError(f'source replaced while reading: {relative}')
                 self.files.pop(relative, None)
                 target.write_bytes(content)
-                self.files[relative] = stamp
+                self.files[relative] = stamp, (str(relative), hashlib.sha256(content).digest())
         for relative in self.files.keys() - seen:
             (self.folder / relative).unlink()
             del self.files[relative]

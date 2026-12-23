@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Try [Dispatch](examples/depot.rt) for virtualized action rows, route stacks and a draggable form. The native renderer can reuse a still background while a sheet moves.
+- Use `install-android.py --setup` to check the host and request Android packages before activating the new SDK.
+- Reuse checked direct model objects during undo and redo. Hot Reload sends a compressed delta when smaller and validates the reconstructed library before loading it.
+
 - Build standard ARM64 APKs without downloading the NDK. Linux and Windows use the same `install-android.py`; `rattle doctor --full` checks the optional native toolchain.
 - Compose [glass panels, gradient outlines, shadows and custom type](docs/platforms.md#designing-a-scene). Drag the Pulse header to open History with a shared landscape transition.
 - Reuse SDK tables across model edits and avoid redundant aggregate copies and stack frames in the direct ARM64 backend.

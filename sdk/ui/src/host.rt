@@ -22,6 +22,8 @@ const RESTORE: u64 = 24;
 const STORE_FAILED: u64 = 25;
 const DATABASE_OPEN: u64 = 26;
 const COMMAND: u64 = 27;
+const LIST_ITEM: u64 = 28;
+const SELECT_ITEM: u64 = 29;
 const PAGE: u64 = 0xffff_ffff_0000_0000;
 const INERTIA: u32 = 1 << 30;
 const CANCELLED: u32 = 1 << 31;
@@ -124,6 +126,13 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         session.app.request(token, &mut out);
         return if out.failed { 0 } else { out.used as u64 + 1 };
     }
+    if op == LIST_ITEM {
+        if token >= 1 << 24 || !(48..=65535).contains(&value) { return 0; }
+        // Offscreen rows have no entries in the page's fixed binding table.
+        let mut item = Screen::parts(bytes, &mut session.bindings, session.viewport);
+        session.app.list_item(token as usize, item.theme(), |root| item.contents(value, root));
+        return item.finish();
+    }
     if op == LIST_ROWS {
         if n == 0 || n > 64 || token > 0x00ff_ffff { return 0; }
         let mut out = Writer::new(bytes);
@@ -216,6 +225,11 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
         flags = reply.flags;
         if !result.rest.is_empty() || flags & (1 << 28) != 0 { return 0; }
         if repaint { flags &= !(Reply::QUIET.flags | Reply::BODY.flags); }
+    } else if op == SELECT_ITEM {
+        let reply = session.app.select_item(token as usize);
+        session.commands = reply.commands;
+        flags = reply.flags;
+        if flags & (Reply::PATCH.flags | Reply::BODY.flags) != 0 { return 0; }
     } else if op == DATABASE_OPEN {
         let reply = session.app.database_open();
         session.commands = reply.commands;

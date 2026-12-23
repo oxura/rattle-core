@@ -232,7 +232,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     create = commands.add_parser('new', help='create a project in a new directory')
     create.add_argument('folder', type=Path)
-    create.add_argument('--template', choices=['reading', 'studio', 'pulse'], default='reading', help='starter application')
+    create.add_argument('--template', choices=['reading', 'studio', 'pulse', 'depot'], default='reading', help='starter application')
     health = commands.add_parser('doctor', help='check the Android build environment')
     health.add_argument('--install-android', action='store_true', help='request missing packages through sdkmanager')
     health.add_argument('--full', action='store_true', help='include the NDK for apps using optional system capabilities')

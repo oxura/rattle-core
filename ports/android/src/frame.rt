@@ -307,8 +307,9 @@ pub struct Row {
 pub struct Page {
     pub id: u32, pub color: u32, pub layer: u8, pub rows: Vec<Row>,
     pub back: Option<usize>, pub bar: i32, pub scroll: i32, pub extent: i32,
-    pub padding: i32, pub count: u32, pub step: i32, pub list_top: i32,
+    pub padding: i32, pub peek: i32, pub count: u32, pub step: i32, pub list_top: i32,
     pub first: u32, pub labels: Vec<usize>, pub text: Vec<u8>,
+    rich: u32, prefix: usize,
     pub revision: u64, pub images: usize, pub groups: Vec<Group>,
     meters: Tracks<Value>, motions: Tracks<Transform>,
     commands: Vec<u8>,
@@ -317,8 +318,9 @@ pub struct Page {
 impl Page {
     pub fn new() -> Self {
         Self { id: 0, color: 0, layer: 35, rows: Vec::new(), back: None, bar: 0, scroll: 0,
-               extent: 0, padding: 0, count: 0, step: 0, list_top: 0, first: 0,
+               extent: 0, padding: 0, peek: 0, count: 0, step: 0, list_top: 0, first: 0,
                labels: Vec::new(), text: Vec::new(), commands: Vec::new(), revision: 0, images: 0,
+               rich: 0, prefix: 0,
                groups: Vec::new(), meters: Tracks::new(), motions: Tracks::new() }
     }
 
@@ -366,9 +368,17 @@ impl Page {
             self.back = None;
             self.count = 0;
             self.step = 0;
+            self.rich = 0;
             self.labels.clear();
             self.text.clear();
             self.padding = h.px(match self.layer { 46 => 28, 47 => 16, _ => 12 });
+            self.peek = 0;
+            if self.layer == 46 && data.first() == Some(&66) {
+                let (_, peek, arg, extra) = record(data)?;
+                if !(48..=65535).contains(&peek) || arg != 0 || !extra.is_empty() { return None; }
+                self.peek = h.px(peek);
+                self.padding = h.px(48);
+            }
         } else if self.step != 0 { return None; }
         while !matches!(data.first(), Some(0 | 46 | 47)) {
             let mut shared = false;
@@ -413,8 +423,15 @@ impl Page {
                 self.groups.push(Group { slot, start: index, end: index, revision: self.revision });
                 continue;
             }
-            if !self.groups.is_empty() && matches!(kind, 45 | 48) { return None; }
-            if kind == 48 {
+            if !self.groups.is_empty() && matches!(kind, 45 | 48 | 65) { return None; }
+            if kind == 48 || kind == 65 {
+                if kind == 65 {
+                    if token < 48 { return None; }
+                    self.prefix = self.rows.len();
+                    self.rich = token;
+                    // Per-item content can switch between text, glass and photos.
+                    self.images += 1;
+                }
                 if patch || self.layer != 35 || self.bar != 0 || key >= 1 << 24 || token == 0 || token > 65535 { return None; }
                 self.step = h.px(token).max(1);
                 self.count = key;
@@ -530,6 +547,10 @@ impl Page {
         Some(())
     }
 
+    pub fn collapsed(&self, h: &Host) -> i32 {
+        if self.peek == 0 { 0 } else { (self.view(h) - self.peek).max(0) }
+    }
+
     pub fn origin(&self, h: &Host) -> i32 {
         let free = (h.height - self.extent).max(0);
         match self.layer { 46 => free, 47 => free / 2, _ => 0 }
@@ -553,6 +574,34 @@ impl Page {
         None
     }
 
+    // The prefix contains ordinary controls. Recycle overlapping rows by
+    // logical index; no token or model pointer survives a new full view.
+    fn items(&mut self, h: &Host, begin: u32, end: u32) -> Option<()> {
+        let old = self.first;
+        let limit = old + (self.rows.len() - self.prefix) as u32;
+        self.rows.retain(|r| r.kind != 65 || (begin..end).contains(&(r.token - 1)));
+        for i in begin..end {
+            if i >= old && i < limit { continue; }
+            let mut data = h.bytes(h.model(28, i, self.rich) as usize)?;
+            let (kind, width, height, _) = record(&mut data)?;
+            if kind != 25 || width == 0 || width > 65535 || height != self.rich { return None; }
+            let parts = data.strip_suffix(&[0])?;
+            let mut check = parts;
+            while !check.is_empty() {
+                let (op, _, _, _) = record(&mut check)?;
+                if !matches!(op, 26..=32 | 36..=41 | 50 | 55 | 59..=61) { return None; }
+            }
+            let top = self.list_top + i as i32 * self.step;
+            self.rows.push(Row { kind: 65, key: 0x0100_0000 + i, token: i + 1, checked: false,
+                value: 0, max: 0, width, height, column: 0, columns: 1, top, bottom: top + self.step,
+                image: true, shared: false, meter: NONE, motion: NONE, parts: Parts::Edited(parts.to_vec()) });
+        }
+        if begin < old { self.rows[self.prefix..].sort_unstable_by_key(|r| r.token); }
+        self.first = begin;
+        self.revision = self.revision.wrapping_add(1);
+        Some(())
+    }
+
     // A list never materializes its off-screen tail. Reuse the window for
     // sub-row moves and request no more than 64 strings per dispatch.
     pub fn populate(&mut self, h: &Host) -> Option<()> {
@@ -560,6 +609,12 @@ impl Page {
         let begin = ((self.scroll - self.list_top).max(0) / self.step) as u32;
         let stop = (((self.scroll + h.height - self.list_top).max(0) + self.step - 1) / self.step) as u32;
         let stop = stop.min(self.count);
+        if self.rich != 0 {
+            if begin >= stop || begin >= self.first && stop <= self.first + (self.rows.len()-self.prefix) as u32 {
+                return Some(());
+            }
+            return self.items(h, begin.saturating_sub(4), (stop + 4).min(self.count));
+        }
         if begin >= stop || begin >= self.first && stop <= self.first + self.labels.len() as u32 { return Some(()); }
         self.revision = self.revision.wrapping_add(1);
         self.first = begin.saturating_sub(6);

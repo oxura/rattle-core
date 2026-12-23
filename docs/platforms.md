@@ -130,6 +130,15 @@ This mode is experimental. Set `Application::scene_only()` to true and emit only
 
 For an unpressed page without a bottom bar or bitmap images, a single batch of up to 512 records can stay on the GPU. The renderer scrolls the batch with a vertex offset and rebuilds it when the viewport leaves the prefetched range. A changed page, list window, mask atlas or viewport invalidates the batch. Larger pages still stream in batches. Drag right on a detail page to navigate back; short drags spring back. Animated pages, sheet settling and fling motion respect the system's animation setting.
 
+### Dispatch: interactive virtual lists and sheets
+
+Run `rattle new depot --template depot`. [Dispatch](../examples/depot.rt) derives 50,000 freight labels from their indices and stores at most 64 changed assignments. It has no database or network dependency.
+
+- On a native page, end the frame with `ui.virtual_list(count, height_dp)`. Choose a fixed height of at least 48 dp, increasing it with `ui.scaled` for large text. `Application::list_item(index, theme, draw)` calls `draw` once with a static element tree. The host retains the visible rows and four extra rows on each side; overlapping rows survive scrolls. It does not generate the off-screen tail. An item is one action; use `select_item(index)` and return `Reply::RENDER` after changing the ordering. Don't put editors, animated meters, a bottom bar, other layers or a modal on that list page. The latest list position is restored on return to the same page ID.
+- Open a shipment, then **Routing details**. `Navigator::pop_to` returns to a named ancestor, `replace` changes a step in place, and `navigate` accepts an entire bounded path. Validate application-specific IDs before restoring a path.
+- **Edit assignment** opens `ui.bottom_sheet(id, theme, peek_dp)`. Tap the preview or drag up. Drag the handle down to collapse, pull further to dismiss, or choose Cancel. While a sheet covers a stable photo or glass background, the renderer can keep a full-resolution color texture and draw only the overlay above it. This is not partial display scanout. Pending images, animations, a new page revision, resize or surface loss prevent reuse.
+- `Field<N>` holds a UTF-8 draft with an inline error. `required` rejects blank values; `number` accepts bounded ASCII decimal input without overflow. Use `form_field` with distinct keys and messages. Validate the entire draft before committing. Closing the sheet in Dispatch discards the draft without changing a saved shipment.
+
 ### Atlas: a multi-file trip planner
 
 [Atlas](../examples/atlas/main.rt) uses the Android project CLI, the [Fieldbook illustrations](../examples/fieldbook-images), a [local indexed journal](../examples/atlas/journal.rt) and [native scenes](../examples/atlas/views.rt). From a checkout with the Android tools installed:
@@ -416,6 +425,16 @@ On Android, add two tasks, mark one complete, hide completed tasks, type a draft
 ### Atlas comparison app
 
 Build `gradle -p ports/android/bench :atlasCompose:assembleRelease` and a signed release of `examples/atlas` for the device's native ABI. The [Compose reference](../ports/android/bench/atlasCompose) uses the same six images, a private SQLite journal, eight-row pages, trip editor, forecasts and system actions. Test both on the same device with the same data. The reference uses Android widgets for text entry, a different SQLite schema and Android's own location and photo APIs; it is a workload comparison, not a claim of identical rendering, storage durability or framework overhead. `am start -W` measures Android's launch milestone, not the time until the last photo appears.
+
+The reproducible workload uses a **disposable**, rooted API 30 x86-64 emulator at 750×1500, 320 dpi, default font size, light mode, with the software keyboard enabled. Build the Linux LLVM translator and push `pulse.jar` as described below. Warm the Gradle cache first. Choose a new directory:
+
+```sh
+python3 -B ports/android/bench/atlas.py /tmp/atlas-run --abi x86_64
+adb -s "$ANDROID_SERIAL" root
+python3 -B ports/android/bench/atlas_run.py "$ANDROID_SERIAL" /tmp/atlas-run --runs 3
+```
+
+Only temporary copies use the comparison application IDs and a loopback HTTP fixture over `adb reverse`. The runner alternates launch order, scrolls through the illustrated list, opens Lake Bled, requests a forecast, saves a trip and checks SQLite after stopping each app. It leaves screenshots and the two test databases in the chosen directory. The launch clock is Android's `TotalTime`; tap latency is the next application buffer, which may show press feedback rather than a finished transition. These tests do not measure real network latency or ARM phone performance.
 
 ### Compare Android build times
 

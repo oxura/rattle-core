@@ -25,6 +25,42 @@ pub fn solid(color: u32, radius: u16) -> Material {
 pub enum Button { Primary, Secondary, Destructive, Cancel }
 pub enum Overlay { Sheet, Dialog }
 
+/// A bounded draft. A validation failure leaves the exact input available
+/// for correction. Custom rules can set a message after cross-field checks.
+#[derive(Clone, Copy)]
+pub struct Field<const N: usize> {
+    pub value: crate::Text<N>,
+    pub error: Option<&'static str>,
+}
+
+impl<const N: usize> Field<N> {
+    pub fn new(value: crate::Text<N>) -> Self { Self { value, error: None } }
+    pub fn edit(&mut self, text: &str) -> bool {
+        if let Some(value) = crate::Text::new(text) {
+            self.value = value;
+            self.error = None;
+            true
+        } else { self.error = Some("Text is too long"); false }
+    }
+    pub fn required(&mut self, message: &'static str) -> bool {
+        self.error = if self.value.as_str().trim().is_empty() { Some(message) } else { None };
+        self.error.is_none()
+    }
+    pub fn number(&mut self, min: u32, max: u32, message: &'static str) -> Option<u32> {
+        let text = self.value.as_str().trim();
+        self.error = Some(message);
+        if text.is_empty() { return None; }
+        let mut result = 0u32;
+        for &c in text.as_bytes() {
+            if !c.is_ascii_digit() { return None; }
+            result = result.checked_mul(10)?.checked_add((c - b'0') as u32)?;
+        }
+        if result < min || result > max { return None; }
+        self.error = None;
+        Some(result)
+    }
+}
+
 /// Each tile has a stable key and a typed action, independent of grid position.
 pub struct Tile<'a, M: Copy> {
     pub key: u32,
@@ -57,6 +93,28 @@ impl<'a, M: Copy> Screen<'a, M> {
         assert!(id > 0);
         self.foreground();
         self.widget(match kind { Overlay::Sheet => 46, Overlay::Dialog => 47 }, t.surface, id, "");
+    }
+
+    /// Start a sheet with a collapsed stop in dp. Tap the preview or drag
+    /// up to expand; swipe down past the stop or press Back to dismiss.
+    pub fn bottom_sheet(&mut self, id: u32, t: Theme, peek: u32) {
+        self.overlay(id, t, Overlay::Sheet);
+        self.widget(66, peek.clamp(48, 65535), 0, "");
+    }
+
+    /// A visible label and an inline error share the editor's hit target.
+    pub fn form_field<const N: usize>(&mut self, key: u32, message: M, t: Theme, title: &str, field: &Field<N>) {
+        let issue = field.error.unwrap_or("");
+        let color = if self.dark() { 0xffffb4ab } else { t.danger };
+        let error = Paragraph(14, crate::scene::Weight::Medium, Start, color, 2, issue);
+        let reserve = if issue.is_empty() { 0 } else { self.scaled(42) };
+        let labels = [Cell(self.scaled(22), Text(Note, Start, t.muted, title)),
+            Cell(self.scaled(28), Text(Action, Start, t.ink, field.value.as_str())), Cell(reserve, error)];
+        let count = if reserve == 0 { 2 } else { 3 };
+        let lines = Column(0, &labels[..count]);
+        let bg = if t.surface == self.theme().surface { t.canvas } else { t.surface };
+        self.scene_editor(key, message, title, &field.value, false, self.scaled(22) + self.scaled(28) + reserve + 28,
+            &Inset(0, 4, &Surface(solid(bg, t.radius), &Inset(14, 10, &lines))));
     }
 
     pub fn card(&mut self, key: u32, msg: M, t: Theme, height: u32, content: &Element) {

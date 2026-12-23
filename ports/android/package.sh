@@ -55,7 +55,7 @@ runtime=$(pack "$pkg" "$sdk/lib" notices | sha256sum)
 
 include 755 rattle build/arm64/arm64-link lsp/{dev.py,build/rattle-lsp,setup-proof.sh} \
     ports/android/setup-text.sh
-include 644 LICENSE NOTICE ports/android/VERSION examples/{reading,studio,pulse}.rt lsp/{proof_host.py,tools/inputs.sh} \
+include 644 LICENSE NOTICE ports/android/VERSION examples/{reading,studio,pulse,depot}.rt lsp/{proof_host.py,tools/inputs.sh} \
     ports/arm64/build.py build/arm64/listings.rt sdk/ui/BUILD.bazel \
     sdk/ui/src/{lib,controls,database,device,gesture,host,http,json,motion,navigation,scene,screen,search,state}.rt
 include 644 ports/android/{apk.py,app_files.py,incremental.py,relink.py,watch.py,DebugSigner.java,NativeManifest.xml} \

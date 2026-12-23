@@ -2,6 +2,8 @@
 """Exercise run android --hot on the disposable API 30 AVD used by native.py."""
 import argparse
 import fcntl
+import io
+import sys
 import os
 from pathlib import Path
 import re
@@ -23,6 +25,8 @@ if not re.fullmatch(r'emulator-\d+', args.serial):
     parser.error('use a disposable emulator')
 adb = ['adb', '-s', args.serial]
 port = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(port))
+import watch
 cli = args.rattle.resolve() if args.rattle else port.parents[1] / 'rattle'
 name = 'reload' + secrets.token_hex(5)
 package = f'com.example.{name}.debug.hot'
@@ -57,6 +61,7 @@ def response(expected):
     if expected.encode() not in log:
         raise AssertionError(log.decode())
     print(log.decode().split('Watching')[0].strip().splitlines()[-1])
+    return log.decode()
 
 
 def change(code, expected='Hot reload accepted', *, file=None):
@@ -64,9 +69,10 @@ def change(code, expected='Hot reload accepted', *, file=None):
     tmp = target.with_suffix('.tmp')
     tmp.write_text(code)
     tmp.replace(target)
-    response(expected)
+    reply = response(expected)
     if apk.read_bytes() != installed or shell(f'pidof {package}') != pid:
         raise AssertionError('replaced the APK or restarted Android')
+    return reply
 
 
 with TemporaryDirectory() as tmp:
@@ -85,6 +91,7 @@ with TemporaryDirectory() as tmp:
     if args.llvm:
         cmd.extend(['--llvm', args.llvm.resolve()])
     with subprocess.Popen(cmd, cwd=project, start_new_session=True, stdout=subprocess.PIPE,
+                          env={**os.environ, 'RATTLE_BUILD_STATS': '1'},
                           stderr=subprocess.STDOUT) as watcher:
         try:
             response('Status: ok')
@@ -95,15 +102,35 @@ with TemporaryDirectory() as tmp:
                     raise AssertionError('missing portable host')
                 if any(s.endswith('.dex') for s in files.namelist()):
                     raise AssertionError('unexpected DEX in hot APK')
+            with ZipFile(apk) as archive:
+                model = archive.read(next(n for n in archive.namelist() if n.endswith('/librattle.so')))
+            other = watch.Hot()
+            other.channel = re.search(rb'rt-[a-f0-9]{24}-', model).group().decode()
+            other.device = (adb, package, None)
+            try:
+                # A malformed full image must never reach dlopen. A delta
+                # cannot be applied against the initial statically linked app.
+                assert other.transfer(io.BytesIO(b'not an ELF'), 10, 0) == 'checksum mismatch'
+                packet = watch.delta(b'a' * 8192, b'a' * 8191 + b'b')
+                assert other.transfer(io.BytesIO(packet), len(packet), 0) == 'base mismatch'
+            finally:
+                other.close()
             pid = shell(f'pidof {package}')
             start = screen(False, False)
             shell('input swipe 225 364 591 364 300')
             dragged = screen(True, True)
             new = original.replace('"Reset"', '"Move to 70%"')
             change(new + '\npub fn broken() -> bool { 7u32 }\n', 'bool')
-            change(original)
+            undo = change(original)
+            if not args.llvm:
+                assert 'reused checked model' in undo, undo
             change('pub fn reset() -> u32 { false }\n', 'bool', file=slider)
             change('pub fn reset() -> u32 { 2500 }\n', file=slider)
+            edit = change(original.replace('"Reset"', '"Clear"'))
+            size, wire = map(int, re.search(r'update (\d+) bytes, wire (\d+) bytes', edit).groups())
+            assert wire < size, edit
+            print(f'Changed button: {wire}/{size} bytes over the wire')
+            change(original)
             change(new.replace('VERSION: u32 = 2', 'VERSION: u32 = 3'), 'incompatible snapshot')
             change(new.replace('level <= 10000', 'level <= 1000'), 'incompatible snapshot')
             change(new.replace('scene_only() -> bool { true }', 'scene_only() -> bool { false }'),

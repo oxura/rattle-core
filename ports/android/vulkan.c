@@ -754,17 +754,20 @@ static bool target(struct renderer *v, uint32_t layer, uint32_t w, uint32_t h, i
         if (!v->copy_window && !v->canvas && !texture(v, &v->canvas, v->extent, LAYER)) return false;
         v->target = v->canvas ? v->canvas : &v->windows[v->index];
     } else {
-        w = w < 4 ? 1 : w / 4;
-        h = h < 4 ? 1 : h / 4;
+        if (layer != 3) {
+            w = w < 4 ? 1 : w / 4;
+            h = h < 4 ? 1 : h / 4;
+        }
         struct image *first = v->layers[0];
         if (!first || first->size.width != w || first->size.height != h) {
-            if (layer != 1) return false;
+            if (layer == 2) return false;
             for (int i = 0; i < 2; i++) {
                 retire(v, &v->layers[i]);
+                if (layer == 3 && i == 1) break;
                 if (!texture(v, &v->layers[i], (VkExtent2D){w, h}, LAYER)) return false;
             }
         }
-        v->target = v->layers[layer - 1];
+        v->target = v->layers[layer == 2];
     }
     // The protocol's insets and scissor Y are measured from the bottom, as
     // in GL. The Vulkan vertex shader maps scene coordinates from the top.
@@ -932,11 +935,11 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         memcpy(&v->params[2], p + 4, sizeof(float));
         return true;
     case 3: {
-        if (bytes != 8 || p[1] > 1 || !v->layers[p[1]]) return false;
+        if (bytes != 8 || p[1] > 2 || !v->layers[p[1] == 1]) return false;
         if (!v->blur && !pipeline(v, true)) return false;
-        struct image *source = v->layers[p[1]];
+        struct image *source = v->layers[p[1] == 1];
         float step[4] = {0};
-        step[p[1]] = 1.f / (p[1] ? source->size.height : source->size.width);
+        if (p[1] != 2) step[p[1]] = 1.f / (p[1] ? source->size.height : source->size.width);
         return draw(v, source, v->blur, step, (struct batch){.count = 1});
     }
     case 4:
@@ -952,7 +955,7 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         retire(v, &v->atlas);
         return texture(v, &v->atlas, (VkExtent2D){p[0], p[1]}, MASK) && uploads(v);
     case 5:
-        if (bytes == 8 && object <= 2) return target(v, object, p[0], p[1], 0, 0);
+        if (bytes == 8 && object <= 3) return target(v, object, p[0], p[1], 0, 0);
         if (bytes == 16 && !object) return target(v, 0, p[0], p[1], p[2], p[3]);
         return false;
     case 6:

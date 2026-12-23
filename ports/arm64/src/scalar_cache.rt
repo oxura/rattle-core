@@ -252,7 +252,9 @@ fn replay<'a>(map: &mut Remap, types: &mut Types<'_>, global: &mut Interner, byt
     Some(words)
 }
 
-type Index<'a> = HashMap<(u64, &'a [u8]), (&'a [u8], &'a [u8])>;
+// Retain the encoded record itself. A hit needs one contiguous copy, not
+// seven buffer appends and a second serialization of its length prefixes.
+type Index<'a> = HashMap<(u64, &'a [u8]), (&'a [u8], &'a [u8], &'a [u8])>;
 
 #[partial]
 fn index<'a>(bytes: &'a [u8], expected: &[u8]) -> Option<Index<'a>> {
@@ -262,11 +264,12 @@ fn index<'a>(bytes: &'a [u8], expected: &[u8]) -> Option<Index<'a>> {
     let mut found = HashMap::new();
     while input.len() > 0 {
         if found.len() >= MAX_FUNCTIONS { return None; }
+        let start = payload.len() - input.len();
         let id = u64::decode(&mut input).ok()?;
         let args = input.read_bytes().ok()?;
         let body = input.read_bytes().ok()?;
         let code = input.read_bytes().ok()?;
-        found.insert((id, args), (body, code));
+        found.insert((id, args), (body, code, &payload[start..payload.len() - input.len()]));
     }
     Some(found)
 }
@@ -301,8 +304,10 @@ impl<'a> Cache<'a> {
         // A resident SDK body cannot change. Its empty marker is distinct
         // from every encoded PackedFunction, including a zero-statement one.
         let body = if pinned { Vec::new() } else { encoding::to_payload(packed) };
-        let code = if let Some(&(old, code)) = self.previous.get(&key) && old == body.as_slice() {
+        let mut encoded = None;
+        let code = if let Some(&(old, code, raw)) = self.previous.get(&key) && old == body.as_slice() {
             self.reused += 1;
+            encoded = Some(raw);
             code
         } else {
             self.emitted += 1;
@@ -322,10 +327,14 @@ impl<'a> Cache<'a> {
         // Retain only reachable records; a large program still links normally.
         if !self.next.is_empty() && self.saved < MAX_FUNCTIONS
             && self.next.len() + 28 + key.1.len() + body.len() + code.len() <= MAX_CACHE_BYTES {
-            self.next.extend_from_slice(&key.0.to_le_bytes());
-            put(&mut self.next, key.1);
-            put(&mut self.next, &body);
-            put(&mut self.next, code);
+            if let Some(raw) = encoded {
+                self.next.extend_from_slice(raw);
+            } else {
+                self.next.extend_from_slice(&key.0.to_le_bytes());
+                put(&mut self.next, key.1);
+                put(&mut self.next, &body);
+                put(&mut self.next, code);
+            }
             self.saved += 1;
         }
         Ok(())

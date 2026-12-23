@@ -16,19 +16,18 @@ The Android kit is **experimental** and separate from the published language ser
 
 ```sh
 # Linux x86-64
-python3 -ISB install-android.py --offline
+python3 -ISB install-android.py --setup
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ```powershell
 # Windows x64, PowerShell (ZIP beside the installer)
-py -3 -ISB install-android.py --offline
+py -3 -ISB install-android.py --setup
 $env:Path = "$env:LOCALAPPDATA\Rattle\bin;$env:Path"
 ```
 
 ```sh
 # Either host
-rattle doctor --install-android
 rattle new trail --template pulse
 cd trail
 rattle check
@@ -36,7 +35,7 @@ rattle build apk
 rattle run android --hot
 ```
 
-Log a ride in [Pulse](examples/pulse.rt), then edit its landscape or change the goal while it runs. Try `--template studio` for a [print designer](examples/studio.rt) or [Atlas](examples/atlas/) for a multi-file app with SQLite and device integration. [UI composition](docs/platforms.md#designing-a-scene) · [Signing and hot reload](docs/installation.md#create-an-android-app) · [Platform limits](docs/platforms.md#android-apps-experimental).
+Log a ride in [Pulse](examples/pulse.rt), then change its goal while it runs. Try `--template depot` for [50,000 interactive rows and a form](examples/depot.rt), `--template studio` for a [print designer](examples/studio.rt) or [Atlas](examples/atlas/) for SQLite and device integration. [UI composition](docs/platforms.md#designing-a-scene) · [Signing and hot reload](docs/installation.md#create-an-android-app) · [Platform limits](docs/platforms.md#android-apps-experimental).
 
 Both kits require AVX2 and 64-bit Python 3.11+. Linux needs bubblewrap. The [Windows kit](docs/installation.md#windows-x64-android-kit) uses native executables without WSL or a sandbox. Use only trusted projects. For APKs, install Java 17+ with `keytool` and the [Android command-line tools](https://developer.android.com/tools/sdkmanager). Run `doctor --install-android` inside a project to include any optional dependencies. `check` and `lsp` need neither a device nor Android tools.
 

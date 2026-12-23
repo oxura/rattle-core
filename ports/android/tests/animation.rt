@@ -32,6 +32,14 @@ impl Application for App {
     }
     fn view(&self, ui: &mut Screen<u32>) {
         let linear = Animation::tween(200, Easing::Linear);
+        if self.page == 18 {
+            ui.transition_page(18, Transition::SlideLeft, Animation::SNAP);
+            let glass = ui::scene::Panel::glass(8, 10, 0x88ffffff);
+            ui.panel(1, 90, &ui::scene::Element::Panel(&glass, &Space));
+            ui.bottom_sheet(20, ui.theme(), 100);
+            ui.scene_action(20, 1, true, 200, &Space);
+            return;
+        }
         match self.page {
             1 | 7 => ui.scene_page(self.page),
             2 | 16 => ui.transition_page(self.page, Transition::SlideLeft, linear),

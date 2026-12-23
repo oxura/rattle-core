@@ -25,9 +25,7 @@ void main() {
         outColor = sum / total;
         return;
     }
-#ifdef VULKAN
     if (stepUV == vec2(0.0)) { outColor = texture(source, uv); return; }
-#endif
     // Transition: nine symmetric Gaussian taps using five bilinear samples.
     vec4 sum = texture(source, uv) * 0.227027;
     vec2 a = stepUV * 1.384615;

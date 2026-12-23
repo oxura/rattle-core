@@ -330,8 +330,15 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         if cached:
             sdk_cache = incremental.Objects(objects_dir / graph[-1][0].name, scripts)
         compiler = session if model_only else None
+        snapshot = None
         if compiler:
             folder = compiler.work
+            if not backend and source == compiler.sources.folder:
+                snapshot = (mode, compiler.sources.snapshot())
+                if snapshot in compiler.models:
+                    if os.getenv('RATTLE_BUILD_STATS'):
+                        print('reused checked model', file=sys.stderr)
+                    return compiler.models[snapshot]
         prefix = 0
         if model_only and source and not (compiler and compiler.process):
             prefix = ui_prefix(folder, graph[:-2])
@@ -347,11 +354,11 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         obj = folder / ('model.o' if model_only else 'renderer.o' if split else 'app.o')
         flags = [abi, mode, graph[-1][0].name, obj.name, *bodies]
 
-        # The resident direct emitter already tracks the exact machine code
-        # and fixups. Do not hash, store and restore a second model.o cache.
         if compiler and not backend:
             compiler.link(False, bool(hot))
             program = folder / 'program'
+            if snapshot is not None:
+                return compiler.remember(snapshot, program)
             program.replace(obj)
             return obj
 

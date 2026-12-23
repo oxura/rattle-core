@@ -132,6 +132,10 @@ This installs a **separate, debuggable** `<package>.debug.hot` APK. Keep the app
 
 The old model calls `Application::save`; the replacement must accept the same `VERSION` and consume the entire snapshot in `restore`. Save everything you want to keep. In-memory layout may change; pointers and queued jobs do not migrate. A compiler error, incompatible snapshot or rejected initial view leaves the old model active. The app can reject a reload during input, background work or an inactive window. Finish the interaction and save again. A lost ADB acknowledgement means the outcome is unknown.
 
+The first update sends a full library. For subsequent models up to 4 MiB, the builder sends a compressed byte difference against the last acknowledged library when smaller. The device reconstructs a **new** file, checking the base and output CRC32 before loading it. These checks detect accidental corruption, not malicious code. An explicit base mismatch triggers a full transfer. A lost reply discards the builder's reference; it does not automatically repeat an update. `RATTLE_BUILD_STATS=1` reports the module and payload sizes before ADB framing or Windows base64 encoding.
+
+The resident direct compiler keeps up to four successful model objects of at most 2 MiB each. Undo and redo can skip type checking and emission when all source paths, contents and the compilation mode match in the same fixed SDK session. New edits still use the incremental compiler. The final linker and device checks still apply to an object cache hit.
+
 Use the emulator's native ABI for long sessions. When running ARM64 code through an x86-64 Android native bridge, the translator can retain generated code after unload. The host reuses up to 16 previous immutable libraries (8 MiB of file contents total) for exact undo/redo on that bridge. This does not bound translator memory for a stream of unique modules. A normal native session retains no such history.
 
 Use only trusted code on a development device. The module runs inside the app with its permissions; a native crash or side effect cannot be rolled back. Android must permit `run-as` and loading a read-only library from private app storage. No network listener, release signing or release loader is involved. The [device test](../ports/android/tests/reload.py) changes both the state layout and button behavior, checks the slider pixels and PID, and exercises rejected edits.
@@ -164,14 +168,16 @@ The installer checks the archive against its embedded digest, type-checks a star
 
 The installer needs Python 3.11+ and, on Linux, bubblewrap with user namespaces enabled. It uses the adjacent archive first. Without `--offline` or an explicit archive path it can also fetch the pinned archive from the `android-v<version>` GitHub release. **This candidate is not published.** Use local files until a release exists.
 
-The kit includes the Rattle frontend and ARM64 cross-linker, UI sources and checked library, prebuilt Android hosts, three templates and the semantic server. It does not include Android Studio, the SDK/NDK toolchains, a JDK, signing keys, optional native text libraries, the x86-64 LLVM translator or proof inputs. Run `ports/android/tests/release.sh` after packaging to check installation, NDK-free and extended builds, signatures and failure paths.
+For one-step setup, run `python3 -ISB install-android.py --setup` on Linux or `py -3 -ISB install-android.py --setup` on Windows. This also runs `doctor --install-android` before switching the active version. Install Java and the Android command-line tools first. `--offline` skips setup entirely. Neither option edits your shell profile.
+
+The kit includes the Rattle frontend and ARM64 cross-linker, UI sources and checked library, prebuilt Android hosts, four templates and the semantic server. It does not include Android Studio, the SDK/NDK toolchains, a JDK, signing keys, optional native text libraries, the x86-64 LLVM translator or proof inputs. Run `ports/android/tests/release.sh` after packaging to check installation, NDK-free and extended builds, signatures and failure paths. The prebuilt hosts are for Rattle applications, not arbitrary C imports. Use the source checkout and NDK for native extensions.
 
 ### Windows x64 Android kit
 
-Use 64-bit Python 3.11+ on x64 Windows with AVX2. No WSL, administrator privileges or source checkout are required. Obtain `install-android.py`, `rattle-android-sdk-0.2.0-rc.3-windows-x86_64.zip` and authenticated `SHA256SUMS`. Compare both hashes before executing the installer. In PowerShell:
+Use 64-bit Python 3.11+ on x64 Windows with AVX2. No WSL, administrator privileges or source checkout are required. Obtain `install-android.py`, `rattle-android-sdk-0.2.0-rc.4-windows-x86_64.zip` and authenticated `SHA256SUMS`. Compare both hashes before executing the installer. In PowerShell:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 install-android.py, rattle-android-sdk-0.2.0-rc.3-windows-x86_64.zip
+Get-FileHash -Algorithm SHA256 install-android.py, rattle-android-sdk-0.2.0-rc.4-windows-x86_64.zip
 py -3 -ISB install-android.py --offline
 $env:Path = "$env:LOCALAPPDATA\Rattle\bin;$env:Path"
 rattle new trail --template pulse

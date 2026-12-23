@@ -10,7 +10,7 @@ static struct host h = {.width = 628, .height = 720, .dpi = 160, .font = 100, .a
                         .other = -1, .left = 5, .bottom = 7, .now = UINT32_MAX - 30};
 static struct sample {
     float shift, x, fill;
-    unsigned alpha, fade, captured, reused, clip, unclipped;
+    unsigned alpha, fade, captured, reused, clip, unclipped, backdrops, copies;
 } frame;
 
 void *rattle_assets(struct host *host) { return host->app; }
@@ -52,11 +52,14 @@ uint64_t rattle_vk_submit(void *ctx, const uint32_t *p, uint32_t bytes) {
             target = p[1];
             if (target == 1) ++frame.captured;
         }
+        if (*p == 13) ++frame.backdrops;
+        if (*p == 3 && p[4] == 2) ++frame.copies;
         if (target) continue; // the outgoing capture is not the window
         if (*p == 11 && p[1] == 1) ++frame.reused;
         if (*p == 2) frame.shift = scalar(p[7]);
         if (*p == 7) {
-            assert(p[1] == h.width && p[3] == h.height + h.bottom && p[4] + p[5] == h.height && p[7] == (unsigned)h.left);
+            assert(p[1] == h.width && p[3] == h.height + h.bottom && p[7] == (unsigned)h.left);
+            if (!p[6]) assert(p[4] + p[5] == h.height);
             frame.clip = p[5];
         }
         if (*p == 8) ++frame.unclipped;
@@ -207,6 +210,14 @@ int main(void) {
     assert(event(12, 120, 100) == 3);
     tick(1, true); assert(frame.x > 60); // release velocity carries past the finger
     tick(1200, false); at(0);
+    page(18);
+    tick(0, true); assert(frame.backdrops == 1 && frame.copies == 1);
+    tick(40, true); assert(!frame.backdrops && frame.copies == 1);
+    tick(1200, false); assert(!frame.backdrops && frame.copies == 1);
+    assert(event(10, 100, 650) == 1);
+    assert(event(12, 100, 650) == 3);
+    tick(50, true); assert(!frame.backdrops && frame.copies == 1);
+    tick(1200, false); assert(!frame.backdrops && frame.copies == 1);
     assert(event(8, 0, 0) == 1);
     free(h.engine);
     free(h.model);

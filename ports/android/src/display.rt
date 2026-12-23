@@ -47,6 +47,7 @@ pub struct Display {
     transition: Option<(Transition, Travel)>, retained: [Option<Retained>; 9],
     shared: Vec<(u32, Option<Transform>)>,
     images: *mut u8, pending: bool,
+    background: Option<(u64, i32, i32, i32)>,
 }
 
 impl Display {
@@ -58,10 +59,11 @@ impl Display {
             masks: Vec::new(), keys: Vec::new(), heads: [0; HEADS],
             generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, retained: [None; 9],
             shared: Vec::new(),
-            images: core::ptr::null_mut(), pending: false }
+            images: core::ptr::null_mut(), pending: false, background: None }
     }
     pub fn live(&self) -> bool { self.renderer.live() }
     pub fn detach(&mut self) {
+        self.background = None;
         // Release the window and its buffers now. Only keep a clean,
         // reusable context: never retain a transition or unsubmitted frame.
         if !self.live() || self.transition.is_some() || self.commands.len() != HEADER || !self.renderer.detach() {
@@ -71,6 +73,7 @@ impl Display {
     // A replacement model can reuse page revisions. Drop even an unsubmitted
     // transition capture, but keep the renderer header and immutable masks.
     pub fn invalidate(&mut self) {
+        self.background = None;
         self.pending = false;
         self.retained = [None; 9];
         self.interrupt();
@@ -174,7 +177,7 @@ impl Display {
         // Backdrop capture follows the active scene, including its safe-area
         // origin, page translation and quarter-size transition target.
         if op == 5 {
-            self.viewport = if object != 0 {
+            self.viewport = if object == 3 { [0, 0, args[0], args[1], 1] } else if object != 0 {
                 [0, 0, (args[0] / 4).max(1), (args[1] / 4).max(1), object]
             } else { [args[2], args[3], args[0], args[1], 0] };
         } else if op == 2 { self.shift = f32::from_bits(args[4]); }
@@ -666,6 +669,7 @@ impl Display {
             Transition::FadeThrough => 510,
         };
         if from == 0 || animation.snap() { return Some(()); }
+        self.background = None;
         if let Some(destination) = next { self.match_panels(h, previous, destination, drag); }
         let size = [h.width as u32, h.height as u32];
         self.command(5, 1, &size);
@@ -678,8 +682,20 @@ impl Display {
     }
     pub fn present(&mut self, h: &Host, page: &Page, modal: Option<&Page>, selected: u32, pull: i32, drag: i32) -> Option<u64> {
         self.pending = false;
-        self.command(5, 0, &[h.width as u32, h.height as u32, h.left, h.bottom]);
         if modal.is_some() || h.animate == 0 || drag > 0 { self.interrupt(); }
+        // Modal frames only change the scrim and sheet. Keep a sharp, full
+        // resolution background in the otherwise idle transition target.
+        // Never freeze an animation or a not-yet-decoded photograph.
+        let behind = modal.is_some() && h.animate != 0 && page.images != 0;
+        let stamp = (page.revision, page.scroll, h.width, h.height);
+        if !behind { self.background = None; }
+        if behind && self.background != Some(stamp) {
+            self.command(5, 3, &[h.width as u32, h.height as u32]);
+            self.command(6, 0, &[]);
+            self.page(h, page, 0, 0.0, 0)?;
+            self.background = if self.pending { None } else { Some(stamp) };
+        }
+        self.command(5, 0, &[h.width as u32, h.height as u32, h.left, h.bottom]);
         let mut left = 0.0;
         let mut shift = drag as f32;
         let mut clip = false;
@@ -710,7 +726,11 @@ impl Display {
                 }
             } else { self.interrupt(); }
         }
-        if self.transition.is_none() { self.command(6, 1, &[]); }
+        if behind {
+            self.command(6, 0, &[]);
+            self.command(3, 0, &[0, 2]);
+            incoming = false;
+        } else if self.transition.is_none() { self.command(6, 1, &[]); }
         if incoming { self.page(h, page, if modal.is_some() { 0 } else { selected }, shift, 0)?; }
         else { self.scene(h, 0.0); }
         if clip { self.command(8, 0, &[]); }

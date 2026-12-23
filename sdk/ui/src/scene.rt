@@ -686,6 +686,13 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.widget(48, count as u32, height, "");
     }
 
+    /// Terminal, fixed-height native rows. Render one element tree per
+    /// Application::list_item and refresh with Reply::RENDER after changes.
+    pub fn virtual_list(&mut self, count: usize, height: u32) {
+        assert!(count <= 0x00ff_ffff && (48..=65535).contains(&height));
+        self.widget(65, count as u32, height, "");
+    }
+
     /// A passive list item. Every item must have a distinct nonzero key.
     pub fn panel(&mut self, key: u32, height: u32, root: &Element) {
         assert!(key > 0 && key <= 0x00ff_ffff);

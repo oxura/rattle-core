@@ -71,7 +71,9 @@ struct Runtime {
     display: Display,
     page: Page, modal: Option<Page>,
     viewport: u32, initial: i64, persistent: bool, active: bool,
-    handle: Option<i32>, pull: i32, entering: Option<Travel>,
+    handle: Option<i32>, pull: i32, stop: i32, entering: Option<Travel>,
+    list_position: Option<(u32, i32)>,
+    leaving: Option<(Page, Travel)>,
     start_x: i32, drag: i32, rebound: Option<Travel>, remainder: i32,
     editor: Option<u32>,
     pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<(i32, u32)>, outside: bool,
@@ -81,7 +83,8 @@ struct Runtime {
 impl Runtime {
     fn new() -> Self {
         Self { display: Display::new(), page: Page::new(), modal: None, viewport: 0, initial: 0,
-            handle: None, pull: 0, entering: None,
+            handle: None, pull: 0, stop: 0, entering: None, leaving: None,
+            list_position: None,
             start_x: 0, drag: 0, rebound: None, remainder: 0,
             editor: None,
             active: false, persistent: false, pointer: -1, capture: None, pressed: 0, focused: 0, slide: None,
@@ -103,7 +106,7 @@ impl Runtime {
         self.entering = None;
         self.outside = false;
         self.handle = None;
-        self.pull = 0;
+        self.pull = self.stop;
         Some(())
     }
     fn render_reply(&mut self, h: &Host, result: u64, opening: bool) -> Option<()> {
@@ -114,10 +117,14 @@ impl Runtime {
             if flags & (1 << 28) != 0 {
                 self.top_mut().read(&mut data, h, None)?;
             } else {
+                self.leaving = None;
                 let header = frame::header(&mut data)?;
                 let old = self.page.id;
                 let switch = opening || header.id != old;
-                if switch { self.display.interrupt(); }
+                if switch {
+                    self.display.interrupt();
+                    if !opening && self.page.step != 0 { self.list_position = Some((old, self.page.scroll)); }
+                }
                 let animate = switch && !opening && self.modal.is_none() && h.animate != 0
                     && self.display.live() && header.id != 0;
                 if animate && self.page.rows.iter().any(|r| r.shared) {
@@ -132,7 +139,13 @@ impl Runtime {
                     if animate { self.display.capture(h, &self.page, None, self.drag, header.transition)?; }
                     self.page.read(&mut data, h, Some(header))?;
                 }
-                if switch { self.drag = 0; self.rebound = None; }
+                if switch {
+                    self.drag = 0;
+                    self.rebound = None;
+                    if self.page.step != 0 && let Some((id, scroll)) = self.list_position.take() && id == self.page.id {
+                        self.page.scroll = scroll.min(self.page.limit(h));
+                    }
+                }
                 self.editor = None;
                 if opening || self.page.id != old { unsafe { rattle_schedule(h, 0, 0); } }
                 if matches!(data.first(), Some(46 | 47)) {
@@ -142,11 +155,22 @@ impl Runtime {
                     let header = frame::header(&mut data)?;
                     modal.read(&mut data, h, Some(header))?;
                     if entering && modal.layer == 46 {
-                        self.entering = Some(Travel::new(h.now, modal.view(h), Animation::NAVIGATION));
+                        self.stop = modal.collapsed(h);
+                        self.pull = modal.view(h);
+                        self.entering = Some(Travel::new(h.now, self.pull - self.stop, Animation::NAVIGATION));
+                    } else {
+                        self.stop = self.stop.min(modal.collapsed(h));
+                        self.pull = self.stop;
+                        self.entering = None;
                     }
                     self.modal = Some(modal);
                 } else {
-                    self.modal = None;
+                    if let Some(sheet) = self.modal.take() && sheet.layer == 46 && !switch && h.animate != 0 {
+                        let remaining = sheet.view(h) - self.pull;
+                        if remaining > 0 { self.leaving = Some((sheet, Travel::new(h.now, remaining, Animation::NAVIGATION))); }
+                    }
+                    self.stop = 0;
+                    self.pull = 0;
                     self.entering = None;
                 }
                 self.focused = 0;
@@ -212,6 +236,10 @@ impl Runtime {
         next.storage(h, false)?;
         self.page = next.page;
         self.modal = next.modal;
+        self.list_position = None;
+        self.stop = 0;
+        self.pull = 0;
+        self.leaving = None;
         self.focused = 0;
         self.display.invalidate();
         Some(OK)
@@ -239,7 +267,11 @@ impl Runtime {
             self.viewport = viewport;
         }
         self.page.scroll = self.page.scroll.min(self.page.limit(h));
-        if let Some(ref mut modal) = self.modal { modal.scroll = modal.scroll.min(modal.limit(h)); }
+        if let Some(ref mut modal) = self.modal {
+            modal.scroll = modal.scroll.min(modal.limit(h));
+            self.stop = self.stop.min(modal.collapsed(h));
+            self.pull = self.pull.min(modal.view(h));
+        }
         if !self.display.live() { self.display.open(h)?; }
         Some(())
     }
@@ -265,12 +297,15 @@ impl Runtime {
                 h.model(14, row.token, value)
             }
             24 | 43 => h.model(2, row.token, (!row.checked) as u32),
+            65 => h.model(29, row.token - 1, 0),
             _ => h.model(1, row.token, 0),
         };
         self.apply(h, result, false)
     }
     fn back(&mut self, h: &Host) -> Option<u64> {
+        let pull = self.pull;
         self.cancel(h)?;
+        self.pull = pull;
         let Some(i) = self.top().back else { return Some(FINISH); };
         self.action(h, i, 0)?;
         Some(FRAME)
@@ -327,6 +362,7 @@ impl Runtime {
     }
     fn touch(&mut self, h: &Host, op: u64, x: i32, y: i32) -> Option<u64> {
         if op == 10 {
+            self.leaving = None;
             let pull = self.pull;
             let drag = self.drag;
             self.cancel(h)?;
@@ -338,7 +374,13 @@ impl Runtime {
             let origin = page.origin(h);
             let outside = self.modal.is_some() && (y < origin || y >= origin + page.view(h)
                 || page.layer == 47 && (x < h.gutter()/2 || x >= h.width-h.gutter()/2));
-            if page.layer == 46 && y >= origin + pull && y < origin + pull + page.padding {
+            if page.layer == 46 && y < origin + pull {
+                self.outside = true;
+                h.sample(x, y);
+                h.model(op, h.now, h.px(8) as u32);
+                return Some(FRAME);
+            }
+            if page.layer == 46 && (self.stop > 0 || y < origin + pull + page.padding) {
                 self.handle = Some(y - pull);
                 self.pull = pull;
                 return Some(OK);
@@ -368,12 +410,16 @@ impl Runtime {
         if let Some(start) = self.handle {
             self.pull = (y - start).clamp(0, self.top().view(h));
             if op == 12 {
-                if self.pull >= h.px(48) { return self.back(h); }
-                let rest = self.pull;
+                let collapsed = self.top().collapsed(h);
+                if self.pull >= collapsed + h.px(48) { return self.back(h); }
+                let pull = self.pull;
+                // A tap on the preview expands without submitting a hidden field.
+                let tap = self.stop > 0 && (pull - self.stop).abs() < h.px(8);
+                self.stop = if !tap && pull > collapsed / 2 { collapsed } else { 0 };
                 self.cancel(h)?;
-                if rest > 0 && h.animate != 0 {
-                    self.pull = rest;
-                    self.entering = Some(Travel::new(h.now, rest, Animation::NAVIGATION));
+                if pull != self.stop && h.animate != 0 {
+                    self.pull = pull;
+                    self.entering = Some(Travel::new(h.now, pull - self.stop, Animation::NAVIGATION));
                 }
             }
             return Some(FRAME);
@@ -433,7 +479,13 @@ impl Runtime {
     fn key(&mut self, h: &Host, key: u32, action: u32) -> Option<u64> {
         if !matches!(key, 4 | 19..=23 | 61 | 62 | 66 | 92 | 93 | 111 | 122 | 123) { return Some(PASS); }
         if action != 0 { return Some(OK); }
+        self.leaving = None;
         self.cancel(h)?;
+        if self.stop != 0 && !matches!(key, 4 | 111) {
+            self.stop = 0;
+            self.pull = 0;
+            return Some(FRAME);
+        }
         if key == 4 || key == 111 { return self.back(h); }
         if matches!(key, 92 | 93 | 122 | 123) {
             let step = self.top().view(h);
@@ -477,7 +529,8 @@ impl Runtime {
             self.entering = None;
             self.rebound = None;
             self.drag = 0;
-            if self.handle.is_none() { self.pull = 0; }
+            self.leaving = None;
+            if self.handle.is_none() { self.pull = self.stop; }
         }
         if self.pointer < 0 && self.capture.is_some() { self.gesture(h, if h.animate == 0 { CANCEL } else { GLIDE })?; }
         if let Some((x, _)) = self.slide { self.slider(h, x)?; }
@@ -493,20 +546,29 @@ impl Runtime {
         self.page.populate(h)?;
         let selected = if self.slide.is_some() { 0 } else { self.pressed.max(self.focused) };
         if let Some(ref spring) = self.entering {
-            self.pull = (spring.sample(h.now).unwrap_or(0.0) as i32).max(0);
-            if self.pull == 0 { self.entering = None; }
+            let distance = spring.sample(h.now).unwrap_or(0.0) as i32;
+            self.pull = (self.stop + distance).clamp(0, self.top().view(h));
+            if distance == 0 { self.entering = None; }
         }
         if let Some(ref spring) = self.rebound {
             self.drag = (spring.sample(h.now).unwrap_or(0.0) as i32).max(0);
             if self.drag == 0 { self.rebound = None; }
         }
-        let status = self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull, self.drag)?;
+        let mut offset = self.pull;
+        if let Some((sheet, travel)) = &self.leaving {
+            let remaining = travel.sample(h.now).unwrap_or(0.0) as i32;
+            if remaining <= 0 { self.leaving = None; }
+            else { offset = (sheet.view(h) - remaining).max(0); }
+        }
+        let overlay = self.modal.as_ref().or_else(|| self.leaving.as_ref().map(|pair| &pair.0));
+        let status = self.display.present(h, &self.page, overlay, selected, offset, self.drag)?;
         if status == 2 {
             self.display.close();
             self.display.open(h)?;
-            if self.display.present(h, &self.page, self.modal.as_ref(), selected, self.pull, self.drag)? != 1 { return None; }
+            if self.display.present(h, &self.page, overlay, selected, offset, self.drag)? != 1 { return None; }
         } else if status != 1 { return None; }
         Some(if self.display.animating() || self.velocity != 0 || self.entering.is_some() || self.rebound.is_some()
+            || self.leaving.is_some()
             || self.pointer < 0 && self.capture.is_some() { FRAME } else { OK })
     }
     fn event(&mut self, h: &Host, op: u64, a: u32, b: u32) -> Option<u64> {

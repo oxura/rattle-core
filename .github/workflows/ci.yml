@@ -79,6 +79,8 @@ jobs:
           ./rattle doctor --install-android
           python3 -B ports/android/tests/animation.py
           ./ports/android/apk.py --native --probe ports/android/tests/pulse.c examples/pulse.rt
+          ./ports/android/apk.py --native --probe ports/android/tests/depot.c examples/depot.rt
+          python3 -B ports/arm64/test_incremental.py
           ./ports/android/package.sh --windows
           cp build/android/package/SHA256SUMS "$RUNNER_TEMP/android.sha256"
           ./ports/android/package.sh --windows

@@ -34,6 +34,8 @@ export ANDROID_HOME=$tmp/minimal
 mkdir "$ANDROID_HOME"
 for dir in platform-tools build-tools platforms; do ln -s "$full/$dir" "$ANDROID_HOME/$dir"; done
 rattle doctor
+python3 -ISB "$kit/install-android.py" --setup
+reject python3 -ISB "$kit/install-android.py" --setup --offline
 reject rattle doctor --full
 grep -q 'ndk;28' log
 ANDROID_HOME=$tmp/empty reject rattle doctor

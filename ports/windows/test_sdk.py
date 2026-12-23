@@ -39,7 +39,7 @@ with TemporaryDirectory() as tmp:
     bad.write_bytes(b'broken')
     run(*installer, bad, reject=True)
     assert not (prefix / 'bin/rattle.cmd').exists()
-    run(*installer, '--offline')
+    run(*installer, '--setup')
     project = root / 'My приложения'
     project.mkdir()
     os.chdir(project)

@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Browse 50,000 freight labels without materializing the list. Only edited
+//! assignments occupy storage. The editor works on a separate draft.
+#![dialect(Rust)]
+use ui::{Application, Changes, Event, Navigator, Reader, Reply, Screen, Text, Writer};
+use ui::controls::{solid, Button, Field, Theme};
+use ui::scene::{Align::*, Brush, Cell, Element::*, Panel as Finish, Symbol, Weight::*};
+
+const COUNT: usize = 50000;
+const LIMIT: usize = 64;
+const ROUTES: [&str; 5] = ["Oslo", "Porto", "Lyon", "Berlin", "Turin"];
+const NAVY: u32 = 0xff112b42;
+const ICE: u32 = 0xffc2e2ff;
+
+#[derive(Clone, Copy)]
+struct Assignment { index: usize, city: Text<48>, boxes: u32 }
+
+pub struct App {
+    route: Navigator<3>,
+    saved: Vec<Assignment>,
+    editing: bool,
+    city: Field<48>,
+    boxes: Field<10>,
+}
+
+impl App {
+    fn shipment(&self, index: usize) -> Assignment {
+        if let Some(item) = self.saved.iter().find(|item| item.index == index) { return *item; }
+        Assignment { index, city: Text::new(ROUTES[index % ROUTES.len()]).unwrap(), boxes: (index % 12 + 1) as u32 }
+    }
+    fn detail(&self, ui: &mut Screen<u32>, t: Theme, index: usize) {
+        let item = self.shipment(index);
+        let number = Text::<24>::number("Freight / ", 10000 + index as u32, "").unwrap();
+        let amount = Text::<24>::number("", item.boxes, if item.boxes == 1 { " box" } else { " boxes" }).unwrap();
+        ui.action_button(1, 1, t, Button::Cancel, "All shipments");
+        let fill = Finish::new(22, Brush::Linear(NAVY, 0xff246889));
+        let glass = Finish::glass(14, 12, 0x5510243d).outline(1, Brush::Vertical(0xaaffffff, 0x44ffffff));
+        let summary = [Cell(ui.scaled(26), Type(14, Medium, Start, ICE, number.as_str())),
+            Cell(ui.scaled(52), Type(30, Bold, Start, 0xffffffff, item.city.as_str())),
+            Cell(ui.scaled(46), Panel(&glass, &Inset(14, 0, &Type(18, Medium, Start, 0xffffffff, amount.as_str()))))];
+        ui.panel(2, 44 + ui.scaled(26) + ui.scaled(52) + ui.scaled(46),
+            &Panel(&fill, &Inset(20, 16, &Column(6, &summary))));
+        if self.saved.len() < LIMIT || self.saved.iter().any(|row| row.index == index) {
+            ui.action_button(3, 2, t, Button::Primary, "Edit assignment");
+        } else { ui.section(3, t, "Local journal full", "Reset another assignment to free a slot.", 2); }
+        ui.action_row(4, 6, t, "Routing details", "Destination and shipment number");
+        if self.saved.iter().any(|row| row.index == index) {
+            ui.action_button(5, 8, t, Button::Secondary, "Reset assignment");
+        }
+        if self.editing {
+            ui.bottom_sheet(20, t, 52 + ui.scaled(84));
+            ui.section(20, t, "Assignment", "Pull up or tap to edit", 1);
+            ui.form_field(21, 3, t, "Destination", &self.city);
+            ui.form_field(22, 4, t, "Boxes", &self.boxes);
+            ui.action_button(23, 5, t, Button::Primary, "Save changes");
+            ui.action_button(24, 7, t, Button::Cancel, "Cancel");
+        }
+    }
+}
+
+impl Application for App {
+    type Message = u32;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn persistent() -> bool { true }
+    fn init() -> Self {
+        Self { route: Navigator::new(1), saved: Vec::new(), editing: false,
+            city: Field::new(Text::empty()), boxes: Field::new(Text::empty()) }
+    }
+    fn view(&self, ui: &mut Screen<u32>) {
+        let t = ui.theme();
+        ui.themed_page(self.route.current(), t);
+        if self.route.current() == 1 {
+            ui.panel(1, ui.scaled(60), &Type(32, Bold, Start, t.ink, "Dispatch"));
+            let note = Text::<24>::number("", self.saved.len() as u32, " edited").unwrap();
+            let count = Type(15, Medium, Start, t.muted, "50,000 shipments");
+            if ui.width() < ui.scaled(244) {
+                let labels = [Cell(0, count), Cell(0, Type(15, Medium, Start, t.accent, note.as_str()))];
+                ui.panel(2, ui.scaled(50), &Column(0, &labels));
+            } else {
+                let labels = [Cell(0, count), Cell(ui.scaled(94), Type(15, Medium, End, t.accent, note.as_str()))];
+                ui.panel(2, ui.scaled(36), &Row(8, &labels));
+            }
+            ui.virtual_list(COUNT, ui.scaled(64) + 16);
+        } else if self.route.current() == 2 {
+            let row = self.shipment((self.route.path()[1] - 100) as usize);
+            let label = Text::<24>::number("Shipment ", 10000 + row.index as u32, "").unwrap();
+            ui.action_button(1, 1, t, Button::Cancel, "Assignment");
+            ui.section(2, t, label.as_str(), row.city.as_str(), 2);
+            ui.action_button(3, 9, t, Button::Primary, "All shipments");
+        } else { self.detail(ui, t, (self.route.current() - 100) as usize); }
+    }
+    fn list_item(&self, index: usize, t: Theme, draw: impl FnOnce(&ui::scene::Element)) {
+        let item = self.shipment(index);
+        let code = Text::<24>::number("FR-", 10000 + index as u32, "").unwrap();
+        let qty = Text::<16>::number("", item.boxes, "").unwrap();
+        let labels = [Cell(0, Type(14, Medium, Start, t.muted, code.as_str())),
+            Cell(0, Type(19, Bold, Start, t.ink, item.city.as_str()))];
+        let columns = [Cell(0, Column(0, &labels)), Cell(66, Type(18, Medium, End, t.accent, qty.as_str())),
+            Cell(24, Icon(Symbol::Next, t.muted))];
+        draw(&Inset(0, 4, &Surface(solid(t.surface, 16), &Inset(16, 8, &Row(8, &columns)))));
+    }
+    fn select_item(&mut self, index: usize) -> Reply {
+        if index >= COUNT || self.route.current() != 1 { return Reply::QUIET; }
+        let mut change = Changes::new();
+        self.route.push(100 + index as u32, &mut change);
+        change.finish()
+    }
+    fn update(&mut self, event: Event<u32>) -> Reply {
+        let mut change = Changes::new();
+        match event {
+            Event::Press(1) => { self.route.pop(&mut change); return change.finish(); }
+            Event::Press(6) => { self.route.push(2, &mut change); return change.finish(); }
+            Event::Press(9) => { self.route.pop_to(1, &mut change); return change.finish(); }
+            Event::Press(2) => {
+                let row = self.shipment((self.route.current() - 100) as usize);
+                self.city = Field::new(row.city);
+                self.boxes = Field::new(Text::number("", row.boxes, "").unwrap());
+                self.editing = true;
+            }
+            Event::Submit(3, text) => { self.city.edit(text); }
+            Event::Submit(4, text) => { self.boxes.edit(text); }
+            Event::Press(5) => {
+                let valid = self.city.required("Enter a destination");
+                let Some(boxes) = self.boxes.number(1, 999, "Use a number from 1 to 999") else { return Reply::RENDER; };
+                if !valid { return Reply::RENDER; }
+                let index = (self.route.current() - 100) as usize;
+                self.saved.retain(|item| item.index != index);
+                self.saved.push(Assignment { index, city: self.city.value, boxes });
+                self.editing = false;
+                return Reply::RENDER.save();
+            }
+            Event::Press(7) => self.editing = false,
+            Event::Press(8) => {
+                let index = (self.route.current() - 100) as usize;
+                self.saved.retain(|item| item.index != index);
+                return Reply::RENDER.save();
+            }
+            _ => return Reply::QUIET,
+        }
+        Reply::RENDER
+    }
+    fn save(&self, out: &mut Writer) {
+        out.byte(self.saved.len() as u8);
+        for item in &self.saved { out.word(item.index as u32); out.text(item.city.as_str()); out.word(item.boxes); }
+        out.byte(self.route.path().len() as u8);
+        for id in self.route.path() { out.word(*id); }
+        out.byte(self.editing as u8);
+        if self.editing { out.text(self.city.value.as_str()); out.text(self.boxes.value.as_str()); }
+    }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let mut app = Self::init();
+        let n = input.byte()? as usize;
+        if n > LIMIT { return None; }
+        for _ in 0..n {
+            let index = input.word()? as usize;
+            let city = Text::new(input.text()?)?;
+            let boxes = input.word()?;
+            if index >= COUNT || city.as_str().trim().is_empty() || !(1..=999).contains(&boxes)
+                || app.saved.iter().any(|row| row.index == index) { return None; }
+            app.saved.push(Assignment { index, city, boxes });
+        }
+        let len = input.byte()? as usize;
+        let mut path = [0u32; 3];
+        for id in path.get_mut(..len)? { *id = input.word()?; }
+        if path[0] != 1 || len > 1 && !(100..50100).contains(&path[1]) || len == 3 && path[2] != 2 { return None; }
+        app.route.navigate(&path[..len], &mut Changes::new());
+        match input.byte()? {
+            0 => {}
+            1 if len == 2 => {
+                if n == LIMIT && !app.saved.iter().any(|i| i.index as u32 + 100 == path[1]) { return None; }
+                app.editing = true;
+                app.city = Field::new(Text::new(input.text()?)?);
+                app.boxes = Field::new(Text::new(input.text()?)?);
+            }
+            _ => return None,
+        }
+        Some(app)
+    }
+}

@@ -48,6 +48,29 @@ impl<const N: usize> Navigator<N> {
         }
     }
 
+    /// Replace a route without making the previous step reachable by Back.
+    pub fn replace(&mut self, id: u32, changes: &mut Changes) {
+        changes.set(&mut self.path[self.depth - 1], id);
+    }
+
+    /// Return to the nearest matching ancestor. A miss leaves the stack alone.
+    pub fn pop_to(&mut self, id: u32, changes: &mut Changes) -> bool {
+        let Some(i) = self.path().iter().rposition(|route| *route == id) else { return false; };
+        changes.set(&mut self.depth, i + 1);
+        true
+    }
+
+    /// Apply a complete deep link atomically. Reject an empty or oversized path.
+    pub fn navigate(&mut self, path: &[u32], changes: &mut Changes) -> bool {
+        if path.is_empty() || path.len() > N { return false; }
+        if self.path() != path {
+            self.path[..path.len()].copy_from_slice(path);
+            self.depth = path.len();
+            changes.changed = true;
+        }
+        true
+    }
+
     pub fn pop(&mut self, changes: &mut Changes) {
         if self.depth > 1 {
             self.depth -= 1;

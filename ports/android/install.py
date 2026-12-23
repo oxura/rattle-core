@@ -58,7 +58,7 @@ def unpack(archive, stage):
                 package.extract(item, stage, **({'filter': 'data'} if hasattr(tarfile, 'data_filter') else {}))
 
 
-def select(stage, kit, lib, command, build):
+def select(stage, kit, lib, command, build, setup):
     dest = lib / build
     selected = stage / 'selected'
     if WINDOWS:
@@ -95,6 +95,9 @@ def select(stage, kit, lib, command, build):
     cli = [sys.executable, '-ISB', dest / 'rattle']
     subprocess.run([*cli, 'new', 'probe', '--template', 'pulse'], cwd=stage, check=True, stdout=subprocess.DEVNULL)
     subprocess.run([*cli, 'check'], cwd=stage / 'probe', check=True)
+    if setup:
+        # Do not switch an existing command until the new host passes.
+        subprocess.run([*cli, 'doctor', '--install-android'], cwd=stage / 'probe', check=True)
     if WINDOWS:
         selected.replace(command)
     else:
@@ -106,7 +109,9 @@ def select(stage, kit, lib, command, build):
 def install():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('archive', nargs='?', type=Path, help='local archive (never downloads when supplied)')
-    parser.add_argument('--offline', action='store_true', help='require the matching archive next to this installer')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--offline', action='store_true', help='never download an archive or Android packages')
+    mode.add_argument('--setup', action='store_true', help='check Java and install missing Android packages via sdkmanager')
     args = parser.parse_args()
     if sys.version_info < (3, 11) or sysconfig.get_platform() not in ('win-amd64', 'linux-x86_64'):
         parser.error('use 64-bit Python 3.11+ on Linux x86-64 or Windows x64')
@@ -148,8 +153,8 @@ def install():
             raise ValueError('Android SDK archive SHA-256 mismatch')
         unpack(archive, stage)
         with locked(lib):
-            select(stage, stage / name, lib, command, f'{version}-{expected[:16]}')
-    print(f'Installed {command}\nNext: add {command.parent} to PATH and run rattle doctor')
+            select(stage, stage / name, lib, command, f'{version}-{expected[:16]}', args.setup)
+    print(f'Installed {command}\nAdd {command.parent} to PATH to run rattle from any directory.')
     if WINDOWS:
         print('Use trusted projects only. The Windows compiler runs without a sandbox.')
 

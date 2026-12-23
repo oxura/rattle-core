@@ -3,6 +3,7 @@
 import base64
 from contextlib import ExitStack, closing, nullcontext
 import ctypes
+import io
 import os
 from pathlib import Path
 import secrets
@@ -13,6 +14,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+import zlib
 
 import apk
 import app_files
@@ -36,6 +38,20 @@ class Compiler:
         self.process = None
         self.translator = None
         self.sdk = {}
+        self.models = {}
+
+    def remember(self, snapshot, obj):
+        # Only successful direct emissions in this fixed SDK/ABI session.
+        # Four slots cover save, undo and redo without retaining any ASTs.
+        if obj.stat().st_size > 2 << 20:
+            return obj
+        if len(self.models) == 4:
+            path = self.models.pop(next(iter(self.models)))
+        else:
+            path = self.work / f'accepted-{len(self.models)}.o'
+        obj.replace(path)
+        self.models[snapshot] = path
+        return path
 
     def close(self):
         self.stop()
@@ -102,9 +118,23 @@ class Compiler:
         self.request(b'I' if llvm else b'H' if hot else b'L')
 
 
+# The reference is always the last *acknowledged* ELF, never the last build.
+# Bound CPU and memory for unusually large programs; they use the streaming path.
+DELTA_LIMIT = 4 << 20
+
+
+def delta(base, image):
+    # Zero-extend or truncate the old image. XOR keeps equal bytes zero even
+    # at discontiguous offsets (relocations, build ID and code can all change).
+    mask = int.from_bytes(base[:len(image)], 'little') ^ int.from_bytes(image, 'little')
+    return b'RTD1' + struct.pack('<II', len(image), zlib.crc32(base)) + zlib.compress(
+        mask.to_bytes(len(image), 'little'), 1)
+
+
 class Hot:
     def __init__(self):
         self.channel = 'rt-' + secrets.token_hex(12) + '-'
+        self.accepted = None
         self.device = None
         self.target = None
         self.transport = None
@@ -126,8 +156,8 @@ trap 'rm -f "$id.ack"; if test -n "$p"; then rm -f "$p" "$p.tmp"; fi' EXIT
 mkfifo "$id.ack"
 exec 3<>"$id.ack"
 umask 377
-while read -r nonce size; do
-    p=$id-$nonce-$size.so
+while read -r nonce size crc; do
+    p=$id-$nonce-$size-$crc.so
     {receive} >"$p.tmp"
     mv "$p.tmp" "$p"
     read -r -t 8 result <&3
@@ -188,7 +218,10 @@ done'''
         while size:
             if not select.select([], [pipe], [], max(0, deadline - time.monotonic()))[1]:
                 return None
-            n = os.sendfile(pipe, stream.fileno(), None, size)
+            if isinstance(stream, io.BytesIO):
+                n = os.write(pipe, stream.getbuffer()[-size:])
+            else:
+                n = os.sendfile(pipe, stream.fileno(), None, size)
             if not n:
                 return None
             size -= n
@@ -202,10 +235,11 @@ done'''
             ack.extend(part)
         return ack
 
-    def transfer(self, stream, size, nonce):
+    def transfer(self, stream, size, checksum):
         if not self.transport:
             self.open()
-        header = nonce + b' ' + str(size).encode() + b'\n'
+        nonce = secrets.token_hex(8).encode()
+        header = nonce + f' {size} {checksum}\n'.encode()
         ack = self.windows_transfer(stream, header) if apk.WINDOWS else self.splice(stream, header, size)
         if not ack or len(ack) > 256 or not ack.endswith(b'\n'):
             return None
@@ -218,10 +252,25 @@ done'''
             size = os.fstat(stream.fileno()).st_size
             if not 0 < size <= 64 * 1024 * 1024:
                 raise ValueError('invalid hot module size')
-            if os.getenv('RATTLE_BUILD_STATS'):
-                print(f'update {size} bytes', file=sys.stderr)
+            image = stream.read() if size <= DELTA_LIMIT else None
+            if image is None:
+                crc = 0
+                while block := stream.read(65536):
+                    crc = zlib.crc32(block, crc)
+            else:
+                crc = zlib.crc32(image)
+            patch = delta(self.accepted, image) if image and self.accepted else None
+            self.accepted = None  # a missing acknowledgement invalidates both bases
             try:
-                result = self.transfer(stream, size, secrets.token_hex(8).encode())
+                wire = len(patch) if patch and len(patch) < size else size
+                if wire < size:
+                    result = self.transfer(io.BytesIO(patch), wire, crc)
+                if wire == size or result == 'base mismatch':
+                    stream.seek(0)
+                    result = self.transfer(stream, size, crc)
+                    wire = size
+                if os.getenv('RATTLE_BUILD_STATS'):
+                    print(f'update {size} bytes, wire {wire} bytes', file=sys.stderr)
             except OSError as error:
                 self.close()
                 raise ValueError('hot reload outcome unknown: device channel interrupted') from error
@@ -230,6 +279,7 @@ done'''
             raise ValueError('hot reload outcome unknown: no device acknowledgement')
         if result != 'ok':
             raise ValueError('hot reload rejected: ' + result)
+        self.accepted = image
 
 
 def windows_changes(images):

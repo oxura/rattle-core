@@ -14,6 +14,8 @@
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <zlib.h>
 
 extern uint64_t rattle_startup(uint8_t *, uint64_t, uint32_t, uint32_t);
 #ifdef RATTLE_KIT
@@ -158,7 +160,53 @@ static bool identical(int current, int incoming, long size) {
     return true;
 }
 
-static const char *replace(struct host *h, const char *path, long expected) {
+// Transport integrity, not authentication. This channel is restricted to
+// run-as inside a debuggable APK. Never patch the live mapping in place.
+static const char *unpack(struct generation *old, int packet, const char *path, long *size, uint32_t crc) {
+    const uint8_t *data = mmap(NULL, *size, PROT_READ, MAP_PRIVATE, packet, 0);
+    if (data == MAP_FAILED) return "map failed";
+    long length = *size;
+    const char *error = "invalid delta";
+    uint8_t *image = NULL;
+    if (length < 12 || memcmp(data, "RTD1", 4)) {
+        error = crc32(0, data, length) == crc ? NULL : "checksum mismatch";
+        goto done;
+    }
+    uint32_t target, base;
+    memcpy(&target, data + 4, 4);
+    memcpy(&base, data + 8, 4);
+    if (!target || target > 4u << 20 || length >= target) goto done;
+    struct stat info;
+    error = "base mismatch";
+    if (!old->library || fstat(old->source, &info) || info.st_size <= 0 || info.st_size > 4 << 20) goto done;
+    const uint8_t *previous = mmap(NULL, info.st_size, PROT_READ, MAP_PRIVATE, old->source, 0);
+    if (previous == MAP_FAILED) goto done;
+    if (crc32(0, previous, info.st_size) == base) {
+        error = "invalid delta";
+        image = malloc(target);
+        uLongf bytes = target;
+        if (image && uncompress(image, &bytes, data + 12, length - 12) == Z_OK && bytes == target) {
+            for (uint32_t i = 0; i < target && i < info.st_size; ++i) image[i] ^= previous[i];
+            error = crc32(0, image, target) == crc ? NULL : "checksum mismatch";
+        }
+    }
+    munmap((void *)previous, info.st_size);
+    if (error) goto done;
+    // Replace only the private packet name. Android requires a read-only
+    // inode before the first byte of executable code is written.
+    error = "write failed";
+    if (unlink(path)) goto done;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0400);
+    if (fd < 0) goto done;
+    ssize_t written = write(fd, image, target);
+    if (!close(fd) && written == target) { *size = target; error = NULL; }
+done:
+    munmap((void *)data, length);
+    free(image);
+    return error;
+}
+
+static const char *replace(struct host *h, const char *path, long expected, uint32_t crc) {
     if (h->failed || h->editor.draft || jobs_busy(h)) return "busy";
     uint32_t viewport = rattle_entry((uint8_t *)h, VIEWPORT, 0, 0);
     if (!viewport) return "busy";
@@ -168,6 +216,14 @@ static const char *replace(struct host *h, const char *path, long expected) {
     int source = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (source < 0) return "invalid file";
     struct generation *old = (struct generation *)h->model;
+    long wire = expected;
+    const char *failure = unpack(old, source, path, &expected, crc);
+    if (failure || wire != expected) {
+        close(source);
+        if (failure) return failure;
+        source = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (source < 0) return "invalid file";
+    }
     if (old->library && identical(old->source, source, expected)) {
         close(source);
         return "ok";
@@ -249,14 +305,17 @@ bool reload_receive(struct host *h, int fd) {
         if (strspn(nonce, hex) != 16 || nonce[16] != '-') continue;
         char *end;
         long expected = strtol(nonce + 17, &end, 10);
-        if (expected <= 0 || expected > 64 * 1024 * 1024 || strcmp(end, ".so")) continue;
+        if (expected <= 0 || expected > 64 * 1024 * 1024 || *end != '-') continue;
+        const char *checksum = end + 1;
+        unsigned long crc = strtoul(checksum, &end, 10);
+        if (end == checksum || crc > UINT32_MAX || strcmp(end, ".so")) continue;
         char path[4096], ack[4096];
         if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path ||
             snprintf(ack, sizeof ack, "%s/%s%.16s.ack", dir, channel, id) >= (int)sizeof ack) continue;
         int reply = open(ack, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
         struct stat info;
         if (reply >= 0 && !fstat(reply, &info) && S_ISFIFO(info.st_mode)) {
-            const char *error = replace(h, path, expected);
+            const char *error = replace(h, path, expected, (uint32_t)crc);
             changed |= !error;
             dprintf(reply, "%.16s %s\n", nonce, error ? error : "ok");
         }

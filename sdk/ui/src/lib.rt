@@ -82,6 +82,12 @@ pub trait Application: Drop {
     fn scene_worker() -> bool { false }
     /// Borrow one label from the current view's fixed-height text list.
     fn list_row(&self, _index: usize) -> Option<&str> { None }
+    /// Paint one fixed-height virtual row. Only the visible window and its
+    /// overscan are requested. Use select_item for the row's activation.
+    fn list_item(&self, _index: usize, _theme: controls::Theme, draw: impl FnOnce(&scene::Element)) {
+        draw(&scene::Element::Space);
+    }
+    fn select_item(&mut self, _index: usize) -> Reply { Reply::QUIET }
     fn store(&self, out: &mut Writer) { self.save(out); }
     /// NativeActivity: return true to keep the unsaved model and render
     /// a recovery UI. Otherwise stop rather than silently losing writes.

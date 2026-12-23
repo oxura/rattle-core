@@ -118,20 +118,20 @@ impl Resources {
                 glViewport(0, 0, w as i32, h as i32);
                 return true;
             }
-            let width = (w / 4).max(1);
-            let height = (h / 4).max(1);
+            let width = if layer == 3 { w } else { (w / 4).max(1) };
+            let height = if layer == 3 { h } else { (h / 4).max(1) };
             if self.fbo == 0 || self.width != width || self.height != height {
-                if layer != 1 { return false; }
+                if layer == 2 { return false; }
                 self.release_blur();
                 glGenFramebuffers(1, &mut self.fbo);
                 glGenTextures(2, self.layers.as_mut_ptr());
                 self.width = width;
                 self.height = height;
                 texture(self.layers[0], width, height, false);
-                texture(self.layers[1], width, height, false);
+                if layer != 3 { texture(self.layers[1], width, height, false); }
             }
             glBindFramebuffer(FBO, self.fbo);
-            glFramebufferTexture2D(FBO, 0x8ce0, TEXTURE, self.layers[(layer - 1) as usize], 0);
+            glFramebufferTexture2D(FBO, 0x8ce0, TEXTURE, self.layers[(layer == 2) as usize], 0);
             glViewport(0, 0, width as i32, height as i32);
             glCheckFramebufferStatus(FBO) == 0x8cd5
         }
@@ -235,16 +235,17 @@ unsafe fn command(res: &mut Resources, data: *mut u8, op: u32, object: u32, byte
             }
             3 if bytes == 8 && res.fbo != 0 => {
                 let pass = *p.add(1);
-                if pass > 1 { return 0; }
+                if pass > 2 { return 0; }
                 glDisable(BLEND);
                 glUseProgram(object);
-                glBindTexture(TEXTURE, res.layers[pass as usize]);
-                if pass == 0 { glUniform2f(*p as i32, 1.0 / res.width as f32, 0.0); }
+                glBindTexture(TEXTURE, res.layers[(pass == 1) as usize]);
+                if pass == 2 { glUniform2f(*p as i32, 0.0, 0.0); }
+                else if pass == 0 { glUniform2f(*p as i32, 1.0 / res.width as f32, 0.0); }
                 else { glUniform2f(*p as i32, 0.0, 1.0 / res.height as f32); }
                 glDrawArrays(STRIP, 0, 4);
             }
             4 if bytes == 8 => texture(res.atlas, *p, *p.add(1), true),
-            5 if bytes == 8 && object <= 2 => {
+            5 if bytes == 8 && object <= 3 => {
                 if !res.target(object, *p, *p.add(1)) { return 0; }
             }
             5 if bytes == 16 && object == 0 => {
