@@ -1,12 +1,14 @@
 # <img src="docs/rattle-core.png" width="100%" alt="Rattle Core — compiler, UI SDK and language server">
 
 [![CI](https://github.com/oxura/rattle-core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oxura/rattle-core/actions/workflows/ci.yml)
-[![Android SDK 0.2.0-rc.5](https://img.shields.io/badge/Android_SDK-0.2.0--rc.5-126e65)](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.5)
+[![Android SDK 0.2.0-rc.6](https://img.shields.io/badge/Android_SDK-0.2.0--rc.6-126e65)](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.6)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-48555b)](LICENSE)
 
 **Write native Android apps in [Rattle](language/rattle/).** Build a signed ARM64 debug APK without a Gradle project. Use the same compiler frontend for editor diagnostics, semantic search and checked edit plans.
 
 **[AI agents: start with AGENTS.md](AGENTS.md)** · [Install the SDK](#quick-start) · [Run Atlas](examples/atlas/) · [Benchmarks](ports/android/bench/) · [Editor setup](docs/lsp.md)
+
+**New in rc.6:** [Lighttable](docs/platforms.md#native-scenes-and-accessibility) combines a 30,000-row photo catalog, pinch-to-zoom, bilingual editing and Android accessibility in [one Rattle file](examples/lighttable/main.rt).
 
 ## From an edit to a signed APK
 
@@ -16,7 +18,7 @@
 | :--- | ---: | ---: | ---: | ---: |
 | Edit → signed debug APK | **18.8 ms** | 196.1 ms | 567.0 ms | 710.8 ms |
 
-Median of five edits per app on Linux, Core i7-11700. Resident Rattle compiler vs. continuous Gradle with the Kotlin daemon. Excludes clean builds, installation and launch. [Both Gradle configurations, raw samples and reproduction steps](ports/android/bench/#edit-to-signed-apk).
+These build and scrolling results use SDK **rc.5**. Build times are medians of five edits per app on Linux, Core i7-11700. Resident Rattle compiler vs. continuous Gradle with the Kotlin daemon. Excludes clean builds, installation and launch. [Both Gradle configurations, raw samples and reproduction steps](ports/android/bench/#edit-to-signed-apk).
 
 ## Atlas · a trip planner in Rattle
 
@@ -24,7 +26,7 @@ Browse six destinations, plan a trip, search notes offline and refresh the forec
 
 [![Atlas on Android: browsing destinations, editing a trip and seeing the saved itinerary](examples/atlas/screens.png)](examples/atlas/)
 
-**[Download the example source and images](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.5/atlas-example-0.2.0-rc.5.zip)** · [Build and run](examples/atlas/#run-it) · [Compare the Compose implementation](ports/android/bench/atlasCompose/)
+**[Download the example source and images](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.6/atlas-example-0.2.0-rc.6.zip)** · [Build and run](examples/atlas/#run-it) · [Compare the Compose implementation](ports/android/bench/atlasCompose/)
 
 | Atlas, sustained scrolling | Rattle · GLES | Kotlin Compose |
 | :--- | ---: | ---: |
@@ -38,12 +40,12 @@ Two 31-second runs per app on a **120 Hz x86-64 Android emulator**, not an ARM p
 
 ## Quick start
 
-Use the [Android SDK prerelease](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.5) on **Linux x86-64 or Windows x64** with AVX2 and Python 3.11+. Linux needs bubblewrap and user namespaces. For APKs, [set up Java 17+ and Android command-line tools](docs/installation.md#install-the-android-sdk). The starter apps need no NDK; Atlas uses the NDK for its platform integrations.
+Use the [Android SDK prerelease](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.6) on **Linux x86-64 or Windows x64** with AVX2 and Python 3.11+. Linux needs bubblewrap and user namespaces. For APKs, [set up Java 17+ and Android command-line tools](docs/installation.md#install-the-android-sdk). The starter apps need no NDK; Atlas and Lighttable use the NDK for their platform integrations.
 
 **Linux**
 
 ```sh
-curl -fLO https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.5/install-android.py
+curl -fLO https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.6/install-android.py
 python3 -ISB install-android.py --setup
 export PATH="$HOME/.local/bin:$PATH"
 ```
@@ -51,7 +53,7 @@ export PATH="$HOME/.local/bin:$PATH"
 **Windows · PowerShell**
 
 ```powershell
-Invoke-WebRequest https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.5/install-android.py -OutFile install-android.py
+Invoke-WebRequest https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.6/install-android.py -OutFile install-android.py
 py -3 -ISB install-android.py --setup
 $env:Path = "$env:LOCALAPPDATA\Rattle\bin;$env:Path"
 ```

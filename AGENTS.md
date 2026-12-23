@@ -47,6 +47,7 @@ On an authorized ARM64 Android 8.0+ test device, run `rattle run android --hot` 
 | Layout, drawing, theme | [Studio](examples/studio.rt) · [scene elements](sdk/ui/src/scene.rt) | Use stable row keys and scaled dimensions. Check light and dark themes. |
 | Gestures and selective updates | [Pulse](examples/pulse.rt) | `view` builds the scene. Use `PATCH` only if `redraw` covers every affected region. |
 | Lists, sheets and navigation | [Dispatch](examples/depot.rt) | The template name is `depot`. Verify scroll position, Back and canceled gestures. |
+| Variable-height rows, gestures and accessibility | [Lighttable](examples/lighttable/main.rt) | [Run with images](docs/platforms.md#native-scenes-and-accessibility). Check labels, slider ranges and a non-gesture path to each action. |
 | Multiple files, SQLite, HTTP, images, system actions | [Atlas](examples/atlas/) | Not a `new` template. Keep `--images ../fieldbook-images` on build and run. Use the NDK and declare only needed capabilities. |
 
 The builder snapshots regular `.rt` and `.rs` files under the project. Don't symlink source into the app or hide modules in `build/`. Keep the image directory separate: **all** its images are packaged. See [project rules and ABI options](docs/installation.md#create-an-android-app). For an editor, start `rattle lsp` in the app directory over stdio.

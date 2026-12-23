@@ -110,11 +110,14 @@ In the [installed kit](installation.md#move-the-android-sdk-to-another-machine),
 
 For optimized builds the APK builder runs the original compiler's MIR optimizer and checks its rewrites against the input bodies. This does not use the x86-only optimizing machine-code backend. Compare with `./ports/android/apk.py examples/tasks.rt --no-optimize` when investigating size or code generation; both commands replace the same output APK. Rebuild the cross-linker with `./ports/arm64/setup.sh` if coming from an older checkout.
 
-### Native scenes and accessibility (source checkout, rc.6)
+### Native scenes and accessibility
+
+With the [Android SDK](installation.md#install-the-android-sdk) installed, extract the [Lighttable example](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.6/lighttable-example-0.2.0-rc.6.zip) or use a checkout. From the root, with an authorized ARM64 test device connected:
 
 ```sh
 cd examples/lighttable
-../../rattle run android --images ../fieldbook-images
+rattle doctor --install-android
+rattle run android --images ../fieldbook-images
 ```
 
 Lighttable is a contact sheet, not a benchmark of 30,000 unique decodes. Six local images repeat across 30,000 virtual frames. **Check exposures** starts two workers that count clipped frames from deterministic, simulated meter readings. Scrolling and opening a photo remain available; leaving the list cancels outstanding work. Pinch a preview, change **Zoom** or tap to reset. **Collection notes** opens a bilingual field with the first line selected.

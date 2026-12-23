@@ -1,6 +1,6 @@
 # Changelog
 
-## Android SDK 0.2.0-rc.6 (unreleased)
+## Android SDK 0.2.0-rc.6
 
 - Browse 30,000 simulated frames in [Lighttable](examples/lighttable/), open a preview, pinch to zoom and edit a bilingual note. The example uses two cancellable background jobs.
 - Native scenes can expose controls to Android accessibility services. Enable `accessibility = true` in `rattle.toml` and provide meaningful labels and image descriptions.
