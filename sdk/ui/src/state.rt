@@ -23,21 +23,22 @@ impl<const N: usize> Text<N> {
     /// A decimal label without a heap allocation or dynamic formatter.
     /// The bound includes both UTF-8 affixes. Never return a truncated label.
     pub fn number(prefix: &str, mut value: u32, suffix: &str) -> Option<Self> {
-        let mut label = Self::new(prefix)?;
-        let start = label.len;
-        loop {
-            if label.len == N { return None; }
-            label.bytes[label.len] = b'0' + (value % 10) as u8;
-            label.len += 1;
+        // Write back to front in the result itself. Zero still needs one digit.
+        let digits = value.max(1).ilog10() as usize + 1;
+        let end = prefix.len().checked_add(digits)?;
+        let len = end.checked_add(suffix.len())?;
+        if len > N { return None; }
+        let mut text = Self::empty();
+        text.bytes[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        let mut at = end;
+        while at > prefix.len() {
+            at -= 1;
+            text.bytes[at] = b'0' + (value % 10) as u8;
             value /= 10;
-            if value == 0 { break; }
         }
-        if suffix.len() > N - label.len { return None; }
-        label.bytes[start..label.len].reverse();
-        let end = label.len + suffix.len();
-        label.bytes[label.len..end].copy_from_slice(suffix.as_bytes());
-        label.len = end;
-        Some(label)
+        text.len = len;
+        text.bytes[end..text.len].copy_from_slice(suffix.as_bytes());
+        Some(text)
     }
 
     pub fn push(&mut self, part: &str) -> bool {

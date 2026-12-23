@@ -57,6 +57,80 @@ fn transfers() -> bool {
 }
 '''
 
+LIFETIMES = '''
+struct Edges<T> { left: T, right: T }
+#[inline(never)]
+fn right<T>(edges: Edges<T>) -> T { edges.right }
+struct Count<'a>(&'a core::cell::Cell<u32>, u32);
+impl Drop for Count<'_> {
+    fn drop(&mut self) { self.0.set(self.0.get() * 10 + self.1); }
+}
+
+#[inline(never)]
+fn pressure(start: u64, limit: u64, step: u64) -> u64 {
+    let (mut a, mut b, mut c, mut d) = (start, start + 1, start + 2, start + 3);
+    let (mut e, mut f, mut g, mut h) = (start + 4, start + 5, start + 6, start + 7);
+    let mut i = 0;
+    while i < limit {
+        if i & 1 == 0 {
+            a = a.wrapping_add(b); b = b.wrapping_add(c);
+            c = c.wrapping_add(d); d = d.wrapping_add(e);
+        } else {
+            e = e.wrapping_add(f); f = f.wrapping_add(g);
+            g = g.wrapping_add(h); h = h.wrapping_add(a);
+        }
+        i += step;
+    }
+    a ^ b ^ c ^ d ^ e ^ f ^ g ^ h
+}
+
+#[inline(never)]
+fn indexed(xs: &[u8], i: usize) -> u64 {
+    if i < xs.len() { (xs[i] as u64) * 3 + xs[i] as u64 } else { 0 }
+}
+#[inline(never)]
+fn by_index(xs: &[u8]) -> u64 {
+    let mut i = 0;
+    let mut total = 0u64;
+    while i < xs.len() {
+        total = total.wrapping_add(xs[i] as u64);
+        i += 1;
+    }
+    total
+}
+
+fn lifetimes() -> bool {
+    let order = core::cell::Cell::new(0);
+    let chosen = right(Edges { left: Count(&order, 1), right: Count(&order, 2) });
+    if order.get() != 1 { return false; }
+    drop(chosen);
+    if order.get() != 12 { return false; }
+    for i in 0..51 {
+        let mut xs = [0u64; 8];
+        for j in 0..8 { xs[j] = i + j as u64; }
+        for j in 0..i {
+            let from = if j & 1 == 0 { 0 } else { 4 };
+            for k in from..from + 4 { xs[k] = xs[k].wrapping_add(xs[(k + 1) % 8]); }
+        }
+        let mut expected = 0;
+        for n in xs { expected ^= n; }
+        if pressure(i, i, 1) != expected { return false; }
+        if right(Edges { left: !i, right: i }) != i { return false; }
+    }
+    let bytes = "Café / 東京".as_bytes();
+    for n in 0..=bytes.len() {
+        let xs = &bytes[..n];
+        for i in 0..n {
+            if indexed(xs, i) != 4 * bytes[i] as u64 { return false; }
+        }
+        let mut total = 0;
+        for &x in xs { total += x as u64; }
+        if indexed(xs, n) != 0 || by_index(xs) != total { return false; }
+    }
+    true
+}
+'''
+
 SOURCE = '''#![dialect(Rust)]
 use core::cell::UnsafeCell;
 
@@ -176,7 +250,7 @@ fn multiple() -> u64 { 0x100010000 }
 fn set(slot: &mut u32) -> u64 { *slot = 17; 65535 }
 pub fn rattle_entry(p: *mut u8, n: u64, a: u32, b: u32) -> u64 {
     let mut slot = 0;
-    if !transfers() { return 0; }
+    if !transfers() || !lifetimes() { return 0; }
     let mut request = [7u8, 0];
     let start = request.as_mut_ptr();
     let result = unsafe { advance(start, 0x100000003, 1, 5) };
@@ -249,7 +323,7 @@ __asm__(".globl write; write: mov w8, #64; svc #0; ret");
 
 def exercise(work, linker, qemu):
     source = work / 'fixture.rt'
-    source.write_text(SOURCE + BULK)
+    source.write_text(SOURCE + BULK + LIFETIMES)
     graph = [(dev.Target('', 'android_entry'), '/standalone.rt', [dev.CORE])]
     command, bodies = prepare_link(ROOT, graph, 'aarch64-obj', work, source_file=source)
     if linker:
@@ -270,9 +344,9 @@ def exercise(work, linker, qemu):
         return image.read_bytes()
 
     cc = ['clang', '--target=aarch64-linux-android28', '-c']
-    for name in ('model', 'startup', 'obj', 'obj-opt'):
+    for name in ('model', 'model-opt', 'startup', 'obj', 'obj-opt'):
         obj = emit(name)
-        export = 'rattle_' + ('entry' if name.startswith('obj') else name)
+        export = 'rattle_' + ('entry' if name.startswith('obj') else name.removesuffix('-opt'))
         sections = subprocess.check_output(['llvm-readelf', '-SW', obj], text=True)
         assert any('.bss' in line and 'NOBITS' in line and int(line.split('NOBITS')[1].split()[2], 16) == 4096
                    for line in sections.splitlines()), sections
@@ -287,18 +361,19 @@ def exercise(work, linker, qemu):
     c = [*cc, '-Os', '-ffreestanding', '-fno-stack-protector']
     subprocess.run([*c, ROOT / 'ports/android/tests/foreign.c', '-o', work / 'foreign.o'], check=True)
     subprocess.run([*c, '-x', 'c', '-', '-o', work / 'caller.o'], input=CALLER, check=True)
-    for name in ('obj', 'obj-opt'):
+    for name, model in [('obj', 'model'), ('obj-opt', 'model-opt')]:
         # Link all three hidden entries together. Their statics must remain disjoint.
-        subprocess.run(['ld.lld', '-static', 'caller.o', 'foreign.o', 'model', 'startup', name, '-o', 'probe'],
+        subprocess.run(['ld.lld', '-static', 'caller.o', 'foreign.o', model, 'startup', name, '-o', 'probe'],
                        cwd=work, check=True)
         subprocess.run([*dev.SANDBOX, '--ro-bind', work / 'probe', '/probe', '--ro-bind', qemu, '/qemu',
                         '/qemu', '-cpu', 'cortex-a53', '/probe'], timeout=10, check=True)
-    source.write_text('#![dialect(Rust)]\n' + BULK + 'fn main() -> u8 { if transfers() { 0 } else { 1 } }\n')
+    source.write_text('#![dialect(Rust)]\n' + BULK + LIFETIMES +
+                      'fn main() -> u8 { if transfers() && lifetimes() { 0 } else { 1 } }\n')
     native = work / 'reference'
     subprocess.run([dev.SDK / 'bin/rattle', 'build', '--unproved', '--crate-name', 'reference', '--output', native,
                     '--library-crates', dev.LIBS, f'core={dev.SDK}/lib/core.rti', f'reference={source},core'], check=True)
     subprocess.run([*dev.SANDBOX, '--ro-bind', native, '/reference', '/reference'], check=True, timeout=10)
-    print('AArch64 ET_REL: identical PIC, C ABI, spills, overlapping records, bulk tails and string order vs x86-64')
+    print('AArch64 ET_REL: identical PIC, C ABI, spills, guards, Drop, overlapping records, bulk and strings vs x86-64')
 
 
 def diagnostics(work, linker, qemu):
@@ -307,6 +382,8 @@ mod faults;
 pub fn rattle_entry(_p: *mut u8, n: u64, _a: u32, _b: u32) -> u64 {
     if n == 0 { faults::quotient(n) }
     else if n == 1 { core::panicking::abort_at("without a location", &[]) }
+    else if n == 2 { faults::different(&[1, 2, 3], &[1, 2], n as usize) }
+    else if n == 3 { faults::changed(&[1, 2, 3, 4], n as usize) }
     else { faults::descend(n) }
 }
 ''')
@@ -317,17 +394,25 @@ pub fn rattle_entry(_p: *mut u8, n: u64, _a: u32, _b: u32) -> u64 {
 pub fn descend(n: u64) -> u64 {
     if n == 0 { 0 } else { descend(n - 1).wrapping_add(1) }
 }
+#[inline(never)]
+pub fn different(xs: &[u8], ys: &[u8], i: usize) -> u64 {
+    if i < xs.len() { ys[i] as u64 } else { 0 }
+}
+#[inline(never)]
+pub fn changed(xs: &[u8], mut i: usize) -> u64 {
+    if i < xs.len() { i += 1; xs[i] as u64 } else { 0 }
+}
 ''')
     graph = [(dev.Target('', 'app'), '/app/main.rt', [dev.CORE])]
     command, bodies = prepare_link(ROOT, graph, 'aarch64-obj', work, source_file=work)
     if linker:
         command[command.index('/link') - 1] = linker
     target = command.index('aarch64-obj')
-    for mode in ('aarch64-obj', 'aarch64-obj-opt', 'aarch64-model'):
+    for mode in ('aarch64-obj', 'aarch64-obj-opt', 'aarch64-model', 'aarch64-model-opt'):
         command[target] = mode
         subprocess.run(command + bodies, check=True)
-        entry = 'rattle_model' if mode.endswith('model') else 'rattle_entry'
-        for n in (0, 1, 4000):
+        entry = 'rattle_model' if mode.startswith('aarch64-model') else 'rattle_entry'
+        for n in (0, 1, 2, 3, 4000):
             caller = f'''.globl _start, write
 _start:
     mov x1, #{n}
@@ -351,6 +436,10 @@ write:
                 assert b'attempt to divide by zero' in message, message
             elif n == 1:
                 assert message.startswith(b'panicked: without a location\n'), message
+            elif n in (2, 3):
+                line = 10 if n == 2 else 14
+                assert message.startswith(f'panicked at /app/faults.rt:{line}:'.encode()), message
+                assert b'index out of bounds' in message, message
             else:
                 assert message.startswith(b'Rattle: stack limit exceeded (64 KiB)\n'), message
     print('AArch64 traps: tracked module and line, unlocated abort and stack guard')

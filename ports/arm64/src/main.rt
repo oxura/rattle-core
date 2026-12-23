@@ -60,27 +60,18 @@ fn load(args: &[String], limits: CompilationConfig, executable: bool, optimize: 
     let mut versions = Vec::new();
     let mut units = Vec::new();
     let mut inputs = Vec::new();
-    if executable || optimize {
-        for path in &args[4..] {
-            let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
-            versions.push(version);
-            if executable && let Some(name) = bodies.foreign().first() {
-                return Err(format!("foreign function `{}` requires the scalar target", name.as_str()));
-            }
-            if optimize { inputs.push(bodies); } else { units.push(unit(bodies)?); }
+    // Decode core, std and the application concurrently on clean links,
+    // including Release. Keep argument order for validation and stable output.
+    let pool = Pool::new(3);
+    for result in pool.map(&args[4..], |path: &String| {
+        disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)
+    }) {
+        let (version, bodies) = result?;
+        versions.push(version);
+        if executable && let Some(name) = bodies.foreign().first() {
+            return Err(format!("foreign function `{}` requires the scalar target", name.as_str()));
         }
-    } else {
-        // On clean as well as incremental links, decode core and std in
-        // parallel. The pool preserves the order used for cache keys.
-        let pool = Pool::new(3);
-        for result in pool.map(&args[4..], |path: &String| -> Result<(link_versions::Versions, Unit), String> {
-            let (version, bodies) = disk::read_with_limits::<Bodies>(path, Kind::Bodies, limits)?;
-            Ok((version, unit(bodies)?))
-        }) {
-            let (version, items) = result?;
-            versions.push(version);
-            units.push(items);
-        }
+        if optimize { inputs.push(bodies); } else { units.push(unit(bodies)?); }
     }
     steps::check_versions(&versions)?;
     if optimize { units = optimized(inputs, &args[2], limits)?; }
@@ -92,20 +83,20 @@ fn link(args: &[String]) -> Result<(), String> {
     if args.get(1).map(|s| s.as_str()) == Some("android-session") { return session::serve(&args[2..]); }
     if args.get(1).map(|s| s.as_str()) == Some("android-crate") { return session::dependency(&args[2..]); }
     if args.len() < 5 {
-        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar[-opt|-incremental]|aarch64-obj[-opt|-incremental]|aarch64-model|aarch64-startup|aarch64-llvm-imports CRATE OUTPUT BODIES...".to_string());
+        return Err("usage: arm64-link aarch64-linux|arm64-macos|aarch64-scalar[-opt|-incremental]|aarch64-obj[-opt|-incremental]|aarch64-model[-opt]|aarch64-startup|aarch64-llvm-imports CRATE OUTPUT BODIES...".to_string());
     }
     let target = args[1].as_str();
     let (os, export) = match target {
         "aarch64-linux" => (Some(Arm64Os::Linux), None),
         "arm64-macos" => (Some(Arm64Os::Macos), None),
         "aarch64-obj" | "aarch64-obj-opt" | "aarch64-obj-incremental" => (None, Some("rattle_entry")),
-        "aarch64-model" => (None, Some("rattle_model")),
+        "aarch64-model" | "aarch64-model-opt" => (None, Some("rattle_model")),
         "aarch64-startup" => (None, Some("rattle_startup")),
         "aarch64-scalar" | "aarch64-scalar-opt" | "aarch64-scalar-incremental" | "aarch64-llvm-imports" => (None, None),
         other => return Err(format!("unsupported target `{other}`")),
     };
     let limits = CompilationConfig::default();
-    let optimize = matches!(target, "aarch64-scalar-opt" | "aarch64-obj-opt");
+    let optimize = matches!(target, "aarch64-scalar-opt" | "aarch64-obj-opt" | "aarch64-model-opt");
     let units = load(args, limits, os.is_some(), optimize)?;
     if let Some(os) = os {
         let bytes = compile_program_for(os, &units, &args[2], None, limits)?;

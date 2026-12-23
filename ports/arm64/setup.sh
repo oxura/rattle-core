@@ -36,7 +36,8 @@ patch --batch --fuzz=0 --quiet -d "$work/src" -p1 < ports/arm64/codegen.patch
 # Keep the emitter's internal buffers private. Add our output mode only in this build.
 backend=$work/src/rattle/compiler/backend/arm64/src
 cp ports/arm64/src/scalar.rt "$backend/"
-mkdir -p "$backend/scalar"
+mkdir -p "$backend/scalar" "$backend/emit"
+cp ports/arm64/src/loops.rt "$backend/emit/"
 cp ports/arm64/src/scalar_cache.rt "$backend/scalar/cache.rt"
 cp ports/arm64/src/scalar_elf.rt "$backend/scalar/elf.rt"
 # Serialize the same checked MIR as the compiler, without a second wire format.

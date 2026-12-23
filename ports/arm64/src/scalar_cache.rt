@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FUNCTIONS: usize = 32768;
-const MAGIC: &[u8] = b"RT-ARM64-CODE-4";
+const MAGIC: &[u8] = b"RT-ARM64-CODE-5";
 
 fn put(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -167,7 +167,7 @@ fn compile(record: &mut Vec<u8>, types: &mut Types<'_>, callee: &CalleeKey, body
         let id = item.id.to_bits();
         if program.functions.get(&id).is_some_and(|&(i, _)| i < program.pinned) { continue; }
         record.extend_from_slice(&id.to_le_bytes());
-        record.extend_from_slice(&program.template(id).to_le_bytes());
+        record.extend_from_slice(&program.template(id).key().to_le_bytes());
     }
     let size_of_guards = (record.len() - 4) as u32;
     record[..4].copy_from_slice(&size_of_guards.to_le_bytes());
@@ -216,8 +216,9 @@ fn unchanged(bytes: &[u8], program: emit::Program<'_>) -> bool {
     let mut guard = Decoder::new(guards);
     while guard.len() != 0 {
         let Ok(id) = u64::decode(&mut guard) else { return false; };
-        let Ok(saved) = u64::decode(&mut guard) else { return false; };
-        if saved != program.template(id) { return false; }
+        let Ok(low) = u64::decode(&mut guard) else { return false; };
+        let Ok(high) = u64::decode(&mut guard) else { return false; };
+        if (low as u128 | ((high as u128) << 64)) != program.template(id).key() { return false; }
     }
     true
 }

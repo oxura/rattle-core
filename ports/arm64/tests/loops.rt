@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Plain scalar loops; none of these functions mentions SIMD.
+#[inline(never)]
+fn suffix(p: *const u8, n: usize, start: usize) -> u64 {
+    let mut sum = u64::MAX - 9;
+    for i in start..n { sum = sum.wrapping_add(unsafe { *p.add(i) } as u64); }
+    sum
+}
+
+#[inline(never)]
+fn indexed(values: &[u8], mut i: usize) -> u64 {
+    let mut total = 0u64;
+    while i < values.len() { total += values[i] as u64; i += 1; }
+    total + i as u64
+}
+
+#[inline(never)]
+fn narrow(values: &[u8], mut acc: u8) -> u8 {
+    for &x in values { acc = acc.wrapping_add(x); }
+    acc
+}
+
+#[inline(never)]
+fn occurrences(values: &[u16], key: u16) -> usize {
+    let mut count = 0usize;
+    for &x in values { if x == key { count += 1; } }
+    count
+}
+
+#[inline(never)]
+fn widen(p: *const u32, n: usize) -> u64 {
+    let mut total = 0u64;
+    let mut i = 0;
+    while i < n { total += unsafe { *p.add(i) } as u64; i += 1; }
+    total
+}
+
+#[inline(never)]
+fn wide(values: &[u64]) -> u64 {
+    let mut total = 0u64;
+    for &x in values { total = total.wrapping_add(x); }
+    total
+}
+
+#[inline(never)]
+fn at_most(p: *const u8, n: usize, key: u8) -> u32 {
+    let mut count = u32::MAX - 4;
+    let mut i = 0usize;
+    while i < n {
+        if unsafe { *p.add(i) } <= key { count = count.wrapping_add(1); }
+        i = i.wrapping_add(1);
+    }
+    count
+}
+
+#[inline(never)]
+fn nonzero(values: &[u8]) -> u16 {
+    let mut total = 0u16;
+    for &x in values { total = total.wrapping_add((x != 0) as u16); }
+    total
+}
+
+#[inline(never)]
+fn translate(p: *mut u8, n: usize, delta: u8) {
+    let mut i = 0;
+    while i < n {
+        unsafe { *p.add(i) = (*p.add(i)).wrapping_add(delta); }
+        i += 1;
+    }
+}
+
+#[inline(never)]
+fn scale(p: *mut u16, n: usize, factor: u16) {
+    for i in 0..n { unsafe { *p.add(i) = (*p.add(i)).wrapping_mul(factor); } }
+}
+
+#[inline(never)]
+fn toggle(p: *mut u32, n: usize, bits: u32) {
+    for i in 0..n { unsafe { *p.add(i) = *p.add(i) ^ bits; } }
+}
+
+#[inline(never)]
+fn lower(p: *mut u64, n: usize, by: u64) {
+    for i in 0..n { unsafe { *p.add(i) = (*p.add(i)).wrapping_sub(by); } }
+}
+
+pub fn rattle_entry(p: *mut u8, len: u64, case: u32, arg: u32) -> u64 {
+    let n = len as usize;
+    match case {
+        0 => suffix(p, n, arg as usize),
+        1 => indexed(unsafe { core::slice::from_raw_parts(p, n) }, arg as usize),
+        2 => narrow(unsafe { core::slice::from_raw_parts(p, n) }, arg as u8) as u64,
+        3 => occurrences(unsafe { core::slice::from_raw_parts(p as *const u16, n) }, arg as u16) as u64,
+        4 => widen(p as *const u32, n),
+        5 => wide(unsafe { core::slice::from_raw_parts(p as *const u64, n) }),
+        6 => at_most(p, n, arg as u8) as u64,
+        7 => nonzero(unsafe { core::slice::from_raw_parts(p, n) }) as u64,
+        8 => { translate(p, n, arg as u8); 0 }
+        9 => { scale(p as *mut u16, n, arg as u16); 0 }
+        10 => { toggle(p as *mut u32, n, arg); 0 }
+        _ => { lower(p as *mut u64, n, arg as u64); 0 }
+    }
+}

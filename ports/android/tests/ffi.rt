@@ -182,6 +182,24 @@ fn comparisons(mark: u8) -> bool {
 }
 
 fn labels(value: u32) -> bool {
+    // Width grows only at a power of ten. Exercise both sides of every
+    // boundary with a multibyte prefix and suffix and a dynamic dividend.
+    let mut scale = 1u32;
+    for zeros in 1..=9 {
+        scale *= 10;
+        for n in [scale - 1, scale] {
+            let Some(label) = ui::Text::<17>::number("€", n, " ₽") else { return false; };
+            let bytes = label.as_str().as_bytes();
+            let count = zeros + (n == scale) as usize;
+            if bytes.len() != 7 + count || &bytes[..3] != "€".as_bytes() || &bytes[3+count..] != " ₽".as_bytes() {
+                return false;
+            }
+            for (i, &b) in bytes[3..3+count].iter().enumerate() {
+                let expected = if n != scale { b'9' } else if i == 0 { b'1' } else { b'0' };
+                if b != expected { return false; }
+            }
+        }
+    }
     ui::Text::<5>::number("€", value, "").unwrap().as_str() == "€42"
         && ui::Text::<4>::number("€", value, "").is_none()
         && ui::Text::<4>::number("", 0, " ₽").is_none()

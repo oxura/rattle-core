@@ -77,6 +77,22 @@ def exercise(work, linker, target):
     # An interrupted record is a cold start, not a source of partial code.
     previous.write_bytes(previous.read_bytes()[:-1])
     assert link(layout) == (reordered, 0, emitted)
+    # Only the projection changes. Both fields have the same type and the
+    # same caller MIR: a layout-only guard would replay the wrong offset.
+    fields = layout + '''
+#[repr(C)]
+struct Sides<T> { left: T, right: T }
+fn take<T: Copy>(p: Sides<T>) -> T { p.left }
+fn consume(n: u64) -> u64 { take(Sides { left: n, right: !n }) }
+'''
+    fields = fields.replace('stable(n)', 'stable(consume(n))')
+    left = link(fields)[0]
+    right = fields.replace('p.left', 'p.right')
+    updated, hits, emitted = link(right)
+    assert updated != left and hits and emitted
+    effect = right.replace('p.right', 'unsafe { first(7); } p.right')
+    assert link(effect)[0] != updated
+    assert link(fields)[0] == left
     print(f'{target}: edited functions, generic calls, imports, constants, statics and layout match clean links')
 
 

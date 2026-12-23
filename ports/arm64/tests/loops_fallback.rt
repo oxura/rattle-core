@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+#![dialect(Rust)]
+
+// Two distinct pointers need not describe disjoint ranges.
+#[inline(never)]
+fn overlap(dst: *mut u8, src: *const u8, n: usize) {
+    for i in 0..n { unsafe { *dst.add(i) = (*src.add(i)).wrapping_add(7); } }
+}
+
+#[inline(never)]
+fn saturate(bytes: &[u8]) -> u8 {
+    let mut level = 0u8;
+    for &x in bytes { level = level.saturating_add(x); }
+    level
+}
+
+#[inline(never)]
+fn every_other(p: *const u8, n: usize) -> u32 {
+    let mut sum = 0u32;
+    let mut i = 0usize;
+    while i < n {
+        sum = sum.wrapping_add(unsafe { *p.add(i) } as u32);
+        i = i.wrapping_add(2);
+    }
+    sum
+}
+
+#[inline(never)]
+fn changing_limit(bytes: &[u8]) -> u8 {
+    let mut count = 0u8;
+    for &x in bytes { if x > count { count = count.wrapping_add(1); } }
+    count
+}
+
+#[inline(never)]
+fn count_and_clear(p: *mut u8, n: usize, key: u8) -> u32 {
+    let mut count = 0u32;
+    for i in 0..n {
+        if unsafe { *p.add(i) } > key {
+            count = count.wrapping_add(1);
+            unsafe { *p.add(i) = 0; }
+        }
+    }
+    count
+}
+
+#[inline(never)]
+fn reverse(p: *mut u8, n: usize, base: u8) {
+    for i in 0..n { unsafe { *p.add(i) = base.wrapping_sub(*p.add(i)); } }
+}
+
+#[inline(never)]
+fn checked(bytes: &[u8]) -> u8 {
+    let mut total = 0u8;
+    for &x in bytes { total += x; }
+    total
+}
+
+pub fn rattle_entry(p: *mut u8, len: u64, case: u32, arg: u32) -> u64 {
+    let n = len as usize;
+    match case {
+        12 => { overlap(unsafe { p.add(1) }, p, n); 0 }
+        13 => saturate(unsafe { core::slice::from_raw_parts(p, n) }) as u64,
+        14 => every_other(p, n) as u64,
+        15 => changing_limit(unsafe { core::slice::from_raw_parts(p, n) }) as u64,
+        16 => count_and_clear(p, n, arg as u8) as u64,
+        17 => { reverse(p, n, arg as u8); 0 }
+        _ => checked(unsafe { core::slice::from_raw_parts(p, n) }) as u64,
+    }
+}

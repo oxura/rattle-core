@@ -324,7 +324,9 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         if backend:
             mode = 'aarch64-llvm-imports'
         elif model_only:
-            mode = 'aarch64-startup' if hot else 'aarch64-model'
+            # The portable host is prebuilt, but Release still sees the
+            # complete app, UI and model graph for MIR specialization.
+            mode = 'aarch64-model-opt' if release else 'aarch64-startup' if hot else 'aarch64-model'
         # The two programs use different android_entry roots and must not
         # evict or race each other's frontend records.
         sdk_cache = None

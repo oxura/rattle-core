@@ -22,7 +22,7 @@ jobs:
       - name: Install bubblewrap
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y bubblewrap gcc-mingw-w64-x86-64-posix qemu-user-static
+          sudo apt-get install -y bubblewrap clang lld llvm gcc-mingw-w64-x86-64-posix qemu-user-static
           # Ubuntu 24.04 can restrict user namespaces even inside this disposable
           # runner. Leave the system-wide switch alone; allow only packaged bwrap.
           if ! bwrap --unshare-all --ro-bind / / -- /bin/true &&
@@ -82,6 +82,8 @@ jobs:
           ./ports/android/apk.py --native --probe ports/android/tests/forma.c examples/forma/main.rt
           ./ports/android/apk.py --native --probe ports/android/tests/pulse.c examples/pulse.rt
           ./ports/android/apk.py --native --probe ports/android/tests/depot.c examples/depot.rt
+          python3 -B ports/arm64/test_object.py
+          python3 -B ports/arm64/test_loops.py
           python3 -B ports/arm64/test_incremental.py
           ./ports/android/package.sh --windows
           cp build/android/package/SHA256SUMS "$RUNNER_TEMP/android.sha256"

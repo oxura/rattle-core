@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Strip-mine unit-stride unsigned reductions and in-place transforms. Match
+//! only the actual MIR operations, after any inlining and bounds checks.
+
+use super::*;
+
+#[derive(Clone, Copy)]
+enum Input {
+    Word(Operand),
+    Field(Local, u64),
+}
+
+#[derive(Clone, Copy)]
+struct Predicate {
+    threshold: Operand,
+    compare: u32,
+    invert: bool,
+    // A conditional increment may write both a temporary and the count.
+    last: Option<Local>,
+}
+
+#[derive(Clone, Copy)]
+enum Kernel {
+    Sum(Local, Option<Predicate>),
+    Update(Operand, u32), // loop-invariant scalar and NEON binary instruction
+}
+
+#[derive(Clone, Copy)]
+struct Plan {
+    index: Local,
+    limit: Input,
+    base: Input,
+    bytes: u32,
+    kernel: Kernel,
+}
+
+fn unsigned_bytes(ty: Ty) -> Option<u32> {
+    match ty {
+        Ty::Usize => Some(8),
+        Ty::Int(i @ (IntTy::U8 | IntTy::U16 | IntTy::U32 | IntTy::U64)) => Some(i.width() / 8),
+        _ => None,
+    }
+}
+
+// Each local may be defined only once per iteration. This also prevents
+// recycling an input or the saved pre-increment index as a temporary. The
+// longest accepted form has two guard definitions, a saved index, two step
+// definitions, three for pointer arithmetic, load, comparison, cast and two
+// for the sum. Reject anything outside this grammar before emitting code.
+#[derive(Drop)]
+struct Scan<'a> {
+    body: Body<'a>,
+    defs: [Local; 13],
+    used: usize,
+}
+
+impl<'a> Scan<'a> {
+    fn invariant(&self, input: Input) -> bool {
+        let local = match input {
+            Input::Word(Operand::Copy(l)) | Input::Field(l, _) => l,
+            _ => return true,
+        };
+        !self.defs[..self.used].contains(&local)
+    }
+
+    fn assign(&mut self) -> Option<(Local, Rvalue<'a>)> {
+        let Statement::Assign(to, value) = self.body.next()? else { return None; };
+        if !self.invariant(Input::Word(Operand::Copy(to))) { return None; }
+        *self.defs.get_mut(self.used)? = to;
+        self.used += 1;
+        Some((to, value))
+    }
+
+    // A wrapping operation may still have a separate copy to its destination.
+    fn commit(&mut self, result: Local, target: Local) -> Option<()> {
+        if result != target {
+            let (dest, Rvalue::Operand(from)) = self.assign()? else { return None; };
+            if dest != target || from != Operand::Copy(result) { return None; }
+        }
+        Some(())
+    }
+
+    fn advance(&mut self, index: Local) -> Option<()> {
+        let (to, Rvalue::Binary(BinaryOp::Add(Mode::Strict | Mode::Wrapping), Ty::Usize,
+            Operand::Copy(i), Operand::Constant(Ty::Usize, 1))) = self.assign()? else { return None; };
+        if i != index { return None; }
+        self.commit(to, index)
+    }
+
+    // Some inlined byte-pointer additions use Addr + byte offset + WithAddr
+    // rather than a Further projection. No other provenance operation qualifies.
+    fn byte_load(&mut self, addr: Local, base: Operand, index: Local) -> Option<(Local, Place<'a>)> {
+        let (sum, Rvalue::Binary(BinaryOp::Add(Mode::Wrapping), Ty::Usize,
+            Operand::Copy(left), Operand::Copy(right))) = self.assign()? else { return None; };
+        if left != addr || right != index { return None; }
+        let (ptr, Rvalue::Intrinsic(Intrinsic::WithAddr, mut args)) = self.assign()? else { return None; };
+        if args.next()? != base || args.next()? != Operand::Copy(sum) || args.next().is_some() { return None; }
+        let (item, Rvalue::Load(place)) = self.assign()? else { return None; };
+        if place.pointer != Operand::Copy(ptr) || place.ty != Ty::Int(IntTy::U8)
+            || place.projections.len() != 0 { return None; }
+        Some((item, place))
+    }
+
+    // Both `if predicate { count += 1 }` and `count += predicate as u64`.
+    fn count(&mut self, flag: Local, op: BinaryOp, threshold: Operand, bytes: u32) -> Option<Kernel> {
+        let compare = match op {
+            BinaryOp::Eq | BinaryOp::Ne => 0x6e22_8c00, // CMEQ
+            BinaryOp::Gt | BinaryOp::Le => 0x6e22_3400, // CMHI
+            BinaryOp::Ge | BinaryOp::Lt => 0x6e22_3c00, // CMHS
+            _ => return None,
+        } | (bytes.trailing_zeros() << 22);
+        let invert = matches!(op, BinaryOp::Ne | BinaryOp::Le | BinaryOp::Lt);
+        let mut outer = None;
+        let bit = if let Some(Statement::Cond(test, yes, no)) = self.body.clone().next() {
+            if test != Operand::Copy(flag) || !no.is_empty() { return None; }
+            let _ = self.body.next();
+            outer = Some(std::mem::replace(&mut self.body, yes));
+            None
+        } else {
+            let (to, Rvalue::Cast(Ty::Bool, ty, Operand::Copy(from))) = self.assign()? else { return None; };
+            if from != flag { return None; }
+            Some((to, ty))
+        };
+        let (out, Rvalue::Binary(BinaryOp::Add(Mode::Strict | Mode::Wrapping), ty,
+            Operand::Copy(acc), unit)) = self.assign()? else { return None; };
+        let _ = unsigned_bytes(ty)?;
+        if let Some((to, cast)) = bit {
+            if ty != cast || unit != Operand::Copy(to) { return None; }
+        } else if unit != Operand::Constant(ty, 1) { return None; }
+        self.commit(out, acc)?;
+        let mut last = None;
+        if let Some(rest) = outer {
+            if !self.body.is_empty() { return None; }
+            self.body = rest;
+            if out != acc { last = Some(out); }
+        }
+        Some(Kernel::Sum(acc, Some(Predicate { threshold, compare, invert, last })))
+    }
+
+    fn kernel(&mut self, item: Local, place: &Place<'_>, index: Local, bytes: u32) -> Option<Kernel> {
+        let (mut out, mut value) = self.assign()?;
+        let mut input = item;
+        let mut ty = place.ty;
+        if let Rvalue::Cast(from, to, op) | Rvalue::TruncatingCast(from, to, op) = &value {
+            if *from != ty || *op != Operand::Copy(item) || unsigned_bytes(*to)? < bytes { return None; }
+            ty = *to;
+            input = out;
+            (out, value) = self.assign()?;
+        }
+        let Rvalue::Binary(op, domain, left, right) = value else { return None; };
+        if domain != ty { return None; }
+        if input == item && left == Operand::Copy(item)
+            && matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le) {
+            return self.count(out, op, right, bytes);
+        }
+        let other = if left == Operand::Copy(input) { right }
+            else if right == Operand::Copy(input) && !matches!(op, BinaryOp::Sub(_)) { left }
+            else { return None; };
+        if let Some(Statement::Store(dest, data)) = self.body.clone().next() {
+            // Only one memory location per iteration: exactly the loaded
+            // element, never an independent (possibly overlapping) pointer.
+            if input != item || data != Operand::Copy(out) || dest.ty != ty || dest.pointer != place.pointer
+                || !indexed(place, index) || !indexed(&dest, index) { return None; }
+            let _ = self.body.next();
+            let size = bytes.trailing_zeros() << 22;
+            let word = match op {
+                BinaryOp::Add(Mode::Wrapping | Mode::Strict) => 0x4e20_8421 | size,
+                BinaryOp::Sub(Mode::Wrapping | Mode::Strict) => 0x6e20_8421 | size,
+                BinaryOp::Mul(Mode::Wrapping | Mode::Strict) if bytes < 8 => 0x4e20_9c21 | size,
+                BinaryOp::BitAnd => 0x4e20_1c21,
+                BinaryOp::BitOr => 0x4ea0_1c21,
+                BinaryOp::BitXor => 0x6e20_1c21,
+                _ => return None,
+            };
+            return Some(Kernel::Update(other, word));
+        }
+        let Operand::Copy(sum) = other else { return None; };
+        if !matches!(op, BinaryOp::Add(Mode::Wrapping | Mode::Strict)) { return None; }
+        self.commit(out, sum)?;
+        Some(Kernel::Sum(sum, None))
+    }
+}
+
+fn indexed(place: &Place<'_>, index: Local) -> bool {
+    let mut projections = place.projections.clone();
+    projections.next() == Some(Projection::Further(Operand::Copy(index)))
+        && projections.all(|p| p == Projection::Unaligned)
+}
+
+impl FnCtx<'_, '_> {
+    fn field_input(&self, local: Local, variant: u32, field: u32, expected: Ty) -> Option<Input> {
+        let h = self.homes.get(local as usize)?;
+        if h.direct || h.folded { return None; }
+        let (offset, ty) = self.types.try_shape(h.ty)?.field(variant, field as u64)?;
+        if ty != Concrete::scalar(expected) { return None; }
+        Some(Input::Field(local, offset))
+    }
+
+    fn plan(&self, body: &Body<'_>) -> Option<Plan> {
+        let mut scan = Scan { body: body.clone(), defs: [0; 13], used: 0 };
+        let mut length = None;
+        let mut saved = None;
+        let (first, value) = scan.assign()?;
+        let (test, condition) = match value {
+            Rvalue::Extract(Operand::Copy(l), v, f) => {
+                length = Some((first, self.field_input(l, v, f, Ty::Usize)?));
+                scan.assign()?
+            }
+            Rvalue::Operand(Operand::Copy(i)) => {
+                saved = Some((first, i));
+                scan.assign()?
+            }
+            _ => (first, value),
+        };
+        let Rvalue::Binary(cmp, Ty::Usize, Operand::Copy(index), end) = condition else { return None; };
+        let limit = if let Some((l, source)) = length {
+            if end != Operand::Copy(l) { return None; }
+            source
+        } else { Input::Word(end) };
+        let Statement::Cond(Operand::Copy(flag), yes, no) = scan.body.next()? else { return None; };
+        let (mut exit, enter) = match cmp {
+            BinaryOp::Lt => (no, yes),
+            BinaryOp::Ge => (yes, no),
+            _ => return None,
+        };
+        if flag != test || !enter.is_empty() || !matches!(exit.next(), Some(Statement::Exit(1)))
+            || !exit.is_empty() { return None; }
+
+        // Both range and slice iterators save the index then advance it
+        // before the load. A while loop advances it at the bottom instead.
+        if saved.is_none() && matches!(scan.body.clone().next(), Some(Statement::Assign(_, Rvalue::Operand(_)))) {
+            let (to, Rvalue::Operand(Operand::Copy(i))) = scan.assign()? else { return None; };
+            saved = Some((to, i));
+        }
+        let at = if let Some((to, i)) = saved {
+            if i != index { return None; }
+            scan.advance(index)?;
+            to
+        } else { index };
+
+        let (to, value) = scan.assign()?;
+        let (base, item, place) = match value {
+            Rvalue::Load(place) if indexed(&place, at) => (Input::Word(place.pointer), to, place),
+            Rvalue::Extract(Operand::Copy(l), v, f) => {
+                let source = self.field_input(l, v, f, Ty::NonNull)?;
+                let (item, Rvalue::Load(place)) = scan.assign()? else { return None; };
+                if place.pointer != Operand::Copy(to) || !indexed(&place, at) { return None; }
+                (source, item, place)
+            }
+            Rvalue::Intrinsic(Intrinsic::Addr, mut args) => {
+                let ptr = args.next()?;
+                if args.next().is_some() { return None; }
+                let (item, place) = scan.byte_load(to, ptr, at)?;
+                (Input::Word(ptr), item, place)
+            }
+            _ => return None,
+        };
+        let bytes = unsigned_bytes(place.ty)?;
+        let kernel = scan.kernel(item, &place, at, bytes)?;
+        if saved.is_none() { scan.advance(index)?; }
+        if !scan.body.is_empty() || !scan.invariant(base) || !scan.invariant(limit) { return None; }
+        if let Kernel::Update(arg, _) | Kernel::Sum(_, Some(Predicate { threshold: arg, .. })) = kernel
+            && !scan.invariant(Input::Word(arg)) { return None; }
+        Some(Plan { index, limit, base, bytes, kernel })
+    }
+
+    fn load_input(&mut self, input: Input, reg: u32) {
+        match input {
+            Input::Word(op) => self.load_word(op, reg),
+            Input::Field(local, offset) => {
+                let (base, off) = self.source(self.home(local));
+                self.b.load_at(Width::B64, reg, base, off.wrapping_add(offset as i64));
+            }
+        }
+    }
+
+    // Two Q loads per trip, or one final Q. For bytes and halfwords we
+    // can merge pairs from both vectors into a single widened temporary.
+    fn chunk(&mut self, kernel: Kernel, bytes: u32, pair: bool) {
+        self.b.emit(if pair { 0xad40_0d41 } else { 0x3dc0_0141 }); // LDP Q1,Q3 / LDR Q1, [X10]
+        match kernel {
+            Kernel::Sum(_, predicate) => {
+                if let Some(p) = predicate {
+                    for lane in 0..if pair { 2 } else { 1 } {
+                        let reg = 1 + 2 * lane;
+                        let operands = reg | (reg << 5);
+                        self.b.emit(p.compare | operands); // compare with V2
+                        if p.invert { self.b.emit(0x6e20_5800 | operands); } // NOT
+                        // Negate a zero/all-ones mask to get unsigned 0/1.
+                        self.b.emit(0x6e20_b800 | (bytes.trailing_zeros() << 22) | operands);
+                    }
+                }
+                // Widen before adding. Unsigned partial sums fit whenever
+                // the strict result fits. For wrapping sums reduction modulo
+                // 2^64 followed by the destination width is exact as well.
+                if bytes == 1 {
+                    self.b.emit(0x6e20_2821); // UADDLP V1.8H, V1.16B
+                    if pair { self.b.emit(0x6e20_6861); } // UADALP V1.8H, V3.16B
+                }
+                if bytes <= 2 {
+                    self.b.emit(0x6e60_2821); // UADDLP V1.4S, V1.8H
+                    if pair && bytes == 2 { self.b.emit(0x6e60_6861); } // UADALP V1.4S, V3.8H
+                }
+                if bytes <= 4 {
+                    self.b.emit(0x6ea0_6820); // UADALP V0.2D, V1.4S
+                    if pair && bytes == 4 { self.b.emit(0x6ea0_6860); } // UADALP V0.2D, V3.4S
+                } else {
+                    self.b.emit(0x4ee1_8400); // ADD V0.2D, V0.2D, V1.2D
+                    if pair { self.b.emit(0x4ee3_8400); } // ADD V0.2D, V0.2D, V3.2D
+                }
+            }
+            Kernel::Update(_, word) => {
+                self.b.emit(word);
+                if pair { self.b.emit(word | (2 << 5) | 2); } // V3 instead of V1
+                self.b.emit(if pair { 0xad00_0d41 } else { 0x3d80_0141 }); // STP / STR
+            }
+        }
+    }
+
+    pub(super) fn vectorize(&mut self, body: &Body<'_>) {
+        let Some(Plan { index, limit, base, bytes, kernel }) = self.plan(body) else { return; };
+        let lanes = 16 / bytes;
+        if let Input::Word(Operand::Constant(_, n)) = limit && n <= lanes as u64 { return; }
+        let scalar = self.b.new_label();
+        let top = self.b.new_label();
+        let single = self.b.new_label();
+        let finish = self.b.new_label();
+        // Check the unsigned range before subtracting one. Leave at least
+        // one iteration for the original MIR: it defines every live-out
+        // temporary, even for an exact multiple of the vector length.
+        self.load_word(Operand::Copy(index), X9);
+        self.load_input(limit, X12);
+        self.b.emit(subs_reg(X12, X12, X9));
+        self.b.b_cond(Cond::Ls, scalar);
+        self.b.emit(sub_imm(X12, X12, 1));
+        self.b.emit(lsr_imm(X12, X12, lanes.trailing_zeros()));
+        self.b.cbz(X12, scalar);
+        self.load_input(base, X10);
+        self.b.add_index(X10, X9, bytes as u64);
+        self.b.add_index(X9, X12, lanes as u64);
+        self.store_word(index, X9);
+        match kernel {
+            Kernel::Sum(_, predicate) => {
+                self.b.emit(0x6f00_e400); // MOVI V0.2D, #0
+                if let Some(p) = predicate {
+                    self.load_word(p.threshold, X11);
+                    self.b.emit(0x4e00_0d62 | (bytes << 16)); // DUP V2, X11
+                }
+            }
+            Kernel::Update(arg, _) => {
+                self.load_word(arg, X11);
+                self.b.emit(0x4e00_0d60 | (bytes << 16)); // DUP V0, X11
+            }
+        }
+        self.b.emit(lsr_imm(X9, X12, 1));
+        self.b.cbz(X9, single);
+        self.b.bind(top);
+        self.chunk(kernel, bytes, true);
+        self.b.emit(add_imm(X10, X10, 32));
+        self.b.emit(subs_imm(X9, X9, 1));
+        self.b.b_cond(Cond::Ne, top);
+        self.b.emit(ubfm64(X12, X12, 0, 0));
+        self.b.cbz(X12, finish);
+        self.b.bind(single);
+        self.chunk(kernel, bytes, false);
+        self.b.bind(finish);
+        if let Kernel::Sum(acc, predicate) = kernel {
+            self.b.emit(0x5ef1_b800); // ADDP D0, V0.2D
+            self.b.emit(fmov_to_gpr(true, X11, 0));
+            // The number of matches is strictly below usize::MAX. Update
+            // the conditional temporary iff its arm ran at least once.
+            let last = predicate.and_then(|p| p.last);
+            if last.is_some() { self.b.cbz(X11, scalar); }
+            self.load_word(Operand::Copy(acc), X9);
+            self.b.emit(add_reg(X9, X9, X11));
+            if let Some(to) = last { self.store_word(to, X9); }
+            self.store_word(acc, X9);
+        }
+        self.b.bind(scalar);
+    }
+}

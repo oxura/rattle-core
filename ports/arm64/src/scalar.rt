@@ -350,7 +350,9 @@ fn render(tables: &Tables, crates: &[Unit], name: &str, mut out: Output<'_>,
     // A watch session owns the immutable SDK prefix and its previous
     // generation together. A disk sidecar always compares every unit.
     let pinned = tables.pinned;
-    let program = emit::Program { units: crates, functions: &tables.functions, pinned };
+    let program = emit::Program {
+        units: crates, functions: &tables.functions, pinned, imports: matches!(&out, Output::Imports(_)),
+    };
     let mut cache = previous.map(|bytes| cache::Cache::new(bytes, &crates[pinned..], name, tables.items.limits(), foreign, pinned != 0));
     let mut index = 0usize;
     while let Some(key) = interner.worklist.get(index).copied() {
