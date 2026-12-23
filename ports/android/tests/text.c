@@ -45,7 +45,9 @@ JNIEXPORT void ANativeActivity_onCreate(ANativeActivity *activity, void *state, 
     render(&h, "שָׁלוֹם 123 / abc", 35);
     // The same visual order with an explicit base direction and with the
     // first strong RTL character selecting the paragraph direction.
+    CHECK(!(render(&h, "Field 24", 36) >> 63));
     uint64_t rtl = render(&h, "مرحبا 42", 36);
+    CHECK(rtl >> 63);
     size_t bytes = h.rows * h.stride;
     uint8_t *visual = malloc(bytes);
     CHECK(visual);

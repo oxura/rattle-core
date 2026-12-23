@@ -679,6 +679,18 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.contents(height.max(88), root);
     }
 
+    /// Open an editor with a selected UTF-8 byte range. Equal boundaries
+    /// place the caret. Android owns subsequent selection and IME composition.
+    pub fn scene_selection<const N: usize>(&mut self, key: u32, message: M, title: &str,
+        value: &crate::Text<N>, range: core::ops::Range<usize>, multiline: bool, height: u32, root: &Element) {
+        assert!(N > 0 && N <= 16384 && !title.is_empty() && title.len() <= 1024);
+        let text = value.as_str();
+        let from = text[..range.start].encode_utf16().count();
+        let end = from + text[range].encode_utf16().count();
+        self.editor_selection(key, message, title, text, N as u32, multiline, from as u32, end as u32);
+        self.contents(height.max(if multiline { 88 } else { 48 }), root);
+    }
+
     /// A terminal run of passive rows, populated by Application::list_row
     /// as the viewport moves. Use one per full page, without a bar or overlay.
     pub fn text_list(&mut self, count: usize, height: u32) {
@@ -691,6 +703,20 @@ impl<'a, M: Copy> Screen<'a, M> {
     pub fn virtual_list(&mut self, count: usize, height: u32) {
         assert!(count <= 0x00ff_ffff && (48..=65535).contains(&height));
         self.widget(65, count as u32, height, "");
+    }
+
+    /// Native single-column list. Each (first index, height in dp) starts
+    /// a new run, until the next boundary. Only visible items are drawn.
+    pub fn variable_list(&mut self, count: usize, height: u32, changes: &[(usize, u32)]) {
+        assert!(count <= 0x00ff_ffff && (48..=65535).contains(&height));
+        let out = self.part(68, count as u32, height);
+        let mut previous = 0;
+        for &(index, next) in changes {
+            assert!(index > previous && index < count && (48..=65535).contains(&next));
+            out.word(index as u32);
+            out.word(next);
+            previous = index;
+        }
     }
 
     /// Responsive fixed-height cells, addressed by flat index in row-major order.

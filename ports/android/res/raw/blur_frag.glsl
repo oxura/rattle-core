@@ -11,7 +11,7 @@ uniform float radius;
 in vec2 uv;
 out vec4 outColor;
 void main() {
-    // Backdrop radius is in half-resolution texels. Sample adjacent pairs
+    // Backdrop radius is in scratch texels. Sample adjacent pairs
     // together rather than spacing a fixed number of taps farther apart.
     if (radius > 0.0) {
         vec4 sum = texture(source, uv);

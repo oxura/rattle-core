@@ -14,9 +14,19 @@ impl Application for App {
     fn scene_only() -> bool { true }
     fn init() -> Self { Self { page: 1, open: false, drag: None } }
     fn gestures(&self, msg: u32) -> Gestures {
-        if msg == 2 { Gestures::Horizontal } else { Gestures::None }
+        match msg { 2 => Gestures::Horizontal, 3 => Gestures::HoldDrag, 4 => Gestures::PanZoom, _ => Gestures::None }
     }
     fn gesture(&mut self, _: u32, sample: Gesture) -> Reply {
+        if self.page == 25 {
+            if !matches!(sample.phase, ui::GesturePhase::Drag) { return Reply::QUIET; }
+            self.page = (150.0 * sample.scale + sample.translate_x) as u32;
+            return Reply::RENDER;
+        }
+        if self.page == 24 {
+            if !matches!(sample.phase, ui::GesturePhase::Release) { return Reply::QUIET; }
+            self.page = 105;
+            return Reply::RENDER;
+        }
         self.drag = Some(sample);
         Reply::PATCH
     }
@@ -46,6 +56,13 @@ impl Application for App {
         if self.page >= 19 {
             ui.transition_page(self.page, Transition::SlideLeft, Animation::SNAP);
             if self.page == 19 { ui.virtual_grid(51, 256, 80); }
+            else if self.page == 22 { ui.variable_list(50000, 56, &[(1,160), (2,64), (49999,136)]); }
+            else if self.page == 23 {
+                let note = ui::Text::<64>::new("ab𐐀مرحبا\nend").unwrap();
+                ui.scene_selection(7, 1, "Note", &note, 2..16, true, 128, &Space);
+            }
+            else if self.page == 24 { ui.scene_action(8, 3, false, 120, &Space); }
+            else if self.page == 25 { ui.scene_action(9, 4, false, 120, &Space); }
             else if self.page == 20 || self.page == 21 {
                 let next = self.page == 20;
                 ui.carousel(if next { 0 } else { 1 }, if next { 1 } else { 0 });

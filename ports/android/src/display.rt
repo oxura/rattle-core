@@ -302,7 +302,10 @@ impl Display {
         if font >= 512 || !self.number(h, text, font, align, color, rect, scale)? {
             let i = self.mask(h, text, font, (scale * rect[2] + 0.5) as i32)?;
             let mask = &self.masks[i];
-            self.draw(6 + align, rect, color, color, 0.0, 0.0, Sample::Mask(mask.xy, mask.size))?;
+            // StaticLayout positions wrapped lines itself. A cropped single
+            // line still needs logical start/end resolved in its paragraph.
+            let edge = if mask.advance >> 31 != 0 { 2 - align } else { align };
+            self.draw(6 + edge, rect, color, color, 0.0, 0.0, Sample::Mask(mask.xy, mask.size))?;
         }
         Some(())
     }
@@ -350,23 +353,34 @@ impl Display {
             self.commands.truncate(at);
             return Some(());
         }
-        // Half-resolution scratch, clipped to the kernel footprint plus
-        // bilinear guards. Both rectangles use bottom-left framebuffer Y.
-        let pad = f32::from_bits(q[9]) + 6.0;
-        let w = (h.width as u32 + 1) / 2;
-        let height = (h.height as u32 + 1) / 2;
-        let left = ((x - pad) * 0.5) as u32;
-        let bottom = ((h.height as f32 - lower - pad) * 0.5) as u32;
-        let right = (((right + pad) * 0.5) as u32 + 1).min(w);
-        let top = (((h.height as f32 - y + pad) * 0.5) as u32 + 1).min(height);
+        // Allocate two local scratch targets, not two screen-sized ones.
+        // The halo includes both bilinear footprints. Keep origins integral
+        // on the downsample grid so scrolling cannot move the blur kernel.
+        let radius = f32::from_bits(q[9]);
+        let factor = if radius >= 40.0 { 4u32 } else { 2u32 };
+        let pad = radius + 3.0 * factor as f32;
+        let axis = |lo: f32, hi: f32, size: u32| {
+            let grid = (size + factor - 1) / factor;
+            // Round the span, not the origin. Pan and scroll then need no reallocation.
+            let span = ((((hi - lo + 2.0*pad) / factor as f32) as u32 + 32) & !31).min(grid);
+            let start = (((lo - pad) / factor as f32) as u32).min(grid - span);
+            (start, start + span, grid)
+        };
+        let (left, right, w) = axis(x, right, h.width as u32);
+        let (bottom, top, height) = axis(h.height as f32 - lower, h.height as f32 - y, h.height as u32);
         let [vx, vy, vw, vh, layer] = self.viewport;
         let sx = |x| vx + (x * vw + w / 2) / w;
         let sy = |y| vy + (y * vh + height / 2) / height;
+        let width = right - left;
+        let rows = top - bottom;
+        // Unused UV lanes of a backdrop carry the crop's left and bottom.
+        self.commands[at+7] |= left << 16;
+        self.commands[at+8] = bottom << 16;
         self.commands[at] = 13;
         self.commands[at + 1] = layer;
         self.commands[at + 2] = 24 * 4;
-        self.commands.extend_from_slice(&[vx, vy, vw, vh, w, height,
-            sx(left), sy(bottom), sx(right), sy(top), left, bottom, right, top]);
+        self.commands.extend_from_slice(&[vx, vy, vw, vh, width, rows,
+            sx(left), sy(bottom), sx(right), sy(top), 0, 0, width, rows]);
         Some(())
     }
     fn solid(&mut self, rect: [f32; 4], color: u32, radius: f32) -> Option<()> {
@@ -413,7 +427,7 @@ impl Display {
     }
     fn paint(&mut self, h: &Host, page: &Page, r: &Row, selected: bool, scale: f32) -> Option<()> {
         let mut data = page.parts(r);
-        if r.kind == 49 { record(&mut data)?; record(&mut data)?; }
+        if matches!(r.kind, 42 | 49 | 69) { record(&mut data)?; record(&mut data)?; }
         let mut inverse = false;
         while !data.is_empty() {
             let (op, xy, size, p) = record(&mut data)?;

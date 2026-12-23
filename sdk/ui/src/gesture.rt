@@ -12,6 +12,8 @@ pub enum Gestures {
     Vertical,
     /// One-finger free drag or two-finger centroid pan and pinch.
     PanZoom,
+    /// Moving before a 350 ms hold scrolls the page; moving after it drags the item.
+    HoldDrag,
 }
 
 #[derive(Clone, Copy)]
@@ -38,6 +40,11 @@ pub struct Gesture {
     pub vx: f32, pub vy: f32,
     /// Cumulative finger separation ratio, initially 1.0.
     pub scale: f32,
+    /// Position of the finger or two-finger centroid in viewport dp.
+    pub x: f32, pub y: f32,
+    /// Translation component of the cumulative pinch transform. For a point
+    /// at the start of this gesture: screen_x = old_x * scale + translate_x.
+    pub translate_x: f32, pub translate_y: f32,
     /// Contacts in the sample, before any lift.
     pub fingers: u32,
     /// Only on Release of a directional single-finger drag.
@@ -145,7 +152,7 @@ pub(crate) struct Capture {
     dp: f32, slop: f32,
     id: i32, other: i32,
     x: f32, y: f32, time: u32,
-    multi: bool, span: f32, base: f32,
+    multi: bool, span: f32, base: f32, started: u32,
 }
 
 fn magnitude(n: f32) -> f32 { if n < 0.0 { -n } else { n } }
@@ -161,9 +168,10 @@ impl Capture {
         let dp = 160.0 / dpi as f32;
         let slop = ((dpi + 10) / 20).max(1) as f32 * dp;
         Self { key, mode, dp, slop, id: p.id, other: -1, x: p.x as f32, y: p.y as f32,
-            time: p.now, multi: false, active: false, span: 0.0, base: 1.0,
+            time: p.now, multi: false, active: false, span: 0.0, base: 1.0, started: p.now,
             event: Gesture { phase: GesturePhase::Drag, dx: 0.0, dy: 0.0, vx: 0.0, vy: 0.0,
-                scale: 1.0, fingers: 1, swipe: None } }
+                scale: 1.0, x: p.x as f32 * dp, y: p.y as f32 * dp,
+                translate_x: 0.0, translate_y: 0.0, fingers: 1, swipe: None } }
     }
 
     pub fn step(&mut self, p: Sample, up: bool) -> Delivery {
@@ -183,6 +191,8 @@ impl Capture {
             self.time = p.now;
             e.vx = 0.0;
             e.vy = 0.0;
+            e.x = x * self.dp;
+            e.y = y * self.dp;
             e.fingers = 2;
             return Delivery::Pending;
         }
@@ -208,6 +218,7 @@ impl Capture {
         self.x = x;
         self.y = y;
         e.fingers = if two { 2 } else { 1 };
+        let old_scale = e.scale;
         let mut pinch = false;
         if two {
             let span = p.span();
@@ -216,7 +227,10 @@ impl Capture {
             if self.span * self.dp < self.slop { self.span = span; }
             else {
                 pinch = magnitude(span - self.span) * self.dp > self.slop;
-                if self.active || pinch { e.scale = self.base * span / self.span; }
+                if self.active || pinch {
+                    let scale = self.base * span / self.span;
+                    e.scale = if scale < 0.001 { 0.001 } else if scale > 1000.0 { 1000.0 } else { scale };
+                }
             }
             if p.change == 2 {
                 self.id = p.id;
@@ -228,11 +242,21 @@ impl Capture {
                 e.vy = 0.0;
             }
         }
+        // Compose around the previous centroid, never around (0, 0). A
+        // contact joining/leaving rebases the anchor without moving content.
+        let ratio = e.scale / old_scale;
+        e.translate_x = x*self.dp + (e.translate_x - e.x)*ratio;
+        e.translate_y = y*self.dp + (e.translate_y - e.y)*ratio;
+        e.x = self.x*self.dp;
+        e.y = self.y*self.dp;
         if !self.active {
             let ax = magnitude(e.dx);
             let ay = magnitude(e.dy);
             if ax <= self.slop && ay <= self.slop && !pinch {
                 return if !up { Delivery::Pending } else if self.multi { Delivery::Cancel } else { Delivery::Page };
+            }
+            if matches!(self.mode, Gestures::HoldDrag) && p.now.wrapping_sub(self.started) < 350 {
+                return Delivery::Page;
             }
             if matches!(self.mode, Gestures::Horizontal) && ay >= ax
                 || matches!(self.mode, Gestures::Vertical) && ax > ay { return Delivery::Page; }

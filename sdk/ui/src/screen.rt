@@ -191,6 +191,12 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.append(value);
     }
 
+    pub(crate) fn editor_selection(&mut self, key: u32, message: M, title: &str, value: &str,
+                                   limit: u32, multiline: bool, start: u32, end: u32) {
+        self.editor_data(key, message, title, value, limit, if multiline { 6 } else { 4 });
+        self.out.word(start | (end << 16));
+    }
+
     pub(crate) fn meter(&mut self, xy: u32, size: u32, percent: u32, color: u32, duration: u16) {
         self.widget(51, xy, size, "");
         self.out.word(percent | ((duration as u32) << 16));

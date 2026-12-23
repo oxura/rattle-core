@@ -254,29 +254,51 @@ fn replay<'a>(map: &mut Remap, types: &mut Types<'_>, global: &mut Interner, byt
 
 // Retain the encoded record itself. A hit needs one contiguous copy, not
 // seven buffer appends and a second serialization of its length prefixes.
-type Index<'a> = HashMap<(u64, &'a [u8]), (&'a [u8], &'a [u8], &'a [u8])>;
+type Key<'a> = (u64, &'a [u8]);
+type Record<'a> = (&'a [u8], &'a [u8], &'a [u8]);
 
-#[partial]
-fn index<'a>(bytes: &'a [u8], expected: &[u8]) -> Option<Index<'a>> {
-    if expected.is_empty() || bytes.len() > MAX_CACHE_BYTES { return None; }
-    let payload = encoding::strip_checksum(bytes).ok()?;
-    let mut input = Decoder::new(payload.strip_prefix(expected)?);
-    let mut found = HashMap::new();
-    while input.len() > 0 {
-        if found.len() >= MAX_FUNCTIONS { return None; }
-        let start = payload.len() - input.len();
+// A resident app normally visits the same functions in discovery order.
+// Decode that stream in place, indexing only the suffix after a divergence.
+// Identity still includes every type argument, body byte and layout input.
+#[derive(Drop)]
+struct Previous<'a> {
+    remaining: &'a [u8],
+    by_key: HashMap<Key<'a>, Record<'a>>,
+}
+
+impl<'a> Previous<'a> {
+    fn next(&mut self) -> Option<(Key<'a>, Record<'a>)> {
+        let bytes = self.remaining;
+        self.remaining = &[];
+        let mut input = Decoder::new(bytes);
         let id = u64::decode(&mut input).ok()?;
         let args = input.read_bytes().ok()?;
         let body = input.read_bytes().ok()?;
         let code = input.read_bytes().ok()?;
-        found.insert((id, args), (body, code, &payload[start..payload.len() - input.len()]));
+        let (raw, rest) = bytes.split_at(bytes.len() - input.len());
+        self.remaining = rest;
+        Some(((id, args), (body, code, raw)))
     }
-    Some(found)
+
+    #[partial]
+    fn find(&mut self, key: Key<'_>) -> Option<Record<'a>> {
+        if !self.remaining.is_empty() {
+            let (first, record) = self.next()?;
+            if first == key { return Some(record); }
+            self.by_key.insert(first, record);
+            while !self.remaining.is_empty() {
+                if self.by_key.len() >= MAX_FUNCTIONS { self.remaining = &[]; return None; }
+                let (id, value) = self.next()?;
+                self.by_key.insert(id, value);
+            }
+        }
+        self.by_key.get(&key).copied()
+    }
 }
 
 #[derive(Drop)]
 pub(super) struct Cache<'a> {
-    previous: Index<'a>,
+    previous: Previous<'a>,
     // A run of identical records can borrow the validated old prefix. Only
     // an actual difference requires allocating and copying the next image.
     prefix: &'a [u8],
@@ -294,8 +316,11 @@ impl<'a> Cache<'a> {
     pub(super) fn new(bytes: &'a [u8], crates: &[Unit], name: &str, limits: CompilationConfig,
                       foreign: &HashMap<u64, Crossing>, resident: bool) -> Self {
         let next = context(crates, name, limits, foreign, if resident { 0 } else { bytes.len() });
-        let previous = index(bytes, &next).unwrap_or_else(HashMap::new);
-        let prefix = if resident && !previous.is_empty() { &bytes[next.len()..bytes.len()-8] } else { &[] };
+        let remaining = if next.is_empty() || bytes.len() > MAX_CACHE_BYTES { &[][..] } else {
+            encoding::strip_checksum(bytes).ok().and_then(|p| p.strip_prefix(next.as_slice())).unwrap_or(&[])
+        };
+        let previous = Previous { remaining, by_key: HashMap::new() };
+        let prefix = if resident { remaining } else { &[] };
         let map = Remap { functions: Vec::new(), adapters: Vec::new(), syscalls: Vec::new(), fixups: Vec::new() };
         Cache { previous, prefix, matched: 0, next, fresh: Vec::new(), map, saved: 0, reused: 0, emitted: 0 }
     }
@@ -310,7 +335,7 @@ impl<'a> Cache<'a> {
         // from every encoded PackedFunction, including a zero-statement one.
         let body = if pinned { Vec::new() } else { encoding::to_payload(packed) };
         let mut encoded = None;
-        let code = if let Some(&(old, code, raw)) = self.previous.get(&key) && old == body.as_slice() {
+        let code = if let Some((old, code, raw)) = self.previous.find(key) && old == body.as_slice() {
             self.reused += 1;
             encoded = Some(raw);
             code

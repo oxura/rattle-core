@@ -304,13 +304,17 @@ pub struct Row {
     parts: Parts,
 }
 
+// Prefix sums only at height changes. The host can jump to the last item
+// without laying out the intervening rows or allocating a per-item table.
+struct Run { first: u32, offset: i32, height: u32, step: i32 }
+
 pub struct Page {
     pub id: u32, pub color: u32, pub layer: u8, pub rows: Vec<Row>,
     pub back: Option<usize>, pub bar: i32, pub scroll: i32, pub extent: i32,
     pub carousel: [u32; 2],
     pub padding: i32, pub peek: i32, pub count: u32, pub step: i32, pub list_top: i32,
     pub first: u32, pub labels: Vec<usize>, pub text: Vec<u8>,
-    rich: u32, prefix: usize,
+    rich: u32, prefix: usize, runs: Vec<Run>,
     pub revision: u64, pub images: usize, pub groups: Vec<Group>,
     meters: Tracks<Value>, motions: Tracks<Transform>,
     commands: Vec<u8>,
@@ -321,7 +325,7 @@ impl Page {
         Self { id: 0, color: 0, layer: 35, rows: Vec::new(), back: None, bar: 0, scroll: 0,
                extent: 0, padding: 0, peek: 0, count: 0, step: 0, list_top: 0, first: 0,
                labels: Vec::new(), text: Vec::new(), commands: Vec::new(), revision: 0, images: 0,
-               rich: 0, prefix: 0, carousel: [0; 2],
+               rich: 0, prefix: 0, runs: Vec::new(), carousel: [0; 2],
                groups: Vec::new(), meters: Tracks::new(), motions: Tracks::new() }
     }
 
@@ -376,6 +380,7 @@ impl Page {
             self.count = 0;
             self.step = 0;
             self.rich = 0;
+            self.runs.clear();
             self.labels.clear();
             self.text.clear();
             self.padding = h.px(match self.layer { 46 => 28, 47 => 16, _ => 12 });
@@ -430,19 +435,32 @@ impl Page {
                 self.groups.push(Group { slot, start: index, end: index, revision: self.revision });
                 continue;
             }
-            if !self.groups.is_empty() && matches!(kind, 45 | 48 | 65) { return None; }
-            if kind == 48 || kind == 65 {
-                if kind == 65 {
+            if !self.groups.is_empty() && matches!(kind, 45 | 48 | 65 | 68) { return None; }
+            if matches!(kind, 48 | 65 | 68) {
+                if kind == 65 || kind == 68 {
                     if token & 65535 < 48 || token >> 16 >= 8 { return None; }
                     self.prefix = self.rows.len();
                     self.rich = token;
+                    if kind == 68 {
+                        if token > 65535 || extra.len() % 8 != 0 { return None; }
+                        self.runs.push(Run { first: 0, offset: 0, height: token, step: h.px(token).max(1) });
+                        for pair in extra.as_chunks::<8>().0 {
+                            let first = word(pair);
+                            let height = word(&pair[4..]);
+                            let last = self.runs.last()?;
+                            if first <= last.first || first >= key || !(48..=65535).contains(&height) { return None; }
+                            let offset = last.offset as i64 + (first - last.first) as i64 * last.step as i64;
+                            if offset > 2147418111 { return None; }
+                            self.runs.push(Run { first, offset: offset as i32, height, step: h.px(height).max(1) });
+                        }
+                    }
                 } else if token > 65535 { return None; }
                 if patch || self.layer != 35 || self.bar != 0 || key >= 1 << 24 || token == 0 { return None; }
                 self.step = h.px(token & 65535).max(1);
                 self.count = key;
                 continue;
             }
-            if !matches!(kind, 23 | 24 | 33 | 34 | 42..=45 | 49) { return None; }
+            if !matches!(kind, 23 | 24 | 33 | 34 | 42..=45 | 49 | 69) { return None; }
             let (op, size, height, _) = record(data)?;
             if op != 25 || height == 0 || height > 65535 || size & 65535 == 0 { return None; }
             let column = size >> 16 & 255;
@@ -452,8 +470,8 @@ impl Page {
                 if extra.len() < 8 { return None; }
                 (word(extra), word(&extra[4..]))
             } else { (0, 0) };
-            // Keep the editor metadata with its retained row, not in model scratch.
-            let start = if kind == 49 { control } else { frame.len() - data.len() };
+            // Retain labels and editor metadata independently of model scratch.
+            let start = if matches!(kind, 42 | 49 | 69) { control } else { frame.len() - data.len() };
             let mut image = false;
             let mut target = None;
             while matches!(data.first(), Some(26..=32 | 36..=41 | 50 | 51 | 55 | 59..=61)) {
@@ -549,7 +567,9 @@ impl Page {
             if key != 0 && !self.rows.iter().any(|row| row.key == key && row.kind == 33) { return None; }
         }
         let lines = (self.count + self.columns() - 1) / self.columns();
-        let end = y as i64 + lines as i64 * self.step as i64;
+        let end = y as i64 + if let Some(last) = self.runs.last() {
+            last.offset as i64 + (self.count - last.first) as i64 * last.step as i64
+        } else { lines as i64 * self.step as i64 };
         if end > 2147418111 { return None; }
         self.extent = end as i32 + self.padding;
         self.scroll = self.scroll.min(self.limit(h));
@@ -602,11 +622,17 @@ impl Page {
         self.images = images;
         for i in begin..end {
             if i >= old && i < limit { continue; }
-            let mut data = h.bytes(h.model(28, i, self.rich) as usize)?;
+            let (spec, top, step) = if self.runs.is_empty() {
+                (self.rich, self.list_top + (i / columns) as i32 * self.step, self.step)
+            } else {
+                let run = &self.runs[self.runs.partition_point(|r| r.first <= i) - 1];
+                (run.height, self.list_top + run.offset + (i-run.first) as i32 * run.step, run.step)
+            };
+            let mut data = h.bytes(h.model(28, i, spec) as usize)?;
             let (kind, size, height, _) = record(&mut data)?;
             let column = i % columns;
             let width = size & 65535;
-            if kind != 25 || width == 0 || height != self.rich & 65535
+            if kind != 25 || width == 0 || height != spec & 65535
                 || size >> 16 != (column | ((columns - 1) << 8)) { return None; }
             let parts = data.strip_suffix(&[0])?;
             let mut check = parts;
@@ -617,9 +643,9 @@ impl Page {
                 if !matches!(op, 26..=32 | 36..=41 | 50 | 55 | 59..=61) { return None; }
             }
             if image { self.images += 1; }
-            let top = self.list_top + (i / columns) as i32 * self.step;
+
             self.rows.push(Row { kind: 65, key: 0x0100_0000 + i, token: i + 1, checked: false,
-                value: 0, max: 0, width, height, column, columns, top, bottom: top + self.step,
+                value: 0, max: 0, width, height, column, columns, top, bottom: top + step,
                 image, shared: false, meter: NONE, motion: NONE, parts: Parts::Edited(parts.to_vec()) });
         }
         if begin < old { self.rows[self.prefix..].sort_unstable_by_key(|r| r.token); }
@@ -632,9 +658,15 @@ impl Page {
     // sub-row moves and request no more than 64 strings per dispatch.
     pub fn populate(&mut self, h: &Host) -> Option<()> {
         if self.count == 0 { return Some(()); }
-        let begin = ((self.scroll - self.list_top).max(0) / self.step) as u32;
-        let stop = (((self.scroll + h.height - self.list_top).max(0) + self.step - 1) / self.step) as u32;
-        let stop = stop.min(self.count);
+        let line = |pixel: i32| {
+            let offset = (pixel - self.list_top).max(0);
+            if self.runs.is_empty() { return (offset / self.step) as u32; }
+            let run = &self.runs[self.runs.partition_point(|r| r.offset <= offset) - 1];
+            run.first + ((offset - run.offset) / run.step) as u32
+        };
+        let begin = line(self.scroll);
+        let bottom = self.scroll + h.height;
+        let stop = if bottom <= self.list_top { 0 } else { (line(bottom-1)+1).min(self.count) };
         if self.rich != 0 {
             let columns = self.columns();
             // A focused row can end exactly at the viewport boundary.

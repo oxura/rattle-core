@@ -46,8 +46,11 @@ void main() {
 #endif
     extent = rect.zw;
     if (mode == 5.0) {
-        texel = point / viewport;
-#ifndef VULKAN
+        vec2 grid = ceil(viewport / (params.y >= 40.0 ? 4.0 : 2.0));
+        vec2 sampleAt = point / viewport;
+        sampleAt.y = 1.0 - sampleAt.y;
+        texel = (sampleAt * grid - data.yw) / vec2(textureSize(atlas, 0));
+#ifdef VULKAN
         texel.y = 1.0 - texel.y;
 #endif
     } else if (mode == 6.0) {

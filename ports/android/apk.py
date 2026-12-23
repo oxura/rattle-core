@@ -48,7 +48,8 @@ KIT = ROOT / 'sdk/android/host'
 PACKAGED = KIT.parent.is_dir()
 HOST_STAMP = KIT.parent / 'host.sha256'
 TEXT_ROOT = OUT
-DEVICE = {'camera': 1, 'gallery': 2, 'notifications': 4, 'location': 8, 'maps': 16}
+DEVICE = {'camera': 1, 'gallery': 2, 'notifications': 4, 'location': 8, 'maps': 16, 'accessibility': 32}
+BRIDGE = [PORT / 'src/DeviceActivity.java', PORT / 'src/SceneAccess.java']
 CAPABILITIES = frozenset(('sqlite', 'internet', 'cleartext', *DEVICE))
 sys.path.insert(0, str(ROOT / 'ports/arm64'))
 import build as arm64
@@ -173,7 +174,7 @@ def runtime_graph(backend):
     dev = arm64.dev
     entry, gpu = dev.Target('', 'android_entry'), dev.Target('', 'scene_gpu')
     return [(entry, '/src/ports/android/src/model.rt', [dev.CORE, dev.STD]),
-            (gpu, f'/src/ports/android/src/{backend}.rt', [dev.CORE]),
+            (gpu, f'/src/ports/android/src/{backend}.rt', [dev.CORE, dev.STD]),
             (dev.Target('', 'native_activity'), '/src/ports/android/src/native.rt', [dev.CORE, dev.STD, entry, gpu])]
 
 
@@ -593,20 +594,20 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
 
 
 def bridge_digest(data):
-    return hashlib.sha256(incremental.digest(PORT / 'src/DeviceActivity.java') + data).hexdigest()
+    return hashlib.sha256(b''.join(incremental.digest(path) for path in BRIDGE) + data).hexdigest()
 
 
 def runtime_dex(work, resources=None):
     # The widget host and the optional NativeActivity callback bridge
     # are disjoint. Ordinary native apps include neither.
-    bridge = PORT / 'src/DeviceActivity.java'
+
     packaged = ROOT / 'sdk/android/device.dex'
     if resources is None and packaged.is_file() and packaged.with_suffix('.sha256').is_file():
         data = packaged.read_bytes()
         if bridge_digest(data) == packaged.with_suffix('.sha256').read_text().strip():
             return data
-    sources = [bridge] if resources is None else [
-        *sorted(p for p in (PORT / 'src').glob('*.java') if p != bridge), resources]
+    sources = BRIDGE if resources is None else [
+        *sorted(p for p in (PORT / 'src').glob('*.java') if p not in BRIDGE), resources]
     javac, java = jdk('javac').resolve(), jdk('java').resolve()
     digest = hashlib.sha256()
     for path in (Path(__file__), *sources, ANDROID, D8, java, javac, javac.parents[1] / 'release'):

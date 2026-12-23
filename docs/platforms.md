@@ -110,6 +110,22 @@ In the [installed kit](installation.md#move-the-android-sdk-to-another-machine),
 
 For optimized builds the APK builder runs the original compiler's MIR optimizer and checks its rewrites against the input bodies. This does not use the x86-only optimizing machine-code backend. Compare with `./ports/android/apk.py examples/tasks.rt --no-optimize` when investigating size or code generation; both commands replace the same output APK. Rebuild the cross-linker with `./ports/arm64/setup.sh` if coming from an older checkout.
 
+### Native scenes and accessibility (source checkout, rc.6)
+
+```sh
+cd examples/lighttable
+../../rattle run android --images ../fieldbook-images
+```
+
+Lighttable is a contact sheet, not a benchmark of 30,000 unique decodes. Six local images repeat across 30,000 virtual frames. **Check exposures** starts two workers that count clipped frames from deterministic, simulated meter readings. Scrolling and opening a photo remain available; leaving the list cancels outstanding work. Pinch a preview, change **Zoom** or tap to reset. **Collection notes** opens a bilingual field with the first line selected.
+
+Set `accessibility = true` in `rattle.toml` to include the Android bridge (DEX; requires the NDK when building a custom host). When an accessibility service is enabled, the foreground page supplies virtual nodes for visible rows. Labels, alternative text, checked state, selected tabs and slider ranges come from the scene. A service can focus, click, scroll, expand a section, or adjust a slider. A displayed sheet hides the page behind it. A stale snapshot cannot send a click to a replacement page. An editor uses Android's own text controls. Provide labels and non-gesture alternatives: a decorative vector or a gesture itself does not describe an action.
+
+- `ui.variable_list(count, first_height, &[(index, height), ...])` uses the same item callbacks and restrictions as `virtual_list`. Each boundary changes the height in dp from that index onward. Use strictly increasing, nonzero indices below `count` and heights of at least 48 dp. Only height changes and a window of rows are retained.
+- `ui.disclosure(key, message, theme, label, expanded)` emits a header. Draw its contents when expanded and return `Reply::RENDER` on toggle. `Gestures::HoldDrag` leaves movement before 350 ms to the page. `Gesture.x/y` are viewport coordinates in dp. For a pinch, transform a point with `x * scale + translate_x` and `y * scale + translate_y`.
+- `ui.scene_selection(key, message, title, &value, start..end, multiline, height, &face)` takes ordered UTF-8 byte boundaries, not character indices. An empty range positions the caret. An ordinary text field uses the tap and Android text layout. Single-line start/end alignment follows paragraph direction; this does not mirror the whole scene.
+- GLES can scissor a single window batch to the union of changed bands since that back buffer was last used (ages 1–4). Unknown history, transitions, multi-batch scenes and Vulkan use full draws. Both renderers downsample the backdrop's padded footprint by two, or four for blur radii of at least 40 physical pixels.
+
 ### NativeActivity without application DEX
 
 For a scene-only application, build the same Rattle source with `--native` after running `./ports/arm64/setup.sh`. The resulting package can coexist with the default app. It has its own data directory; installing one does not migrate the other's data.

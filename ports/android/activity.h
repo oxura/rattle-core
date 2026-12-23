@@ -29,6 +29,12 @@ struct host {
 #endif
 #ifdef RATTLE_DEVICE
     void *device;
+#if RATTLE_DEVICE & 32
+    int access_fd;
+    bool access_enabled;
+    uint32_t access_serial;
+    jmethodID publish;
+#endif
 #endif
 #ifdef RATTLE_SQLITE
     jobject database;

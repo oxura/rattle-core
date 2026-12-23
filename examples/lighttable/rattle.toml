@@ -1,0 +1,5 @@
+name = "lighttable"
+package = "org.oxura.lighttable"
+version_code = 1
+version_name = "1.0"
+accessibility = true

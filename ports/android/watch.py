@@ -402,7 +402,7 @@ def changes(images):
 def platform_key(translator):
     port = apk.PORT
     ui = apk.ROOT / 'sdk/ui'
-    paths = [*port.glob('*.c'), *port.glob('*.h'), *(port / 'src').rglob('*.rt'), port / 'src/DeviceActivity.java',
+    paths = [*port.glob('*.c'), *port.glob('*.h'), *(port / 'src').rglob('*.rt'), *apk.BRIDGE,
              ui / 'BUILD.bazel', *(ui / 'src').rglob('*.rt'), apk.arm64.LINKER,
              apk.arm64.OUT / 'listings.rt',
              *(apk.arm64.dev.SDK / 'lib').glob('*.rt?')]

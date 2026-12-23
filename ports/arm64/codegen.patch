@@ -1231,7 +1231,7 @@
              if rd != XZR && use_of & DEST != 0 {
                  let bits = result_bits(*word, &regs, start);
                  if let Some(value) = regs.get_mut(rd as usize) {
-@@ -150,12 +276,14 @@
+@@ -150,12 +276,15 @@
                      }
                      value.set = stamp;
                      value.source = if copy { (*word >> 16) & 31 } else { XZR };
@@ -1244,13 +1244,57 @@
          self.fold_branches(&targets, &mut remove);
 +        if doubles < 2 { self.remove_dead(&targets, &mut remove, &mut []); }
 +        self.drop_empty_frame(entry, &mut remove);
++        self.pair_stack(&targets, &mut remove);
          let mut now = Vec::with_capacity(self.words.len().wrapping_add(1));
          let mut out = Vec::with_capacity(self.words.len());
          for (pc, &word) in self.words.iter().enumerate() {
-@@ -168,23 +296,157 @@
+@@ -168,23 +297,200 @@
          if doubles >= 2 { self.keep_doubles(); }
      }
  
++    // Only pair stack locations, never externally visible or volatile data.
++    // AArch64 LDP/STP take a signed, scaled seven-bit displacement. Both
++    // addresses must be immediate, aligned and based on the same SP or FP.
++    fn pair_stack(&mut self, targets: &[bool], remove: &mut [bool]) {
++        let mut previous: Option<(usize, u32, i32)> = None;
++        for pc in 0..self.words.len() {
++            if targets[pc] { previous = None; }
++            if remove[pc] { continue; }
++            let w = self.words[pc];
++            let base = (w >> 5) & 31;
++            if (base != SP && base != FP) || w >> 30 < 2 {
++                previous = None;
++                continue;
++            }
++            let shift = w >> 30;
++            let offset = match w & 0x3fc0_0000 {
++                0x3900_0000 | 0x3940_0000 => ((w >> 10) & 4095) as i32,
++                0x3800_0000 | 0x3840_0000 if w & 0x20_0c00 == 0 => {
++                    let bytes = (((w >> 12) & 511) ^ 256) as i32 - 256;
++                    if bytes & ((1 << shift) - 1) != 0 { previous = None; continue; }
++                    bytes / (1 << shift)
++                }
++                _ => { previous = None; continue; }
++            };
++            let load = w & 0x0040_0000;
++            let reg = w & 31;
++            if let Some((at, first, pos)) = previous {
++                let src = first & 31;
++                let lo = pos.min(offset);
++                if (first ^ w) & 0xc040_03e0 == 0 && (-64..64).contains(&lo)
++                    && (pos - offset).abs() == 1 && (load == 0 || src != base && src != reg) {
++                    let (a, b) = if pos < offset { (src, reg) } else { (reg, src) };
++                    self.words[at] = 0x2900_0000 | ((w & 0x4000_0000) << 1) | load
++                        | ((((lo + 128) as u32) & 127) << 15) | (b << 10) | (base << 5) | a;
++                    remove[pc] = true;
++                    previous = None;
++                    continue;
++                }
++            }
++            previous = Some((pc, w, offset));
++        }
++    }
++
 +    // After promotion, many small record accessors only operate on incoming
 +    // registers. Require a straight-line leaf: the only branch and relocation
 +    // must be the prologue's stack check. Unknown encodings retain the frame.
@@ -1415,7 +1459,7 @@
              }
          }
      }
-@@ -196,11 +458,14 @@
+@@ -196,11 +502,14 @@
          let kind = match branch.kind {
              BranchKind::Test(nz) => BranchKind::Test(!nz),
              BranchKind::Flags(code) => BranchKind::Flags(code ^ 1),
@@ -1431,7 +1475,7 @@
          if next.word_idx != pc.wrapping_add(1) || *targets.get(next.word_idx)? { return None; }
          if *self.labels.get(branch.label)? != Some(pc.wrapping_add(2)) { return None; }
          let target = (*self.labels.get(next.label)?)?;
-@@ -215,13 +480,14 @@
+@@ -215,13 +524,14 @@
          while let Some(branch) = self.patches.get(index).copied() {
              index = index.wrapping_add(1);
              let pc = branch.word_idx;

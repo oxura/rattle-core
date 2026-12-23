@@ -873,7 +873,7 @@ static bool backdrop(struct renderer *v, const uint32_t *p) {
     float radius;
     memcpy(&radius, p + 9, sizeof radius);
     for (int i = 0; i < 2; i++) {
-        float step[4] = {0, 0, radius * 0.5f, 0};
+        float step[4] = {0, 0, radius / (radius >= 40.f ? 4.f : 2.f), 0};
         step[i] = 1.f / (i ? size.height : size.width);
         v->target = v->backdrop[1-i];
         v->clearing = true;

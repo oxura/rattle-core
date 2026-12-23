@@ -29,6 +29,7 @@ struct line {
     struct mark marks[GLYPHS];
     unsigned count;
     int left, top, right, bottom, pen, spacing;
+    bool rtl;
 };
 
 static FT_Error load_face(FTC_FaceID id, FT_Library library, void *context, FT_Face *out) {
@@ -186,6 +187,7 @@ static bool layout(struct text *t, struct line *line, const SBCodepointSequence 
     SBScriptLocatorRef scripts = SBScriptLocatorCreate();
     bool ok = false;
     if (!visual || !scripts) goto done;
+    line->rtl = (SBParagraphGetBaseLevel(p) & 1) != 0;
     SBScriptLocatorLoadCodepoints(scripts, seq);
     struct span spans[SPANS];
     unsigned count = 0;
@@ -278,7 +280,7 @@ uint64_t text_mask(struct host *h, const uint8_t *bytes, unsigned n, int style, 
     h->pixels = t->pixels;
     h->stride = w + 2;
     h->rows = rows + 2;
-    result = (uint64_t)line.pen << 32 | (unsigned)rows << 16 | (unsigned)w;
+    result = (uint64_t)line.rtl << 63 | (uint64_t)line.pen << 32 | (unsigned)rows << 16 | (unsigned)w;
 done:
     for (unsigned i = 0; i < line.count; ++i) FTC_Node_Unref(line.marks[i].pin, t->manager);
     return result;

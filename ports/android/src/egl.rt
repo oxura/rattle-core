@@ -20,6 +20,7 @@ unsafe extern "C" {
     fn eglCreateWindowSurface(display: Handle, config: Handle, window: Handle, attrs: *const i32) -> Handle;
     fn eglMakeCurrent(display: Handle, draw: Handle, read: Handle, context: Handle) -> u32;
     fn eglSwapBuffers(display: Handle, surface: Handle) -> u32;
+    fn eglQuerySurface(display: Handle, surface: Handle, key: i32, value: *mut i32) -> u32;
     fn eglGetError() -> i32;
     fn eglDestroySurface(display: Handle, surface: Handle) -> u32;
     fn eglDestroyContext(display: Handle, context: Handle) -> u32;
@@ -61,6 +62,18 @@ impl Window {
             self.surface = eglCreateWindowSurface(d, config, self.native, core::ptr::null());
             !self.surface.is_null() && eglMakeCurrent(d, self.surface, self.surface, self.context) != 0
         }
+    }
+
+    pub fn age(&self) -> Option<usize> {
+        // EGL_EXT_buffer_age. Unknown age (0) needs a complete first draw.
+        let mut age = 0;
+        unsafe {
+            if eglQuerySurface(self.display, self.surface, 0x313d, &mut age) == 0 {
+                eglGetError(); // unsupported attribute, not a swap error
+                return None;
+            }
+        }
+        Some(age as usize)
     }
 
     pub unsafe fn present(&self) -> u64 {

@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A virtual contact sheet. Six bundled illustrations stand in for 30,000
+//! captures. The two workers analyse generated meter readings, not pixels.
+#![dialect(Rust)]
+use ui::{Application, Event, Gesture, GesturePhase, Gestures, Reader, Reply, Screen, Task, Writer};
+use ui::controls::{Button, Theme, solid};
+use ui::motion::{Animation, Motion};
+use ui::scene::{Align::*, Cell, Element::*, Style, Weight};
+
+const COUNT: usize = 30000;
+const PHOTOS: [(&str, &str); 6] = [
+    ("Lofoten", "lofoten.png"), ("Dolomites", "dolomites.jpg"), ("Bled", "bled.png"),
+    ("Sahara", "sahara.webp"), ("Yosemite", "yosemite.jpg"), ("Fuji", "fuji.webp"),
+];
+
+pub struct App {
+    frame: Option<usize>,
+    expanded: bool,
+    note: ui::Text<512>,
+    drag: Option<Gesture>,
+    zoom: u32,
+    reviewed: usize,
+    clipped: u32,
+    pending: u32,
+}
+
+impl Application for App {
+    type Message = u32;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn init() -> Self {
+        Self { frame: None, expanded: false, note: ui::Text::new("ضوء الصباح\nMorning light").unwrap(),
+            drag: None, zoom: 0, reviewed: 0, clipped: 0, pending: 0 }
+    }
+    fn view(&self, ui: &mut Screen<u32>) {
+        let mut t = ui.theme();
+        t.accent = if ui.dark() { 0xfff3bd78 } else { 0xff99421e };
+        t.on_accent = if ui.dark() { 0xff351900 } else { 0xffffffff };
+        if !ui.dark() { t.canvas = 0xfff7f5f0; t.ink = 0xff292720; }
+        let Some(index) = self.frame else {
+            ui.themed_page(1, t);
+            ui.panel(1, ui.scaled(52), &Text(Style::Title, Start, t.ink, "Lighttable"));
+            let summary = ui::Text::<64>::number("30,000 frames  /  ", self.clipped, " clipped").unwrap();
+            let label = if self.pending != 0 { "Reading exposure meters" }
+                else if self.reviewed == COUNT { summary.as_str() } else { "30,000 frames  /  6 locations" };
+            ui.panel(2, ui.scaled(32), &Text(Style::Body, Start, t.muted, label));
+            ui.action_button(3, 1, t, Button::Primary, if self.pending != 0 { "Cancel scan" } else { "Check exposures" });
+            ui.panel(4, 18, &Inset(0, 7, &ProgressTo(self.reviewed as u32 / 300, t.accent, 280)));
+            ui.variable_list(COUNT, 150, &[(1, 92), (4, 128), (6, 88), (10000, 116), (20000, 104)]);
+            return;
+        };
+        if ui.changed_control().is_none() {
+            ui.themed_page(2, t);
+            ui.scene_action(1, 2, true, 52, &Text(Style::Action, Start, t.accent, "Back to collection"));
+            ui.panel(2, ui.scaled(52), &Text(Style::Title, Start, t.ink, PHOTOS[index % 6].0));
+        }
+        let height = ui.width().min(320) * 3 / 4;
+        let scale = 100 + self.zoom / 2;
+        let slot = height * scale / 100;
+        let pose = Motion { x: 0, y: ((slot - height) / 2) as i16, width: ui.width(), height,
+            scale: scale as u16, opacity: 255 };
+        ui.gesture_panel(3, 3, slot, pose, Animation::spring(320, 32), self.drag,
+            &Image(PHOTOS[index % 6].1, 16, "Preview. Tap to reset zoom"));
+        ui.slider(4, 4, t, "Zoom", self.zoom, 100);
+        if ui.changed_control().is_some() { return; }
+        ui.disclosure(5, 5, t, "Collection notes", self.expanded);
+        if self.expanded {
+            let note = self.note.as_str();
+            let end = note.find('\n').unwrap_or(note.len());
+            ui.scene_selection(6, 6, "Edit collection notes", &self.note, 0..end, true, 108,
+                &Surface(solid(t.surface, 12), &Inset(14, 10, &Paragraph(16, Weight::Regular, Start, t.ink, 4, note))));
+        }
+    }
+    fn list_item(&self, index: usize, t: Theme, draw: impl FnOnce(&ui::scene::Element)) {
+        let (name, asset) = PHOTOS[index % 6];
+        let number = ui::Text::<24>::number("Frame ", index as u32 + 1, "").unwrap();
+        let lines = [Cell(0, Space), Cell(28, Text(Style::Action, Start, t.ink, name)),
+            Cell(24, Text(Style::Note, Start, t.muted, number.as_str())), Cell(0, Space)];
+        let row = [Cell(112, Image(asset, 12, "Landscape")), Cell(0, Column(0, &lines))];
+        draw(&Inset(0, 5, &Surface(solid(t.surface, 16), &Inset(6, 6, &Row(16, &row)))));
+    }
+    fn select_item(&mut self, index: usize) -> Reply {
+        self.frame = Some(index);
+        self.pending = 0;
+        self.zoom = 0;
+        self.drag = None;
+        Reply::RENDER.cancel_group(1)
+    }
+    fn gestures(&self, msg: u32) -> Gestures {
+        if msg == 3 { Gestures::PanZoom } else { Gestures::None }
+    }
+    fn gesture(&mut self, _: u32, sample: Gesture) -> Reply {
+        if matches!(sample.phase, GesturePhase::Release) {
+            let scale = (1000 + self.zoom*5) as f32 * sample.scale;
+            self.zoom = ((scale - 1000.0) / 5.0) as u32;
+            self.zoom = self.zoom.min(100);
+        }
+        self.drag = if matches!(sample.phase, GesturePhase::Cancel) { None } else { Some(sample) };
+        Reply::PATCH
+    }
+    fn update(&mut self, event: Event<u32>) -> Reply {
+        match event {
+            Event::Press(1) if self.pending != 0 => { self.pending = 0; Reply::RENDER.cancel_group(1) }
+            Event::Press(1) => {
+                self.reviewed = 0;
+                self.clipped = 0;
+                self.pending = 2;
+                Reply::RENDER.run_in(1, 0, 1).run_in(1, 1, 2)
+            }
+            Event::Press(2) => { self.frame = None; Reply::RENDER }
+            Event::Press(3) => { self.zoom = 0; self.drag = None; Reply::PATCH }
+            Event::Slide(4, zoom) => { self.zoom = zoom; self.drag = None; Reply::PATCH }
+            Event::Press(5) => { self.expanded = !self.expanded; Reply::RENDER }
+            Event::Submit(6, note) => { self.note = ui::Text::new(note).unwrap(); Reply::RENDER }
+            _ => Reply::QUIET,
+        }
+    }
+    fn task(task: &Task, _: &mut Reader, out: &mut Writer) {
+        let mut clipped = 0;
+        for i in 0..COUNT/2 {
+            if i % 64 == 0 && task.cancelled() { return; }
+            let mut seed = i as u32 * 2 + task.id();
+            let mut over = 0;
+            for _ in 0..256 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                if seed >> 24 == 255 { over += 1; }
+            }
+            if over > 2 { clipped += 1; }
+        }
+        out.word(clipped);
+    }
+    fn completed(&mut self, _: u32, input: &mut Reader) -> Reply {
+        self.pending -= 1;
+        self.reviewed += COUNT/2;
+        self.clipped += input.word().unwrap();
+        Reply::RENDER
+    }
+    fn save(&self, out: &mut Writer) {
+        out.word(self.frame.unwrap_or(COUNT) as u32);
+        out.word(self.zoom);
+        out.byte(self.expanded as u8);
+        out.text(self.note.as_str());
+    }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let index = input.word()? as usize;
+        let mut app = Self::init();
+        app.frame = if index < COUNT { Some(index) } else { None };
+        app.zoom = input.word()?.min(100);
+        app.expanded = input.byte()? != 0;
+        app.note = ui::Text::new(input.text()?)?;
+        Some(app)
+    }
+}

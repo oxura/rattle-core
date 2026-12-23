@@ -12,6 +12,7 @@
 struct draft {
     uint32_t token, title_n, value_n, limit;
     int x, y, width, height, padding, action_width, font;
+    int tap_x, tap_y, start, end;
     bool search, multiline, numeric, dark;
     uint8_t bytes[];
 };
@@ -61,6 +62,7 @@ bool rattle_edit(struct host *h, uint32_t token, const uint8_t *title, uint32_t 
         .width = bounds[2], .height = bounds[3], .padding = (8 * h->dpi + 80) / 160,
         .action_width = button < bounds[2] / 4 ? button : bounds[2] / 4,
         .font = (14 * h->font + 50) / 100, .search = mode == 1, .multiline = mode == 2,
+        .tap_x = bounds[4], .tap_y = bounds[5], .start = bounds[6], .end = bounds[7],
         .numeric = mode == 3, .dark = h->dark
     };
     if (title_n) memcpy(d->bytes, title, title_n);
@@ -169,7 +171,11 @@ static void show(struct host *h, JNIEnv *e) {
     int pad = d->multiline ? d->padding : 0;
     CHECK(VOID(field, METHOD(view, "setPadding", "(IIII)V"), d->padding, pad, d->padding, pad));
     CHECK(VOID(field, METHOD(edit, "setText", "(Ljava/lang/CharSequence;)V"), value));
-    CHECK(VOID(field, METHOD(edit, "setSelection", "(I)V"), (*e)->GetStringLength(e, value)));
+    CHECK(VOID(field, METHOD(view, "setTextDirection", "(I)V"), 2)); // FIRST_STRONG
+    int length = (*e)->GetStringLength(e, value);
+    if (d->start >= 0 && d->end >= d->start && d->end <= length) {
+        CHECK(VOID(field, METHOD(edit, "setSelection", "(II)V"), d->start, d->end));
+    } else CHECK(VOID(field, METHOD(edit, "setSelection", "(I)V"), length));
     jmethodID add = METHOD(group, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
     jmethodID dimensions = METHOD(params, "<init>", "(IIF)V");
     CHECK(layout = (*e)->NewObject(e, params, dimensions, 0, -1, 1.f));
@@ -243,6 +249,18 @@ static void collect(struct host *h, JNIEnv *e) {
             bool focused;
             CHECK(focused = (*e)->CallBooleanMethod(e, ed->field, METHOD(CLASS("android/view/View"), "hasWindowFocus", "()Z")));
             if (focused) {
+                // Only the laid-out EditText knows the visual order of mixed
+                // scripts, shaping clusters, line breaks and scroll offsets.
+                if (d->start < 0 && d->tap_x >= 0 && d->tap_y >= 0 && d->value_n) {
+                    jclass text = CLASS("android/widget/EditText");
+                    int width, pos;
+                    CHECK(width = (*e)->CallIntMethod(e, ed->field, METHOD(CLASS("android/view/View"), "getWidth", "()I")));
+                    if (d->tap_x < width) {
+                        CHECK(pos = (*e)->CallIntMethod(e, ed->field, METHOD(text, "getOffsetForPosition", "(FF)I"),
+                                                        (float)d->tap_x, (float)d->tap_y));
+                        if (pos >= 0) CHECK(VOID(ed->field, METHOD(text, "setSelection", "(I)V"), pos));
+                    }
+                }
                 keyboard(e, ed, true);
                 ed->request_ime = false;
             }

@@ -93,8 +93,33 @@ public final class DeviceActivity extends NativeActivity {
         });
     }
 
+    private SceneAccess access;
+
+    // Duplicate the socket while the native caller still owns it. Install
+    // the view on the UI looper; don't change NativeActivity's input queue.
+    private void connectAccess(int fd) throws IOException {
+        ParcelFileDescriptor channel = ParcelFileDescriptor.fromFd(fd);
+        ui.post(() -> {
+            if (closed) {
+                try { channel.close(); } catch (IOException ignored) { }
+                return;
+            }
+            access = new SceneAccess(this, channel);
+            addContentView(access, new android.view.ViewGroup.LayoutParams(-1, -1));
+        });
+    }
+
+    private void publishAccess(int a, int b, byte[] scene) {
+        ui.post(() -> {
+            if (closed || access == null) return;
+            if (scene == null) access.explore(a, b);
+            else access.publish(a, scene);
+        });
+    }
+
     @Override protected void onDestroy() {
         closed = true;
+        if (access != null) access.close();
         if (pending != null) pending.clear();
         super.onDestroy();
     }

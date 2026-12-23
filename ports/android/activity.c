@@ -13,6 +13,7 @@
 #include "reload.h"
 #endif
 #include <arpa/inet.h>
+#include <sys/socket.h>
 #include <android/api-level.h>
 #ifndef RATTLE_VULKAN
 #include <EGL/egl.h>
@@ -175,6 +176,50 @@ static void *load_driver(void *unused) {
 }
 #endif
 
+#if RATTLE_DEVICE & 32
+// Android's UI looper sends complete, nonblocking datagrams. Never execute
+// a model callback on it, and reject actions from a superseded node tree.
+static bool access_open(struct host *h) {
+    JNIEnv *e = h->env;
+    jobject activity = h->app->activity->clazz;
+    jclass cls = (*e)->GetObjectClass(e, activity);
+    jmethodID connect = (*e)->GetMethodID(e, cls, "connectAccess", "(I)V");
+    h->publish = (*e)->GetMethodID(e, cls, "publishAccess", "(II[B)V");
+    (*e)->DeleteLocalRef(e, cls);
+    if (!connect || !h->publish) return false;
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, fds) < 0) return false;
+    h->access_fd = fds[0];
+    (*e)->CallVoidMethod(e, activity, connect, fds[1]);
+    close(fds[1]);
+    if ((*e)->ExceptionCheck(e)) { (*e)->ExceptionClear(e); return false; }
+    return ALooper_addFd(ALooper_forThread(), fds[0], LOOPER_ID_USER + 1, ALOOPER_EVENT_INPUT, NULL, NULL) == 1;
+}
+
+static void publish(struct host *h, int a, int b, jbyteArray scene) {
+    JNIEnv *e = h->env;
+    (*e)->CallVoidMethod(e, h->app->activity->clazz, h->publish, a, b, scene);
+    if ((*e)->ExceptionCheck(e)) {
+        (*e)->ExceptionClear(e);
+        ERROR("Could not publish accessibility nodes");
+    }
+}
+
+static void access_frame(struct host *h, bool force) {
+    if (!h->access_enabled || h->failed || !h->window) return;
+    const void *tree = (const void *)(uintptr_t)rattle_entry((uint8_t *)h, 20, force, 0);
+    if (!tree) return;
+    uint32_t n;
+    memcpy(&n, tree, sizeof n);
+    JNIEnv *e = h->env;
+    jbyteArray scene = (*e)->NewByteArray(e, n);
+    if (!scene) { (*e)->ExceptionClear(e); return; }
+    (*e)->SetByteArrayRegion(e, scene, 0, n, tree);
+    publish(h, ++h->access_serial, 0, scene);
+    (*e)->DeleteLocalRef(e, scene);
+}
+#endif
+
 static void frame(long ns, void *opaque);
 
 static int complete(struct host *h, unsigned op, int status, bool leading) {
@@ -213,6 +258,9 @@ static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
     }
     // Only a stream of moves needs a tick to throttle the next sample.
     // A release or key with no active animation has no trailing work.
+#if RATTLE_DEVICE & 32
+    if ((status & OK) && (leading || op == FRAME || op == WINDOW)) access_frame(h, false);
+#endif
     return complete(h, op, status, leading && op == MOVE);
 }
 
@@ -253,6 +301,14 @@ static int32_t input(struct android_app *app, AInputEvent *event) {
     int raw = AMotionEvent_getAction(event);
     int action = raw & AMOTION_EVENT_ACTION_MASK;
     size_t count = AMotionEvent_getPointerCount(event);
+#if RATTLE_DEVICE & 32
+    if (count && h->access_enabled && (action == AMOTION_EVENT_ACTION_HOVER_ENTER ||
+        action == AMOTION_EVENT_ACTION_HOVER_MOVE || action == AMOTION_EVENT_ACTION_HOVER_EXIT)) {
+        int x = action == AMOTION_EVENT_ACTION_HOVER_EXIT ? -1 : (int)AMotionEvent_getX(event, 0) - h->left;
+        publish(h, x, (int)AMotionEvent_getY(event, 0) - h->top, NULL);
+        return 1;
+    }
+#endif
     h->now = AMotionEvent_getEventTime(event) / 1000000;
     if (action == AMOTION_EVENT_ACTION_CANCEL || !count || count > 2)
         return dispatch(h, CANCEL, 0, 0);
@@ -348,6 +404,10 @@ void android_main(struct android_app *app) {
     app->userData = &h;
     pthread_mutex_unlock(&app->mutex);
     bool initialized = attached && h.clock && h.engine && h.model && init_masks(&h);
+#if RATTLE_DEVICE & 32
+    h.access_fd = -1;
+    initialized = initialized && access_open(&h);
+#endif
 #ifdef RATTLE_HOT
     initialized = initialized && reload >= 0;
 #endif
@@ -374,6 +434,20 @@ void android_main(struct android_app *app) {
         if (id == LOOPER_ID_USER && initialized && reload_receive(&h, reload))
             complete(&h, FRAME, OK | REDRAW, false);
 #endif
+#if RATTLE_DEVICE & 32
+        if (id == LOOPER_ID_USER + 1 && initialized && !h.failed) {
+            uint32_t message[3];
+            if (read(h.access_fd, message, sizeof message) == sizeof message) {
+                if (!message[1] && (message[2] == UINT32_MAX || message[2] == UINT32_MAX-1)) {
+                    h.access_enabled = message[2] == UINT32_MAX;
+                    access_frame(&h, true);
+                } else if (h.access_enabled && message[0] == h.access_serial && !h.editor.draft) {
+                    result_time(&h);
+                    dispatch(&h, 21, message[1], message[2]);
+                }
+            }
+        }
+#endif
         if (id >= 0 && source) source->process(app, source);
     }
 #ifndef RATTLE_VULKAN
@@ -381,6 +455,12 @@ void android_main(struct android_app *app) {
 #endif
     h.dirty = false;
 #ifdef RATTLE_DEVICE
+#if RATTLE_DEVICE & 32
+    if (h.access_fd >= 0) {
+        ALooper_removeFd(ALooper_forThread(), h.access_fd);
+        close(h.access_fd);
+    }
+#endif
     if (attached) device_close(&h);
 #endif
     jobs_close(&h);

@@ -202,6 +202,16 @@ impl<'a, M: Copy> Screen<'a, M> {
             &Inset(0, 4, &Surface(solid(bg, t.radius), &Text(Action, Center, fg, label))));
     }
 
+    /// A disclosure header. Put the expanded contents immediately after it
+    /// and return RENDER when the expansion state changes.
+    pub fn disclosure(&mut self, key: u32, msg: M, t: Theme, label: &str, expanded: bool) {
+        let action = if expanded { "Hide" } else { "Show" };
+        let cells = [Cell(0, Text(Action, Start, t.ink, label)), Cell(self.scaled(52), Text(Action, End, t.accent, action))];
+        self.control(if expanded { 197 } else { 69 }, key, label, PRESS, msg);
+        self.contents(self.scaled(28) + 28, &Inset(0, 4, &Surface(solid(t.surface, t.radius),
+            &Inset(12, 0, &Row(8, &cells)))));
+    }
+
     pub fn switch(&mut self, key: u32, msg: M, t: Theme, label: &str, on: bool) {
         let thumb = Surface(solid(0xffffffff, 12), &Space);
         let sides = if on { [Cell(0, Space), Cell(24, thumb)] } else { [Cell(24, thumb), Cell(0, Space)] };

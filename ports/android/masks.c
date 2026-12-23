@@ -98,7 +98,7 @@ static jstring decode(JNIEnv *e, const uint8_t *bytes, int n, bool *simple) {
 }
 
 static jobject line(struct host *h, const uint8_t *bytes, int n, int style, float px, int *width, int *height,
-                    uint32_t *advance, int *baseline, unsigned layout_spec) {
+                    uint32_t *advance, int *baseline, unsigned layout_spec, bool fragment) {
     JNIEnv *e = h->env;
     bool simple = false;
     jstring text = decode(e, bytes, n, &simple);
@@ -134,7 +134,7 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
     if (measured + 3 < *width) *width = (int)measured + 3;
     // measureText rounds each run up. Preserve fractional positions when
     // Rattle composes several cached ASCII runs into a single numeric label.
-    if (advance && measured + 3 <= *width) {
+    if (fragment && measured + 3 <= *width) {
         float dx = (*e)->CallFloatMethod(e, h->paint, METHOD(paint, "getRunAdvance",
             "(Ljava/lang/CharSequence;IIIIZI)F"), text, 0, n, 0, n, JNI_FALSE, n);
         if (dx > 0 && dx <= *width) *advance = (uint32_t)(dx * 64 + 0.5f);
@@ -166,7 +166,12 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
     jobject end = (*e)->GetStaticObjectField(e, cut, (*e)->GetStaticFieldID(e, cut, "END", "Landroid/text/TextUtils$TruncateAt;"));
     OBJ(b, METHOD(builder, "setEllipsize", "(Landroid/text/TextUtils$TruncateAt;)Landroid/text/StaticLayout$Builder;"), end);
     jobject layout = OBJ(b, METHOD(builder, "build", "()Landroid/text/StaticLayout;"));
-    if (layout) *height = (*e)->CallIntMethod(e, layout, METHOD(CLASS("android/text/Layout"), "getHeight", "()I"));
+    if (layout) {
+        jclass kind = CLASS("android/text/Layout");
+        *height = (*e)->CallIntMethod(e, layout, METHOD(kind, "getHeight", "()I"));
+        if (!layout_spec && (*e)->CallIntMethod(e, layout, METHOD(kind, "getParagraphDirection", "(I)I"), 0) < 0)
+            *advance |= 0x80000000u;
+    }
     return layout;
 }
 
@@ -254,7 +259,7 @@ static jobject vector_mask(JNIEnv *e, const uint8_t *p, unsigned n, int width, i
 }
 
 // Low word: dimensions excluding the transparent guard. High word: optional
-// advance in 1/64 px. Only ASCII fragments request it (bit 7, never an icon).
+// advance in 1/64 px for ASCII fragments. Bit 63 marks an RTL paragraph.
 uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t style, int width) {
     JNIEnv *e = h->env;
     if (style & 0x80000000u) {
@@ -291,7 +296,7 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     int height = width, baseline = 0;
     jobject shape = style >= 256 ? icon(h, style - 256, width)
                                  : line(h, bytes, n, style, px, &width, &height,
-                                        fragment ? &advance : NULL, &baseline, layout_spec);
+                                        &advance, &baseline, layout_spec, fragment);
     jobject image = NULL;
     if (!failed(e) && shape && width > 0 && height > 0 && height <= 2046) {
         jclass canvas = CLASS("android/graphics/Canvas");

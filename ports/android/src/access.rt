@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Accessibility is derived from the live foreground page, not a second view
+//! or an interpretation of application source. No model tokens cross into Java.
+use crate::frame::{Page, Row, record, word};
+use crate::Host;
+
+fn push(bytes: &mut Vec<u8>, value: u32) { bytes.extend_from_slice(&value.to_le_bytes()); }
+
+fn describe(bytes: &mut Vec<u8>, page: &Page, row: &Row) -> Option<()> {
+    let mut parts = page.parts(row);
+    if matches!(row.kind, 42 | 49 | 69) {
+        let (_, _, _, meta) = record(&mut parts)?;
+        if row.kind == 42 { bytes.extend_from_slice(meta.get(8..)?); }
+        else if row.kind == 69 { bytes.extend_from_slice(meta); }
+        else {
+            let n = word(meta.get(4..8)?) as usize;
+            bytes.extend_from_slice(meta.get(8..8+n)?);
+            let end = meta.len().checked_sub(if word(meta) >> 16 >= 4 { 4 } else { 0 })?;
+            let text = meta.get(8+n..end)?;
+            if !text.is_empty() { bytes.extend_from_slice(b", "); bytes.extend_from_slice(text); }
+        }
+        return Some(());
+    }
+    let start = bytes.len();
+    while !parts.is_empty() {
+        let (op, _, _, data) = record(&mut parts)?;
+        let text = match op {
+            26..=29 | 36..=38 | 40 | 41 => data,
+            39 if word(data.get(4..8)?) & 65536 == 0 => &data[8..],
+            50 => data.get(8 + word(data.get(4..8)?) as usize..)?,
+            _ => continue,
+        };
+        if text.is_empty() { continue; }
+        if bytes.len() > start { bytes.extend_from_slice(b", "); }
+        bytes.extend_from_slice(text);
+    }
+    Some(())
+}
+
+// A length-prefixed, little-endian snapshot. Rectangles are clipped to
+// content coordinates, including the pinned navigation and modal handle.
+pub fn snapshot(bytes: &mut Vec<u8>, h: &Host, p: &Page, pull: i32, focus: u32) -> Option<()> {
+    bytes.clear();
+    let edge = h.gutter();
+    let w = h.width - 2*edge;
+    let origin = p.origin(h) + pull;
+    let top = origin + if p.layer == 46 { p.padding } else { 0 };
+    let bottom = (origin + p.view(h)).min(h.height);
+    let scroll = (p.scroll > 0) as u32 | (((p.scroll < p.limit(h)) as u32) << 1);
+    for value in [0, p.id, p.layer as u32, if pull > 0 { 4 } else { scroll }, focus, p.scroll as u32, p.limit(h) as u32] {
+        push(bytes, value);
+    }
+    for row in &p.rows {
+        let bar = row.kind == 45;
+        let y = if bar { bottom } else { origin + row.top - p.scroll };
+        let lo = y.max(top);
+        let hi = (y + row.bottom - row.top).min(if bar { h.height } else { bottom });
+        if hi <= lo { continue; }
+        let pos = |i: u32| (edge + i as i32*w / row.columns as i32) as u32;
+        let at = bytes.len();
+        let role = row.kind as u32 | ((row.checked as u32) << 8);
+        for value in [row.key, role, pos(row.column), lo as u32, pos(row.column+1), hi as u32, row.value, row.max, 0] {
+            push(bytes, value);
+        }
+        describe(bytes, p, row)?;
+        let n = bytes.len() - at - 36;
+        if n == 0 && row.token == 0 { bytes.truncate(at); }
+        else { bytes[at+32..at+36].copy_from_slice(&(n as u32).to_le_bytes()); }
+    }
+    let mut start = 0;
+    for (i, &end) in p.labels.iter().enumerate() {
+        let text = &p.text[start+4..end];
+        start = end;
+        let index = p.first + i as u32;
+        let y = p.list_top + index as i32*p.step - p.scroll;
+        let lo = y.max(top);
+        let hi = (y + p.step).min(bottom);
+        if hi <= lo || text.is_empty() { continue; }
+        for value in [0x0100_0000 + index, 23, edge as u32, lo as u32, (edge+w) as u32, hi as u32, 0, 0, text.len() as u32] {
+            push(bytes, value);
+        }
+        bytes.extend_from_slice(text);
+    }
+    let size = bytes.len() as u32;
+    bytes[..4].copy_from_slice(&size.to_le_bytes());
+    Some(())
+}

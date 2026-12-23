@@ -3,6 +3,7 @@
 //! never needs a lock or an immutable copy to hand a frame to another thread.
 #![dialect(Rust)]
 mod frame;
+mod access;
 mod display;
 use frame::{Animation, Page, Travel};
 use display::Display;
@@ -69,6 +70,7 @@ impl Host {
 
 struct Runtime {
     display: Display,
+    nodes: Vec<u8>, access_stamp: Option<(u64, i32, i32, u32, i32)>,
     page: Page, modal: Option<Page>,
     viewport: u32, initial: i64, persistent: bool, active: bool,
     handle: Option<i32>, pull: i32, stop: i32, entering: Option<Travel>,
@@ -83,6 +85,7 @@ struct Runtime {
 impl Runtime {
     fn new() -> Self {
         Self { display: Display::new(), page: Page::new(), modal: None, viewport: 0, initial: 0,
+            nodes: Vec::new(), access_stamp: None,
             handle: None, pull: 0, stop: 0, entering: None, leaving: None,
             list_position: None,
             start_x: 0, drag: 0, turn: 0, rebound: None, remainder: 0,
@@ -113,6 +116,7 @@ impl Runtime {
         let flags = (result >> 32) as u32;
         if result == 0 || opening && flags != 0 { return None; }
         if flags & (1 << 25) == 0 {
+            self.access_stamp = None;
             let mut data = h.bytes(result as u32 as usize)?;
             if flags & (1 << 28) != 0 {
                 self.top_mut().read(&mut data, h, None)?;
@@ -248,6 +252,7 @@ impl Runtime {
         self.pull = 0;
         self.leaving = None;
         self.focused = 0;
+        self.access_stamp = None;
         self.display.invalidate();
         Some(OK)
     }
@@ -291,11 +296,19 @@ impl Runtime {
                 let spec = frame::word(data.get(..4)?);
                 let n = frame::word(data.get(4..8)?);
                 let title = data.get(8..8+n as usize)?;
-                let value = &data[8+n as usize..];
-                let bounds = [h.gutter(), self.top().origin(h) + row.top - self.top().scroll,
-                    h.width - 2 * h.gutter(), row.bottom - row.top];
+                let top = self.top().origin(h) + row.top - self.top().scroll;
+                let mut bounds = [h.gutter(), top, h.width - 2*h.gutter(), row.bottom - row.top,
+                    (value & 65535) as i32 - 1 - h.gutter(), (value >> 16) as i32 - 1 - top.max(0), -1, -1];
+                let mut value = &data[8+n as usize..];
+                if spec >> 16 == 4 || spec >> 16 == 6 {
+                    let end = value.len().checked_sub(4)?;
+                    let range = frame::word(&value[end..]);
+                    bounds[6] = (range & 65535) as i32;
+                    bounds[7] = (range >> 16) as i32;
+                    value = &value[..end];
+                }
                 if unsafe { rattle_edit(h, token, title.as_ptr(), n, value.as_ptr(), value.len() as u32,
-                    spec & 65535, spec >> 16, bounds.as_ptr()) } == 0 { return None; }
+                    spec & 65535, spec >> 16 & 3, bounds.as_ptr()) } == 0 { return None; }
                 self.editor = Some(token);
                 return Some(());
             }
@@ -470,7 +483,10 @@ impl Runtime {
             3 => {
                 if self.outside { return self.back(h); }
                 if let Some(i) = self.top().hit(h, x, y) && self.top().rows[i].key == self.pressed {
-                    self.action(h, i, 0)?;
+                    let tap = if self.top().rows[i].kind == 49 && (0..65535).contains(&x) && (0..65535).contains(&y) {
+                        (x + 1) as u32 | (((y + 1) as u32) << 16)
+                    } else { 0 };
+                    self.action(h, i, tap)?;
                 }
             }
             4 | 6 if self.top().carousel != [0; 2] => {
@@ -634,8 +650,44 @@ impl Runtime {
             || self.leaving.is_some()
             || self.pointer < 0 && self.capture.is_some() { FRAME } else { OK })
     }
+    // Read-only export on the native looper. The C owner copies the bytes
+    // before returning to the Android event queue. No model scratch is used.
+    fn accessibility(&mut self, h: &Host, force: bool) -> Option<u64> {
+        if !self.active || !self.display.live() { return Some(0); }
+        let page = self.modal.as_ref().unwrap_or(&self.page);
+        let stamp = (page.revision, page.scroll, self.pull, self.focused, h.height);
+        if !force && self.access_stamp == Some(stamp) { return Some(0); }
+        access::snapshot(&mut self.nodes, h, page, self.pull, self.focused)?;
+        self.access_stamp = Some(stamp);
+        Some(self.nodes.as_ptr() as u64)
+    }
+
+    fn accessible_action(&mut self, h: &Host, key: u32, action: u32) -> Option<u64> {
+        if !self.active || !self.display.live() || self.pointer >= 0 || self.editor.is_some() { return Some(OK); }
+        let p = self.top();
+        if self.access_stamp != Some((p.revision, p.scroll, self.pull, self.focused, h.height)) { return Some(OK); }
+        if key == 0 {
+            match action {
+                65537 => return self.key(h, 92, 0),
+                65538 => return self.key(h, 93, 0),
+                65539 if self.pull != 0 => { self.stop = 0; self.pull = 0; self.entering = None; }
+                _ => return Some(OK),
+            }
+        } else {
+            let Some(i) = p.rows.iter().position(|r| r.key == key && r.token != 0) else { return Some(OK); };
+            let row = &p.rows[i];
+            let valid = if row.kind == 42 { action <= row.max } else { action == 65536 };
+            if self.pull != 0 || !valid { return Some(OK); }
+            self.velocity = 0;
+            self.action(h, i, action & 65535)?;
+        }
+        Some(FRAME)
+    }
+
     fn event(&mut self, h: &Host, op: u64, a: u32, b: u32) -> Option<u64> {
         match op {
+            20 => return self.accessibility(h, a != 0),
+            21 => return self.accessible_action(h, a, b),
             1 => {
                 let config = h.model(6, 0, 0);
                 if config & 2 == 0 { return Some(16); }

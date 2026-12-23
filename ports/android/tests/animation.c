@@ -23,8 +23,15 @@ unsigned rattle_schedule(struct host *host, uint64_t command, unsigned n) {
     assert(host == &h && !command && !n);
     return 1;
 }
-bool rattle_edit(struct host *, uint32_t, const uint8_t *, uint32_t, const uint8_t *, uint32_t,
-                 uint32_t, uint32_t, const int32_t *) { abort(); }
+static unsigned editor_token;
+bool rattle_edit(struct host *host, uint32_t token, const uint8_t *title, uint32_t tn, const uint8_t *value,
+                 uint32_t n, uint32_t limit, uint32_t mode, const int32_t *bounds) {
+    assert(host == &h && tn == 4 && !memcmp(title, "Note", tn));
+    assert(limit == 64 && mode == 2 && n == 20 && !memcmp(value, "ab𐐀مرحبا\nend", n));
+    assert(bounds[6] == 2 && bounds[7] == 9); // non-BMP letter takes two UTF-16 units
+    editor_token = token;
+    return true;
+}
 void *rattle_images(struct host *) { abort(); }
 void rattle_images_close(void *) { abort(); }
 void rattle_images_presented(void *) { abort(); }
@@ -53,7 +60,11 @@ uint64_t rattle_vk_submit(void *ctx, const uint32_t *p, uint32_t bytes) {
             target = p[1];
             if (target == 1) ++frame.captured;
         }
-        if (*p == 13) ++frame.backdrops;
+        if (*p == 13) {
+            ++frame.backdrops;
+            assert(p[17] == 314 && p[18] == 64);
+            assert(p[21] == 628 && p[22] - p[20] == 128);
+        }
         if (*p == 3 && p[4] == 2) ++frame.copies;
         if (target) continue; // the outgoing capture is not the window
         if (*p == 11 && p[1] == 1) ++frame.reused;
@@ -265,6 +276,48 @@ int main(void) {
     h.animate = 0;
     assert(event(9, 21, 0) == 3);
     tick(0, false); assert(frame.route == 20 && frame.shift == 0);
+    for (unsigned y = 227; y <= 228; ++y) {
+        page(22);
+        tick(0, false);
+        assert(event(10, 120, y) == 3 && event(12, 120, y) == 3);
+        tick(0, false); assert(frame.route == 101 + y - 227);
+    }
+    page(22);
+    tick(0, false);
+    const uint32_t *list = (void *)(uintptr_t)event(20, 1, 0);
+    assert(list && list[5] == 0 && list[6] > 3000000 && list[7] == 0x01000000);
+    assert(event(21, 0, 65538) == 3);
+    assert(event(21, 0x01000000, 65536) == 1); // retired generation
+    tick(0, false);
+    list = (void *)(uintptr_t)event(20, 0, 0);
+    assert(list && list[5] == h.height && list[7] > 0x01000000);
+    assert(event(9, 123, 0) == 3 && event(9, 66, 0) == 3);
+    tick(0, false); assert(frame.route == 50099);
+    page(24);
+    tick(0, false);
+    assert(event(10, 120, 60) == 3);
+    h.now += 100;
+    assert(event(11, 200, 60) == 3 && event(12, 200, 60) == 3);
+    tick(0, false); assert(!frame.route);
+    assert(event(10, 120, 60) == 3);
+    h.now += 350;
+    assert(event(11, 200, 60) == 3 && event(12, 200, 60) == 3);
+    tick(0, false); assert(frame.route == 105);
+    page(25);
+    tick(0, false);
+    assert(event(10, 100, 60) == 3);
+    h.change = 1; h.other = 7; h.other_x = 200; h.other_y = 60;
+    assert(event(11, 100, 60) == 3);
+    h.change = 0; h.other_x = 280;
+    assert(event(11, 80, 60) == 3);
+    tick(0, false); assert(frame.route == 180); // span doubles, centroid moves from 150 to 180
+    h.other = -1;
+    page(23);
+    tick(0, false);
+    const uint32_t *nodes = (void *)(uintptr_t)event(20, 1, 0);
+    assert(nodes && nodes[1] == 23 && nodes[7] == 7 && nodes[8] == 49 && nodes[15] == 26);
+    assert(!memcmp(nodes + 16, "Note, ab𐐀مرحبا\nend", 26));
+    assert(event(21, 7, 65536) == 3 && editor_token);
     assert(event(8, 0, 0) == 1);
     free(h.engine);
     free(h.model);

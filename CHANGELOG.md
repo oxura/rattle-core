@@ -1,5 +1,13 @@
 # Changelog
 
+## Android SDK 0.2.0-rc.6 (unreleased)
+
+- Browse 30,000 simulated frames in [Lighttable](examples/lighttable/), open a preview, pinch to zoom and edit a bilingual note. The example uses two cancellable background jobs.
+- Native scenes can expose controls to Android accessibility services. Enable `accessibility = true` in `rattle.toml` and provide meaningful labels and image descriptions.
+- Use variable-height virtual lists, disclosure controls, hold-to-drag gestures and UTF-8 editor selections. Single-line start and end alignment follow paragraph direction.
+- Backdrop blur uses local scratch textures. Eligible GLES frames redraw only the damaged band when EGL reports a usable buffer age.
+- The ARM64 emitter combines adjacent stack accesses. The incremental linker reads unchanged functions in order without building a full lookup table.
+
 ## Android SDK 0.2.0-rc.5
 
 This is the first public Android SDK candidate under the Rattle Core name. The standalone server remains `rattle-lsp` v0.1.0. [Install the kit](docs/installation.md#install-the-android-sdk) or [run Atlas](examples/atlas/).
