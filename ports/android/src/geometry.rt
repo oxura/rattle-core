@@ -134,3 +134,161 @@ pub unsafe fn pack(data: *mut u8, bytes: u32) -> u32 {
     }
     used
 }
+
+// Top-origin damage in scene pixels. Include the complete vertex footprint
+// of both the old and the new instance, even when a shadow leaves its row.
+#[derive(Clone, Copy, PartialEq)]
+struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+
+impl Rect {
+    const EMPTY: Self = Self { left: i32::MAX, top: i32::MAX, right: 0, bottom: 0 };
+
+    fn include(&mut self, r: Self) {
+        self.left = self.left.min(r.left);
+        self.top = self.top.min(r.top);
+        self.right = self.right.max(r.right);
+        self.bottom = self.bottom.max(r.bottom);
+    }
+
+    fn instance(&mut self, q: &[u32]) {
+        let mut x = f32::from_bits(q[0]);
+        let mut y = f32::from_bits(q[1]);
+        let softness = f32::from_bits(q[9]);
+        let mut pad = 1.0;
+        if q[5] >> 16 == 65535 {
+            x += (q[4] & 65535) as f32 - 32768.0;
+            y += (q[4] >> 16) as f32 - 32768.0;
+            let spread = (q[5] & 65535) as f32 - 32768.0;
+            pad += 1.0 + (softness * 2.5 + spread).max(0.0);
+        } else if q[5] == 0 && q[4] == 0 && softness > 0.0 {
+            pad += softness * 3.0;
+        }
+        self.include(Self { left: (x - pad) as i32, top: (y - pad) as i32,
+            right: (x + f32::from_bits(q[2]) + pad + 1.0) as i32,
+            bottom: (y + f32::from_bits(q[3]) + pad + 1.0) as i32 });
+    }
+}
+
+// A retained draw has no CPU copy of its geometry here. It is unchanged
+// only when replaying the same slot and offset, without an intervening
+// replacement. Ordinary overlays can be appended, changed or removed.
+fn changes(mut a: &[u32], mut b: &[u32], full: Rect) -> Rect {
+    let mut area = Rect::EMPTY;
+    while !a.is_empty() && !b.is_empty() {
+        if a[..2] != b[..2] { return full; }
+        let na = 3 + a[2] as usize / 4;
+        let nb = 3 + b[2] as usize / 4;
+        if a[0] == 11 {
+            if a[3..na] != b[3..nb] { return full; }
+        } else if a[3..na] != b[3..nb] {
+            let mut old = &a[3..na];
+            let mut new = &b[3..nb];
+            while old.len() != new.len() && !old.is_empty() && !new.is_empty()
+                && old[old.len()-10..] == new[new.len()-10..] {
+                old = &old[..old.len()-10];
+                new = &new[..new.len()-10];
+            }
+            while !old.is_empty() && !new.is_empty() {
+                if old[..10] != new[..10] {
+                    area.instance(&old[..10]);
+                    area.instance(&new[..10]);
+                }
+                old = &old[10..];
+                new = &new[10..];
+            }
+            for q in old.as_chunks::<10>().0.iter().chain(new.as_chunks::<10>().0.iter()) { area.instance(q); }
+        }
+        a = &a[na..];
+        b = &b[nb..];
+    }
+    let mut rest = if a.is_empty() { b } else { a };
+    while !rest.is_empty() {
+        if rest[0] == 11 { return full; }
+        let n = 3 + rest[2] as usize / 4;
+        for q in rest[3..n].as_chunks::<10>().0 { area.instance(q); }
+        rest = &rest[n..];
+    }
+    area
+}
+
+pub(crate) struct Damage {
+    viewport: [u32; 4], previous: Vec<u32>, history: [Rect; 3], supported: bool,
+    pub(crate) capture: bool,
+}
+
+impl Damage {
+    pub(crate) fn new() -> Self {
+        Self { viewport: [0; 4], previous: Vec::new(), history: [Rect::EMPTY; 3], supported: true, capture: false }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.previous.clear();
+        self.supported = true;
+    }
+
+    // Accept only a complete window pass with one unshifted scene. A
+    // transition, scissor, live backdrop or extra target invalidates the
+    // chain. Never infer buffer contents from the previous CPU frame.
+    pub(crate) fn clip(&mut self, commands: &[u32], complete: bool, uploaded: bool,
+                       age: impl FnOnce() -> Option<usize>) -> Option<[i32; 4]> {
+        if !self.supported { return None; }
+        let pass = &commands[7..];
+        if !complete || pass.len() < 23 || pass[..3] != [5, 0, 16] || pass[7..13] != [6, 1, 0, 2, 0, 20]
+            || pass[17] != 0 || pass[3..5] != pass[14..16] {
+            self.previous.clear();
+            return None;
+        }
+        let rows = &pass[18..];
+        let mut batch = rows;
+        self.capture = false;
+        while !batch.is_empty() {
+            let size = batch[2] as usize;
+            if !(matches!(batch[0], 9 | 10 | 12) && size % 40 == 0 || batch[0] == 11 && size == 8) {
+                self.previous.clear();
+                return None;
+            }
+            self.capture |= batch[0] == 10;
+            batch = &batch[3 + size / 4..];
+        }
+        let viewport = [pass[3], pass[4], pass[5], pass[6]];
+        let full = Rect { left: 0, top: 0, right: pass[3] as i32, bottom: pass[4] as i32 };
+        // Uploads invalidate incoming pixels, not the outgoing snapshot.
+        // Seed comparison storage during the cold draw; the very next
+        // acquired image can be repaired if it contains that presentation.
+        if uploaded || self.previous.is_empty() || viewport != self.viewport {
+            self.viewport = viewport;
+            self.history = [full; 3];
+            self.previous.clear();
+            self.previous.extend_from_slice(rows);
+            return None;
+        }
+        let Some(age) = age() else {
+            self.supported = false; // EGL rejected buffer age; retry on attach.
+            self.previous.clear();
+            return None;
+        };
+        let mut delta = Rect::EMPTY;
+        if self.previous.as_slice() != rows {
+            delta = changes(&self.previous, rows, full);
+            self.previous.clear();
+            self.previous.extend_from_slice(rows);
+        }
+        self.repair(delta, full, age)
+    }
+
+    fn repair(&mut self, delta: Rect, full: Rect, age: usize) -> Option<[i32; 4]> {
+        let mut repair = delta;
+        if (1..=4).contains(&age) {
+            for &r in &self.history[..age-1] { repair.include(r); }
+        } else { repair = full; }
+        self.history = [delta, self.history[0], self.history[1]];
+        let x = repair.left.max(0);
+        let y = repair.top.max(0);
+        let right = repair.right.min(full.right);
+        let bottom = repair.bottom.min(full.bottom);
+        if x >= right || y >= bottom { return Some([0; 4]); }
+        if x == 0 && y == 0 && right == full.right && bottom == full.bottom { return None; }
+        // Both platform command streams use bottom-origin window coordinates.
+        Some([self.viewport[2] as i32 + x, self.viewport[3] as i32 + full.bottom - bottom, right-x, bottom-y])
+    }
+}

@@ -8,15 +8,41 @@ use ui::scene::Element::{ProgressTo, Space, Surface};
 
 pub struct App { page: u32, open: bool, drag: Option<Gesture> }
 
+// Distinct local keys, related content and a single shared transition ID.
+fn route(page: u32, ui: &mut Screen<u32>) {
+    ui.transition_page(page, Transition::SlideRight, Animation::tween(200, Easing::Linear));
+    let first = page == 30;
+    if first { ui.carousel(0, 1); }
+    ui.scene_action(1, if first { 31 } else { 30 }, !first, 64, &Surface(solid(0xff440000 + page, 0), &Space));
+    let link = ui::motion::Shared { id: 77, arc: -15 };
+    let pose = Motion { x: if first { 0 } else { 200 }, y: 0, width: 80, height: 40, scale: 100, opacity: 255 };
+    ui.shared_element(page, None, link, 40, pose, Animation::SNAP,
+        &Surface(solid(if first { 0xff77aa00 } else { 0xff77aa01 }, 0), &Space));
+}
+
 impl Application for App {
     type Message = u32;
     const VERSION: u32 = 1;
     fn scene_only() -> bool { true }
     fn init() -> Self { Self { page: 1, open: false, drag: None } }
     fn gestures(&self, msg: u32) -> Gestures {
-        match msg { 2 => Gestures::Horizontal, 3 => Gestures::HoldDrag, 4 => Gestures::PanZoom, _ => Gestures::None }
+        match msg {
+            2 | 5 => Gestures::Horizontal, 3 | 7 => Gestures::HoldDrag, 4 => Gestures::PanZoom,
+            6 => Gestures::Pull, _ => Gestures::None,
+        }
     }
-    fn gesture(&mut self, _: u32, sample: Gesture) -> Reply {
+    fn gesture(&mut self, msg: u32, sample: Gesture) -> Reply {
+        if self.page == 32 {
+            if msg == 5 && matches!(sample.swipe_action(96), Some(ui::Direction::Left)) { self.page = 105; }
+            else if msg == 6 && sample.pull_refresh(72) { self.page = 106; }
+            else if msg == 7 && matches!(sample.phase, ui::GesturePhase::Release) {
+                let mut order = [1u32, 2, 3, 4];
+                let to = sample.reorder(1, order.len(), 64);
+                ui::controls::move_item(&mut order, 1, to);
+                self.page = order[0]*1000 + order[1]*100 + order[2]*10 + order[3];
+            } else { return Reply::QUIET; }
+            return Reply::RENDER;
+        }
         if self.page == 25 {
             if !matches!(sample.phase, ui::GesturePhase::Drag) { return Reply::QUIET; }
             self.page = (150.0 * sample.scale + sample.translate_x) as u32;
@@ -31,7 +57,15 @@ impl Application for App {
         Reply::PATCH
     }
     fn update(&mut self, event: Event<u32>) -> Reply {
-        if let Event::Press(n) = event && (20..=21).contains(&n) {
+        if let Event::Slide(9, n) = event {
+            self.page = 200 + n;
+            return Reply::RENDER;
+        }
+        if let Event::Submit(8, text) = event && text.is_empty() {
+            self.page = 108;
+            return Reply::RENDER;
+        }
+        if let Event::Press(n) = event && matches!(n, 20 | 21 | 30 | 31 | 101..=107) {
             self.page = n;
             return Reply::RENDER;
         }
@@ -41,11 +75,16 @@ impl Application for App {
         } else { Reply::QUIET }
     }
     fn completed(&mut self, id: u32, _: &mut Reader) -> Reply {
+        if matches!(id, 17 | 26) && self.page != id { self.open = false; }
         self.page = id;
         Reply::RENDER
     }
-    fn list_item(&self, index: usize, _: ui::controls::Theme, draw: impl FnOnce(&ui::scene::Element)) {
-        draw(&Surface(solid(0xff660000 + index as u32, 0), &Space));
+    fn preview(&self, msg: u32, ui: &mut Screen<u32>) {
+        if matches!(msg, 30 | 31) { route(msg, ui); }
+    }
+    fn list_item(&self, index: usize, theme: ui::controls::Theme, draw: impl FnOnce(&ui::scene::Element)) {
+        let color = if self.page == 28 { theme.accent } else { 0xff660000 };
+        draw(&Surface(solid(color + index as u32, 0), &Space));
     }
     fn select_item(&mut self, index: usize) -> Reply {
         self.page = 100 + index as u32;
@@ -53,6 +92,66 @@ impl Application for App {
     }
     fn view(&self, ui: &mut Screen<u32>) {
         let linear = Animation::tween(200, Easing::Linear);
+        if self.page == 26 {
+            ui.transition_page(26, Transition::SlideLeft, Animation::SNAP);
+            ui.panel(1, 24, &Space);
+            self.redraw(1, ui);
+            return;
+        }
+        if self.page == 27 {
+            ui.transition_page(27, Transition::SlideLeft, Animation::SNAP);
+            ui.scroll_header(1, 180, 60, 50, &Surface(solid(0xffcc7700, 0), &Space));
+            ui.scene_action(2, 102, false, 80, &Space);
+            ui.scene_action(3, 103, false, 80, &Space);
+            ui.panel(4, 900, &Space);
+            return;
+        }
+        if self.page == 28 {
+            use ui::controls::Tile;
+            use ui::scene::{Cell, Element::Row};
+            let mut theme = ui.theme();
+            theme.accent = 0xff993300;
+            ui.themed_page(28, theme);
+            ui.transition(Transition::SlideLeft, Animation::SNAP);
+            ui.layout_rtl(true);
+            let cells = [Cell(36, Surface(solid(0xff123456, 0), &Space)), Cell(0, Space)];
+            ui.grid(260, 0, &[Tile { key: 201, message: 101, content: Row(0, &cells) },
+                Tile { key: 202, message: 102, content: Space }]);
+            ui.virtual_grid(5, 260, 80);
+            return;
+        }
+        if self.page == 29 {
+            ui.transition_page(29, Transition::SlideLeft, Animation::SNAP);
+            ui.layout_rtl(true);
+            ui.slider(9, 9, ui.theme(), "Volume", 5, 10);
+            return;
+        }
+        if matches!(self.page, 30 | 31) { route(self.page, ui); return; }
+        if self.page == 32 {
+            ui.transition_page(32, Transition::SlideLeft, Animation::SNAP);
+            ui.scene_action(5, 5, false, 64, &Space);
+            ui.scene_action(6, 6, false, 64, &Space);
+            ui.scene_action(7, 7, false, 64, &Space);
+            ui.panel(8, 900, &Space);
+            return;
+        }
+        if self.page == 33 {
+            ui.transition_page(33, Transition::SlideLeft, Animation::SNAP);
+            ui.layout_rtl(true);
+            ui.scene_input(8, 8, "Amount", &ui::Text::<16>::new("12.50").unwrap(),
+                ui::scene::Keyboard::Decimal, 52, &Space);
+            return;
+        }
+        if self.page == 34 {
+            use ui::scene::{Weight, Align, Element::Styled};
+            ui.transition_page(34, Transition::SlideLeft, Animation::SNAP);
+            let font = ui.adaptive_font(20, 32, Weight::Bold);
+            let line = ui.measure(ui.width(), &Styled(font, Align::Start, 0xffffffff, "A"));
+            ui.panel(1, line, &Surface(solid(0xffcc7700, 0), &Space));
+            let pose = Motion { x: 0, y: 0, width: 80, height: 48, scale: 100, opacity: 255 };
+            ui.shared_action(2, 101, 48, pose, Animation::SNAP, &Space);
+            return;
+        }
         if self.page >= 19 {
             ui.transition_page(self.page, Transition::SlideLeft, Animation::SNAP);
             if self.page == 19 { ui.virtual_grid(51, 256, 80); }
@@ -107,6 +206,12 @@ impl Application for App {
             return;
         }
         let paint = Surface(solid(0xff1255ab, 0), &Space);
+        if self.page == 26 {
+            let from = Motion { x: 0, y: 0, width: 80, height: 40, scale: 100, opacity: 255 };
+            let target = Motion { x: if self.open { 0 } else { 180 }, ..from };
+            ui.enter_panel(3, 40, from, target, Animation::tween(200, Easing::Linear).stagger(2, 30), &paint);
+            return;
+        }
         let x = if self.open || self.page == 16 { 200 } else if self.page == 13 { -800 } else { 0 };
         let target = Motion { x, y: 0, width: 80, height: 40, scale: 100,
             opacity: if self.open { 255 } else { 32 } };

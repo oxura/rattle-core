@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+// Balances are integer cents. A quote binds the two accounts to a revision.
+#[derive(Clone, Copy)]
+pub struct Accounts { pub source: u32, pub target: u32, pub revision: u32 }
+
+#[total]
+fn apply(a: Accounts, cents: u32) -> Accounts
+    requires { cents ≤ a.source }
+    requires { a.target + cents < 2 ^ 32 }
+    requires { a.revision + 1 < 2 ^ 32 }
+    ensures { result.source + cents ≡ a.source }
+    ensures { result.target ≡ a.target + cents }
+    ensures { result.revision ≡ a.revision + 1 }
+{
+    Accounts { source: a.source - cents, target: a.target + cents, revision: a.revision + 1 }
+}
+
+#[total]
+pub fn transfer(a: Accounts, expected: u32, cents: u32) -> Accounts
+    ensures { result.source + result.target ≡ a.source + a.target }
+    ensures { expected < a.revision → result ≡ a }
+    ensures { a.revision < expected → result ≡ a }
+    ensures { a.revision ≡ 4294967295 → result ≡ a }
+    ensures { cents ≡ 0 → result ≡ a }
+    ensures { a.source < cents → result ≡ a }
+    ensures { 4294967295 < a.target + cents → result ≡ a }
+    ensures { expected ≡ a.revision → a.revision < 4294967295 → cents ≤ a.source → a.target + cents < 2 ^ 32 → result.source + cents ≡ a.source }
+    ensures { expected ≡ a.revision → a.revision < 4294967295 → cents ≤ a.source → a.target + cents < 2 ^ 32 → result.target ≡ a.target + cents }
+    ensures { expected ≡ a.revision → a.revision < 4294967295 → 0 < cents → cents ≤ a.source → a.target + cents < 2 ^ 32 → result.revision ≡ a.revision + 1 }
+{
+    if expected != a.revision { return a; }
+    if a.revision == 4294967295 { return a; }
+    if cents == 0 { return a; }
+    if cents > a.source { return a; }
+    if cents > 4294967295 - a.target { return a; }
+    apply(a, cents)
+}

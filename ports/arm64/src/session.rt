@@ -50,10 +50,12 @@ fn open(args: &Arguments) -> Result<(Session, Versions), String> {
 // Keep the driver's batches, never a second source-level dependency graph.
 struct History {
     kept: KeptBodies,
-    published: Option<(Interface, Arc<Unit>)>,
+    published: Option<(Interface, Arc<Unit>, Versions)>,
+    rest: Option<Bodies>,
+    defined: usize,
 }
 
-fn compile(session: &mut Session, args: &Arguments, versions: Versions, pool: &Pool,
+fn compile(session: &mut Session, args: &Arguments, versions: &Versions, pool: &Pool,
            history: &mut History) -> Result<(), String> {
     let root = "/app/main.rt";
     // A new sibling can change resolution even if the module itself did
@@ -70,17 +72,17 @@ fn compile(session: &mut Session, args: &Arguments, versions: Versions, pool: &P
     session.load_asked(&Disk, root, pool).map_err(|(path, error)| messages::load_error(&path, &error))?;
     session.take_news();
     let result = session.bodies_again(&mut history.kept, pool);
+    // The driver has committed its batches even if a later output fails.
+    if let Ok(edit) = &result {
+        history.defined = history.defined - edit.removed.functions().len() + edit.added.functions().len();
+    }
     steps::check_layouts(args, session)?;
     let edited = result.map_err(|errors| render::errors(session, &errors))?;
-    let (functions, declarations) = history.kept.items();
-    let defined = functions.len();
+    let defined = history.defined;
     let changed = edited.added.functions().len();
-    let rest = edited.rest;
-    let bodies = Bodies::with_foreign(functions, declarations, rest.roots().to_vec(), rest.foreign().to_vec())
-        .with_linked(rest.linked().to_vec());
-    let items = session.interface_items(pool).map_err(|errors| render::errors(session, &errors))?;
+    history.rest = Some(edited.rest);
     let layouts = session.codegen_interface(pool).map_err(|errors| render::errors(session, &errors))?;
-    let written = emit(session, args, versions, pool, bodies, items, layouts, &mut history.published)?;
+    let written = publish(session, args, versions, pool, layouts, &mut history.published)?;
     let queries = session.executed();
     let mir = queries.iter().filter(|key| matches!(key, Key::Mir(_))).count();
     disk::write("front.stats", format!("queries {}\nmir_batches {mir}\nchanged_functions {changed}\nfunctions {defined}\ninterfaces_written {}\n",
@@ -95,19 +97,18 @@ pub fn dependency(words: &[String]) -> Result<(), String> {
     let (mut session, versions) = steps::open_for_linking(&args, &pool)?;
     let result = session.bodies_and_interfaces(&pool);
     steps::check_layouts(&args, &session)?;
-    let (bodies, items, layouts) = result.map_err(|errors| render::errors(&session, &errors))?;
-    emit(&mut session, &args, versions, &pool, bodies, items, layouts, &mut None)?;
-    Ok(())
+    let (bodies, _, layouts) = result.map_err(|errors| render::errors(&session, &errors))?;
+    let mut published = None;
+    publish(&mut session, &args, &versions, &pool, layouts, &mut published)?;
+    write_bodies(&args, published.unwrap().2, &bodies)
 }
 
-fn emit(session: &mut Session, args: &Arguments, mut versions: Versions, pool: &Pool,
-        bodies: Bodies, items: Interface, layouts: Arc<Unit>,
-        published: &mut Option<(Interface, Arc<Unit>)>) -> Result<bool, String> {
-    steps::add_own_versions(&mut versions, &items, &layouts);
+fn publish(session: &mut Session, args: &Arguments, versions: &Versions, pool: &Pool, layouts: Arc<Unit>,
+           published: &mut Option<(Interface, Arc<Unit>, Versions)>) -> Result<bool, String> {
     let interface = session.interface(pool).map_err(|errors| render::errors(session, &errors))?;
     // Compare compiler-owned identities. A failed second write must not
     // leave the *old* pair marked valid after replacing the first file.
-    let same = published.as_ref().is_some_and(|(types, layout)|
+    let same = published.as_ref().is_some_and(|(types, layout, _)|
         types.is_shared_with(&interface) && Arc::ptr_eq(layout, &layouts));
     if !same {
         *published = None;
@@ -118,14 +119,19 @@ fn emit(session: &mut Session, args: &Arguments, mut versions: Versions, pool: &
         for (name, checksum) in session.library_checksums() { sums.add_checksum(name, checksum); }
         disk::write_interface(&format!("{}.rti", args.crate_name), &interface, file)?;
         disk::write_layouts(&format!("{}.rtc", args.crate_name), sums, steps::file_of_layouts(args, &layouts))?;
-        *published = Some((interface, layouts));
+        let mut current = versions.copy();
+        steps::add_own_versions(&mut current, &interface, &layouts);
+        *published = Some((interface, layouts, current));
     }
-    let parts = mir_library::to_parts(&bodies, false);
+    Ok(!same)
+}
+
+fn write_bodies(args: &Arguments, mut versions: Versions, bodies: &Bodies) -> Result<(), String> {
+    let parts = mir_library::to_parts(bodies, false);
     let exported = mir_library::to_parts(&bodies.export(Visible::Generic), false);
     versions.add_encoded("all bodies", &parts.0);
     versions.add_encoded("exported bodies", &exported.0);
-    exports::write(args.output, versions, args.limits, parts)?;
-    Ok(!same)
+    exports::write(args.output, versions, args.limits, parts)
 }
 
 struct Link {
@@ -139,16 +145,31 @@ impl Link {
         self.versions.push(version);
         Ok(())
     }
-    fn build(&mut self, libraries: &[String], limits: CompilationConfig, command: u8) -> Result<(), String> {
-        for path in &libraries[self.units.len()..] { self.append(path, limits)?; }
-        let result = self.emit(limits, command);
+    fn build(&mut self, libraries: &[String], args: &Arguments, history: &History, command: u8) -> Result<(), String> {
+        for path in &libraries[self.units.len()..] { self.append(path, args.limits)?; }
+        // The direct linker consumes the compiler's checked MIR without
+        // exporting, checksumming, writing, reopening and decoding it. The
+        // separate LLVM translator still needs the complete .rtb on disk.
+        let (functions, declarations) = history.kept.items();
+        let version = &history.published.as_ref().unwrap().2;
+        let bodies = if command == b'I' {
+            let rest = history.rest.as_ref().unwrap();
+            let bodies = Bodies::with_foreign(functions, declarations, rest.roots().to_vec(), rest.foreign().to_vec())
+                .with_linked(rest.linked().to_vec());
+            write_bodies(args, version.copy(), &bodies)?;
+            bodies
+        } else {
+            Bodies::new(functions, declarations, Vec::new())
+        };
+        self.units.push(super::unit(bodies)?);
+        self.versions.push(version.copy());
+        let result = self.emit(args.limits, command);
         self.units.truncate(libraries.len());
         self.versions.truncate(libraries.len());
         result
     }
     fn emit(&mut self, limits: CompilationConfig, command: u8) -> Result<(), String> {
-        let pinned = self.units.len();
-        self.append("app.rtb", limits)?;
+        let pinned = self.units.len() - 1;
         self.append("android_entry.rtb", limits)?;
         steps::check_versions(&self.versions)?;
         if command == b'I' {
@@ -183,17 +204,17 @@ pub fn serve(words: &[String]) -> Result<(), String> {
     let pool = Pool::new(args.threads.unwrap_or(1));
     let (mut session, versions) = open(&args)?;
     let mut linker = Link { units: Vec::new(), versions: Vec::new(), previous: Vec::new(), tables: None };
-    let mut history = History { kept: KeptBodies::new(), published: None };
+    let mut history = History { kept: KeptBodies::new(), published: None, rest: None, defined: 0 };
     let mut command = [0u8];
     let mut checked = false;
     while io::stdin().read(&mut command).map_err(|e| e.to_string())? != 0 {
         let result = match command[0] {
             b'F' => {
-                let result = compile(&mut session, &args, versions.copy(), &pool, &mut history);
+                let result = compile(&mut session, &args, &versions, &pool, &mut history);
                 checked = result.is_ok();
                 result
             }
-            b'L' | b'I' | b'H' if checked => linker.build(&words[..at], args.limits, command[0]),
+            b'L' | b'I' | b'H' if checked => linker.build(&words[..at], &args, &history, command[0]),
             _ => return Err(String::from("invalid compiler session request")),
         };
         let answer = match result {

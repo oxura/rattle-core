@@ -3,7 +3,7 @@
 use crate::{Gesture, GesturePhase, Screen};
 use crate::scene::Element;
 
-/// Destination in dp relative to the panel's slot. Scale is a percentage
+/// Destination in dp from the slot's logical start and top. Scale is a percentage
 /// about the destination center. Opacity (0..255) multiplies each paint's
 /// alpha. A zero dimension or scale hides the tree, not its layout slot.
 #[derive(Clone, Copy)]
@@ -12,6 +12,12 @@ pub struct Motion {
     pub width: u32, pub height: u32,
     pub scale: u16, pub opacity: u8,
 }
+
+/// Link different local row keys on two pages. The incoming tree crossfades
+/// with the departing tree. arc is the vertical offset at the midpoint in
+/// dp (negative bends upwards); the endpoints are always exact.
+#[derive(Clone, Copy)]
+pub struct Shared { pub id: u32, pub arc: i16 }
 
 /// Time-based interpolation. EaseInOut is the smooth step used by animated_panel.
 #[derive(Clone, Copy)]
@@ -43,6 +49,12 @@ impl Animation {
         self
     }
 
+    /// Add a per-item offset to the base delay, saturating at 65535ms.
+    pub fn stagger(mut self, index: u32, gap_ms: u16) -> Self {
+        self.wait = self.wait.saturating_add(index.saturating_mul(gap_ms as u32).min(65535) as u16);
+        self
+    }
+
     // The middle byte selects the page transition; panel records leave it zero.
     fn spec(self) -> u32 { self.curve | ((self.wait as u32) << 16) }
 }
@@ -67,12 +79,52 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.panel(key, slot_height, root);
     }
 
+    /// Start a newly mounted key at `from`. Redraws preserve its clock;
+    /// retargeting mid-entrance takes over immediately at the current pose.
+    pub fn enter_panel(&mut self, key: u32, slot_height: u32, from: Motion, target: Motion,
+                       animation: Animation, root: &Element) {
+        self.pose(target, animation);
+        let xy = from.x as u16 as u32 | ((from.y as u16 as u32) << 16);
+        let size = from.width.min(65535) | (from.height.min(65535) << 16);
+        self.part(71, xy, size).word(from.scale as u32 | ((from.opacity as u32) << 16));
+        self.panel(key, slot_height, root);
+    }
+
+    /// The first row on a scene page. Compress to a pinned height as the
+    /// page scrolls, or use zero to scroll away. Parallax (0..100) offsets
+    /// the artwork during collapse only. Use a solid backing for sticky text.
+    pub fn scroll_header(&mut self, key: u32, expanded_dp: u32, collapsed_dp: u32,
+                         parallax_percent: u8, root: &Element) {
+        assert!(collapsed_dp <= expanded_dp);
+        self.widget(72, 0, collapsed_dp | ((parallax_percent.min(100) as u32) << 16), "");
+        self.panel(key, expanded_dp, root);
+    }
+
     /// Match a passive panel with the same unique key on the next page.
     /// Its destination tree travels above both pages using the page timing.
     pub fn shared_panel(&mut self, key: u32, slot_height: u32, target: Motion, animation: Animation, root: &Element) {
         self.pose(target, animation);
         self.widget(63, 0, 0, "");
         self.panel(key, slot_height, root);
+    }
+
+    /// Like shared_panel, but the whole layout slot is an accessible action.
+    pub fn shared_action(&mut self, key: u32, message: M, slot_height: u32, target: Motion,
+                         animation: Animation, root: &Element) {
+        self.pose(target, animation);
+        self.widget(63, 0, 0, "");
+        self.scene_action(key, message, false, slot_height, root);
+    }
+
+    /// Use a separate transition identity and crossfade both trees along
+    /// a curved path. The link ID must be unique among shared rows.
+    pub fn shared_element(&mut self, key: u32, message: Option<M>, link: Shared, slot_height: u32,
+                          target: Motion, animation: Animation, root: &Element) {
+        assert!(link.id != 0);
+        self.pose(target, animation);
+        self.part(63, 0, link.arc as u16 as u32).word(link.id);
+        if let Some(msg) = message { self.scene_action(key, msg, false, slot_height, root); }
+        else { self.panel(key, slot_height, root); }
     }
 
     /// The touch target stays in its layout slot. While dragging, translate
@@ -82,7 +134,8 @@ impl<'a, M: Copy> Screen<'a, M> {
                          animation: Animation, sample: Option<Gesture>, root: &Element) {
         match sample {
             Some(g) if matches!(g.phase, GesturePhase::Drag | GesturePhase::Glide) => {
-                target.x = target.x.saturating_add(g.dx as i16);
+                let dx = if self.rtl() { -g.dx } else { g.dx };
+                target.x = target.x.saturating_add(dx as i16);
                 target.y = target.y.saturating_add(g.dy as i16);
                 target.scale = (target.scale as f32 * g.scale) as u16;
                 self.pose(target, Animation::SNAP);
@@ -91,7 +144,8 @@ impl<'a, M: Copy> Screen<'a, M> {
                 self.pose(target, animation);
                 if let Some(g) = sample && matches!(g.phase, GesturePhase::Release)
                     && animation.curve == 4 && animation.wait == 0 {
-                    self.widget(64, g.vx as i16 as u16 as u32, g.vy as i16 as u16 as u32, "");
+                    let vx = if self.rtl() { -g.vx } else { g.vx };
+                    self.widget(64, vx as i16 as u16 as u32, g.vy as i16 as u16 as u32, "");
                 }
             }
         }

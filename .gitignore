@@ -5,6 +5,7 @@
 /examples/warehouse-ui/build/
 /examples/atlas/build/
 /examples/lighttable/build/
+/examples/forma/build/
 /dist/
 __pycache__/
 *.py[cod]

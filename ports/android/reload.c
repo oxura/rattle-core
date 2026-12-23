@@ -118,7 +118,7 @@ int reload_start(struct host *h) {
 #endif
     int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (fd < 0) return -1;
-    if (inotify_add_watch(fd, h->app->activity->internalDataPath, IN_MOVED_TO) < 0 ||
+    if (inotify_add_watch(fd, h->app->activity->internalDataPath, IN_CLOSE_WRITE) < 0 ||
         ALooper_addFd(ALooper_forThread(), fd, LOOPER_ID_USER, ALOOPER_EVENT_INPUT, NULL, NULL) != 1) {
         close(fd);
         return -1;
@@ -162,7 +162,7 @@ static bool identical(int current, int incoming, long size) {
 
 // Transport integrity, not authentication. This channel is restricted to
 // run-as inside a debuggable APK. Never patch the live mapping in place.
-static const char *unpack(struct generation *old, int packet, const char *path, long *size, uint32_t crc) {
+static const char *unpack(struct generation *old, int packet, char *path, long *size, uint32_t crc) {
     const uint8_t *data = mmap(NULL, *size, PROT_READ, MAP_PRIVATE, packet, 0);
     if (data == MAP_FAILED) return "map failed";
     long length = *size;
@@ -192,10 +192,11 @@ static const char *unpack(struct generation *old, int packet, const char *path, 
     }
     munmap((void *)previous, info.st_size);
     if (error) goto done;
-    // Replace only the private packet name. Android requires a read-only
-    // inode before the first byte of executable code is written.
+    // The output must not trigger a second input notification. The input
+    // name has already been checked; keep the nonce and drop .wire only.
     error = "write failed";
     if (unlink(path)) goto done;
+    memcpy(path + strlen(path) - strlen(".wire.so"), ".so", sizeof ".so");
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0400);
     if (fd < 0) goto done;
     ssize_t written = write(fd, image, target);
@@ -206,7 +207,7 @@ done:
     return error;
 }
 
-static const char *replace(struct host *h, const char *path, long expected, uint32_t crc) {
+static const char *replace(struct host *h, char *path, long expected, uint32_t crc) {
     if (h->failed || h->editor.draft || jobs_busy(h)) return "busy";
     uint32_t viewport = rattle_entry((uint8_t *)h, VIEWPORT, 0, 0);
     if (!viewport) return "busy";
@@ -295,7 +296,7 @@ bool reload_receive(struct host *h, int fd) {
     for (ssize_t i = 0; i < length;) {
         const struct inotify_event *ev = (const struct inotify_event *)(buf + i);
         i += sizeof *ev + ev->len;
-        if (!ev->len || !(ev->mask & IN_MOVED_TO)) continue;
+        if (!ev->len || !(ev->mask & IN_CLOSE_WRITE)) continue;
         const char *name = ev->name;
         if (strncmp(name, channel, prefix)) continue;
         const char *hex = "0123456789abcdef";
@@ -308,7 +309,7 @@ bool reload_receive(struct host *h, int fd) {
         if (expected <= 0 || expected > 64 * 1024 * 1024 || *end != '-') continue;
         const char *checksum = end + 1;
         unsigned long crc = strtoul(checksum, &end, 10);
-        if (end == checksum || crc > UINT32_MAX || strcmp(end, ".so")) continue;
+        if (end == checksum || crc > UINT32_MAX || strcmp(end, ".wire.so")) continue;
         char path[4096], ack[4096];
         if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path ||
             snprintf(ack, sizeof ack, "%s/%s%.16s.ack", dir, channel, id) >= (int)sizeof ack) continue;

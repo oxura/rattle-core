@@ -11,7 +11,7 @@ buildscript {
 subprojects {
     repositories { google(); mavenCentral() }
     apply plugin: 'com.android.application'
-    if (name in ['views', 'compose', 'catalogCompose', 'catalogViews', 'atlasCompose']) {
+    if (name in ['views', 'compose', 'catalogCompose', 'catalogViews', 'atlasCompose', 'formaCompose']) {
         apply plugin: 'org.jetbrains.kotlin.android'
     }
     android {
@@ -36,7 +36,7 @@ subprojects {
     }
 }
 
-configure([project(':compose'), project(':catalogCompose'), project(':atlasCompose')]) {
+configure([project(':compose'), project(':catalogCompose'), project(':atlasCompose'), project(':formaCompose')]) {
     apply plugin: 'org.jetbrains.kotlin.plugin.compose'
     android.buildFeatures.compose = true
     dependencies {

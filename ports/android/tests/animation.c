@@ -12,6 +12,8 @@ static struct sample {
     float shift, x, fill;
     unsigned alpha, fade, captured, reused, clip, unclipped, backdrops, copies;
     unsigned retained_page, route;
+    float top, height, marker, tile, shared_x, shared_y;
+    unsigned alpha_a, alpha_b;
 } frame;
 
 void *rattle_assets(struct host *host) { return host->app; }
@@ -26,9 +28,16 @@ unsigned rattle_schedule(struct host *host, uint64_t command, unsigned n) {
 static unsigned editor_token;
 bool rattle_edit(struct host *host, uint32_t token, const uint8_t *title, uint32_t tn, const uint8_t *value,
                  uint32_t n, uint32_t limit, uint32_t mode, const int32_t *bounds) {
-    assert(host == &h && tn == 4 && !memcmp(title, "Note", tn));
-    assert(limit == 64 && mode == 2 && n == 20 && !memcmp(value, "ab𐐀مرحبا\nend", n));
-    assert(bounds[6] == 2 && bounds[7] == 9); // non-BMP letter takes two UTF-16 units
+    assert(host == &h);
+    if (mode == 11) {
+        assert(tn == 6 && !memcmp(title, "Amount", tn) && limit == 16);
+        assert(n == 5 && !memcmp(value, "12.50", n) && bounds[8] == 1);
+        assert(bounds[6] == -1 && bounds[7] == -1);
+    } else {
+        assert(tn == 4 && !memcmp(title, "Note", tn));
+        assert(limit == 64 && mode == 2 && n == 20 && !memcmp(value, "ab𐐀مرحبا\nend", n));
+        assert(bounds[6] == 2 && bounds[7] == 9); // non-BMP letter takes two UTF-16 units
+    }
     editor_token = token;
     return true;
 }
@@ -44,6 +53,7 @@ int32_t rattle_vk_open(void *ctx, struct host *host) { return ctx == host && hos
 int32_t rattle_vk_detach(void *ctx) { return ctx == &h; }
 void rattle_vk_close(void *ctx) { assert(ctx == &h); }
 uint64_t rattle_vk_present(void *ctx) { return ctx == &h; }
+uint32_t rattle_vk_age(void *ctx) { assert(ctx == &h); return 0; }
 
 static float scalar(uint32_t bits) {
     float value;
@@ -52,6 +62,7 @@ static float scalar(uint32_t bits) {
 }
 uint64_t rattle_vk_submit(void *ctx, const uint32_t *p, uint32_t bytes) {
     static unsigned target;
+    static unsigned retained_a, retained_b;
     assert(ctx == &h && bytes >= 28);
     for (p += 7, bytes -= 28; bytes; p += 3 + p[2]/4) {
         assert(bytes >= 12 && p[2] <= bytes-12);
@@ -68,7 +79,11 @@ uint64_t rattle_vk_submit(void *ctx, const uint32_t *p, uint32_t bytes) {
         if (*p == 3 && p[4] == 2) ++frame.copies;
         if (target) continue; // the outgoing capture is not the window
         if (*p == 11 && p[1] == 1) ++frame.reused;
-        if (*p == 11 && p[1] == 0) ++frame.retained_page;
+        if (*p == 11 && p[1] == 0) {
+            ++frame.retained_page;
+            frame.alpha_a = retained_a;
+            frame.alpha_b = retained_b;
+        }
         if (*p == 2) frame.shift = scalar(p[7]);
         if (*p == 7) {
             assert(p[1] == h.width && p[3] == h.height + h.bottom && p[7] == (unsigned)h.left);
@@ -78,9 +93,24 @@ uint64_t rattle_vk_submit(void *ctx, const uint32_t *p, uint32_t bytes) {
         if (*p == 8) ++frame.unclipped;
         if (*p != 9 && *p != 10) continue;
         assert(p[2] && !(p[2] % 40));
+        bool retain = *p == 10 && p[1] == 0;
+        if (retain) retained_a = retained_b = 0;
         for (unsigned i = 0; i < p[2]/40; ++i) {
             const uint32_t *q = p + 3 + 10*i;
             if ((q[6] >> 16) == 0xff44) frame.route = q[6] & 65535;
+            if (q[6] == 0xffcc7700) { frame.top = scalar(q[1]); frame.height = scalar(q[3]); }
+            if (q[6] == 0xff123456) frame.marker = scalar(q[0]);
+            if (q[6] == 0xff993300) frame.tile = scalar(q[0]);
+            if ((q[6] & 0xffffff) == 0x77aa00) {
+                frame.alpha_a = q[6] >> 24;
+                if (retain) retained_a = frame.alpha_a;
+            }
+            if ((q[6] & 0xffffff) == 0x77aa01) {
+                frame.alpha_b = q[6] >> 24;
+                if (retain) retained_b = frame.alpha_b;
+                frame.shared_x = scalar(q[0]);
+                frame.shared_y = scalar(q[1]);
+            }
             if ((q[6] & 0xffffff) == 0x1255ab) {
                 frame.x = scalar(q[0]) - 24;
                 frame.alpha = q[6] >> 24;
@@ -110,6 +140,158 @@ static void tick(unsigned ms, bool running) {
 }
 static void at(float x) {
     assert(frame.alpha && frame.x > x - 0.1f && frame.x < x + 0.1f);
+}
+
+static const uint32_t *snapshot(void) {
+    const uint32_t *nodes = (void *)(uintptr_t)event(20, 1, 0);
+    assert(nodes);
+    return nodes;
+}
+
+static void scroll_by(unsigned distance) {
+    assert(event(10, 150, 400) == 3 && event(11, 150, 400 - distance) == 3);
+    assert(event(13, 0, 0) == 3);
+    tick(0, false);
+}
+
+static void interaction(void) {
+    h.animate = 1;
+    page(26);
+    tick(40, true); at(0);
+    page(26); // stable keys retain a stagger's original deadline
+    tick(70, true); at(45);
+    press(); // interrupt without another 60ms wait
+    tick(100, true); at(22.5f);
+    tick(100, false); at(0);
+    page(27);
+    tick(0, false);
+    assert(frame.top == 12 && frame.height == 180);
+    scroll_by(72);
+    assert(frame.top == -15 && frame.height == 135);
+    h.animate = 0;
+    tick(0, false);
+    assert(frame.top == 0 && frame.height == 120); // no decorative parallax
+    scroll_by(90);
+    assert(frame.top == 0 && frame.height == 60);
+    const uint32_t *nodes = snapshot();
+    assert(nodes[7] == 2 && nodes[10] == 60 && nodes[12] == 110);
+    assert(event(10, 100, 40) == 3 && event(12, 100, 40) == 3);
+    assert(snapshot()[1] == 27); // the pinned title obscures the row
+    assert(event(10, 100, 68) == 3 && event(12, 100, 68) == 3);
+    assert(snapshot()[1] == 102);
+
+    page(28);
+    tick(0, false);
+    assert(frame.marker == 568 && frame.tile == 314); // logical Row and themed virtual column
+    nodes = snapshot();
+    assert(nodes[7] == 201 && nodes[9] == 314 && nodes[11] == 604);
+    assert(event(21, 201, 65540) == 3 && snapshot()[4] == 201);
+    assert(event(21, 201, 65541) == 3 && !snapshot()[4]);
+    assert(event(9, 122, 0) == 3 && event(9, 21, 0) == 3 && event(9, 66, 0) == 3);
+    assert(snapshot()[1] == 102); // physical Left from the first RTL tile
+    page(28);
+    tick(0, false);
+    assert(event(10, 40, 30) == 3 && event(12, 40, 30) == 3 && snapshot()[1] == 102);
+    page(28);
+    tick(0, false);
+    assert(event(10, 542, 90) == 3 && event(12, 542, 90) == 3 && snapshot()[1] == 100);
+    page(29);
+    tick(0, false);
+    assert(event(10, 38, 40) == 3 && event(12, 38, 40) == 3 && snapshot()[1] == 210);
+    page(29);
+    tick(0, false);
+    assert(event(9, 61, 0) == 3 && event(9, 22, 0) == 3 && snapshot()[1] == 204);
+
+    page(30);
+    tick(0, false);
+    h.animate = 1;
+    assert(event(10, 450, 50) == 3 && event(11, 136, 50) == 3);
+    tick(0, false);
+    assert(frame.alpha_a == 128 && frame.alpha_b == 128 && frame.shared_x == 124 && frame.shared_y == 61);
+    assert(snapshot()[1] == 30); // no speculative navigation or replacement bindings
+    assert(event(13, 0, 0) == 3);
+    tick(1200, false);
+    assert(frame.alpha_a == 255 && !frame.alpha_b && snapshot()[1] == 30);
+    assert(event(10, 450, 50) == 3 && event(11, 136, 50) == 3 && event(12, 450, 50) == 3);
+    tick(0, false); // the release location, not the last MOVE, wins
+    assert(frame.alpha_a == 255 && !frame.alpha_b && snapshot()[1] == 30);
+    assert(event(10, 450, 50) == 3 && event(11, 136, 50) == 3 && event(12, 136, 50) == 3);
+    tick(0, true);
+    assert(frame.shared_x == 124 && frame.shared_y == 61 && snapshot()[1] == 31);
+    tick(1200, false);
+    assert(frame.alpha_b == 255 && !frame.alpha_a);
+    assert(event(10, 100, 50) == 3 && event(11, 414, 50) == 3);
+    tick(0, false);
+    assert(frame.alpha_b == 128 && frame.alpha_a == 128 && snapshot()[1] == 31);
+    assert(event(12, 414, 50) == 3);
+    tick(1200, false);
+    assert(snapshot()[1] == 30);
+    page(31); // a noninteractive transition also crossfades separate local keys
+    tick(100, true);
+    assert(frame.shared_x == 124 && frame.shared_y == 61 && frame.alpha_a == 128 && frame.alpha_b == 128);
+    tick(100, false);
+
+    page(32);
+    tick(0, false);
+    assert(event(10, 250, 40) == 3 && event(12, 160, 40) == 3 && snapshot()[1] == 32);
+    assert(event(10, 250, 40) == 3 && event(12, 154, 40) == 3 && snapshot()[1] == 105);
+    page(32);
+    scroll_by(20);
+    assert(event(10, 150, 90) == 3 && event(11, 150, 180) == 3 && event(12, 150, 180) == 3);
+    assert(snapshot()[1] == 32); // scrolled at touch-down: scroll, don't refresh
+    assert(event(10, 150, 90) == 3 && event(11, 150, 180) == 3 && event(12, 150, 130) == 3);
+    assert(snapshot()[1] == 32); // retreated below threshold before release
+    assert(event(10, 150, 90) == 3 && event(12, 150, 162) == 3 && snapshot()[1] == 106);
+    page(32);
+    assert(event(10, 150, 165) == 3);
+    h.now += 360;
+    assert(event(11, 150, 305) == 3 && event(13, 0, 0) == 3 && snapshot()[1] == 32);
+    assert(event(10, 150, 165) == 3);
+    h.now += 360;
+    assert(event(12, 150, 630) == 3 && snapshot()[1] == 1342);
+    page(32);
+    assert(event(10, 150, 165) == 3);
+    h.now += 360;
+    assert(event(12, 150, 120) == 3 && snapshot()[1] == 2134);
+
+    page(33);
+    nodes = snapshot();
+    assert(nodes[15] == 13 && !memcmp(nodes + 16, "Amount, 12.50", 13));
+    assert(event(21, 8, 65536) == 3 && !event(18, 0, 0));
+    assert(event(15, editor_token, UINT32_MAX) == 1 && event(18, 0, 0));
+    assert(event(21, 8, 65536) == 3);
+    assert(event(15, editor_token, 0) == 3 && snapshot()[1] == 108); // empty Save is not Cancel
+    page(34);
+    tick(0, false);
+    assert(frame.height == 43);
+    h.font = 200;
+    assert(event(2, 0, 0) == 3);
+    tick(0, false);
+    assert(frame.height == 56); // 21sp at 2x instead of 32sp at 1x
+    assert(event(10, 50, 80) == 3 && event(12, 50, 80) == 3 && snapshot()[1] == 101);
+    h.font = 100;
+    h.rtl = 1;
+    assert(event(2, 0, 0) == 3);
+    page(19); // platform direction, no explicit layout_rtl
+    tick(0, false);
+    assert(event(10, 480, 40) == 3 && event(12, 480, 40) == 3 && snapshot()[1] == 100);
+    h.animate = 0;
+    page(30);
+    assert(event(10, 100, 50) == 3 && event(11, 410, 50) == 3);
+    tick(0, false);
+    assert(frame.alpha_a == 255 && !frame.alpha_b && !frame.shift);
+    assert(event(12, 410, 50) == 3 && snapshot()[1] == 31);
+    assert(event(10, 410, 50) == 3 && event(12, 100, 50) == 3 && snapshot()[1] == 30);
+    h.animate = 1;
+    page(17);
+    tick(0, false); at(500);
+    assert(event(10, 540, 100) == 3);
+    h.now += 20;
+    assert(event(11, 600, 100) == 3);
+    tick(0, false); at(560); // mirrored placement, physical finger travel
+    assert(event(12, 600, 100) == 3);
+    tick(1, true); assert(frame.x > 560);
+    tick(1200, false); at(500);
 }
 
 int main(void) {
@@ -318,8 +500,10 @@ int main(void) {
     assert(nodes && nodes[1] == 23 && nodes[7] == 7 && nodes[8] == 49 && nodes[15] == 26);
     assert(!memcmp(nodes + 16, "Note, ab𐐀مرحبا\nend", 26));
     assert(event(21, 7, 65536) == 3 && editor_token);
+    assert(event(15, editor_token, UINT32_MAX) == 1);
+    interaction();
     assert(event(8, 0, 0) == 1);
     free(h.engine);
     free(h.model);
-    puts("Passed: keyed motion, spring response and velocity, reduced motion, clock wrap, page composition and idle");
+    puts("Passed: keyed motion, stagger, springs, reduced motion, interactive routes, header, RTL, gestures, editor and focus");
 }

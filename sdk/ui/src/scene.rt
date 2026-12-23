@@ -45,6 +45,11 @@ pub struct Layer<'a>(pub u16, pub u16, pub u16, pub u16, pub Element<'a>);
 #[derive(Clone, Copy)]
 pub enum Symbol { Wallet, History, Tune, Plane, Camera, Shield, Back, Next }
 
+/// A keyboard hint, not an input filter. Always validate the submitted
+/// UTF-8 string, including text supplied via paste or a hardware keyboard.
+#[derive(Clone, Copy)]
+pub enum Keyboard { Text, Search, Multiline, Number, Email, Url, Phone, Decimal }
+
 /// Linear ARGB gradient, with corner radius and shadow softness in dp.
 #[derive(Clone, Copy)]
 pub struct Material {
@@ -440,26 +445,29 @@ impl Rect {
         let mut depth = 0;
         loop {
             let current = &mut path[depth];
-            let rect = current.rect;
+            // Resolve each logical slot once, leaving glyphs, artwork and
+            // photograph pixels untouched. Cursor positions stay logical.
+            let mut rect = current.rect;
+            if ui.rtl() { rect.x = self.w - rect.x - rect.w; }
             let next = match current.node {
                 Element::Surface(material, inner) if current.index == 0 && rect.w > 0 && rect.h > 0 => {
                     current.index = 1;
                     ui.material(rect.x | (rect.y << 16), rect.w | (rect.h << 16), material.from, material.to,
                         material.radius as u32 | ((material.shadow as u32) << 16));
-                    Some(Cursor::new(rect, inner))
+                    Some(Cursor::new(current.rect, inner))
                 }
                 Element::Panel(panel, inner) if rect.w > 0 && rect.h > 0 => {
                     panel.paint(ui, rect, current.index != 0);
                     if current.index == 0 {
                         current.index = 1;
-                        Some(Cursor::new(rect, inner))
+                        Some(Cursor::new(current.rect, inner))
                     } else { None }
                 }
                 Element::Inset(dx, dy, inner) if current.index == 0 => {
                     current.index = 1;
                     let x = (*dx).min(rect.w / 2);
                     let y = (*dy).min(rect.h / 2);
-                    Some(Cursor::new(Rect { x: rect.x + x, y: rect.y + y, w: rect.w - 2*x, h: rect.h - 2*y }, inner))
+                    Some(Cursor::new(Rect { x: current.rect.x + x, y: rect.y + y, w: rect.w - 2*x, h: rect.h - 2*y }, inner))
                 }
                 Element::Stack(_) | Element::Row(..) | Element::Column(..) | Element::Flow(..)
                 | Element::Canvas(..) | Element::Pin(..) | Element::Adaptive(..) => current.next(),
@@ -487,7 +495,12 @@ impl Rect {
                 ui.image_data(asset, *radius, alt);
             }
             Element::Icon(symbol, color) => {
-                ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color, 0x10000 | *symbol as u32, "");
+                let icon = match symbol {
+                    Symbol::Back if ui.rtl() => Symbol::Next,
+                    Symbol::Next if ui.rtl() => Symbol::Back,
+                    _ => *symbol,
+                };
+                ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color, 0x10000 | icon as u32, "");
             }
             Element::Type(_, _, align, color, text) | Element::Paragraph(_, _, align, color, _, text)
             | Element::Styled(_, align, color, text) => {
@@ -497,11 +510,13 @@ impl Rect {
                     Element::Styled(font, ..) => *font,
                     _ => unreachable!(),
                 };
-                ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color, font.spec(*align), text);
+                // Wrapped lines use Android's paragraph-relative alignment.
+                let edge = if font.lines <= 1 { ui.edge(*align) } else { *align };
+                ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color, font.spec(edge), text);
             }
             Element::Text(style, align, color, text) => {
                 ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color,
-                    *style as u32 | ((*align as u32) << 8), text);
+                    *style as u32 | ((ui.edge(*align) as u32) << 8), text);
             }
             Element::Label(Style::Amount, text) => self.paint(ui, 40, text),
             Element::Label(Style::Caption, text) => self.paint(ui, 41, text),
@@ -522,6 +537,7 @@ impl Rect {
                 self.paint(ui, 30, "");
                 let mut fill = *self;
                 fill.w = self.w * (*value).min(100) / 100;
+                if ui.rtl() { fill.x += self.w - fill.w; }
                 fill.paint(ui, 31, "");
             }
             _ => {}
@@ -534,7 +550,22 @@ impl<'a, M: Copy> Screen<'a, M> {
     pub fn width(&self) -> u32 { (self.viewport & 65535).max(1) }
 
     /// Reserve line space for the system font size. Never shrink the touch target.
-    pub fn scaled(&self, dp: u32) -> u32 { (dp * ((self.viewport >> 16) & 32767).max(100) + 99) / 100 }
+    pub fn scaled(&self, dp: u32) -> u32 { (dp * ((self.viewport >> 16) & 16383).max(100) + 99) / 100 }
+
+    /// Fluid type across 280..520dp of effective reading width. Large
+    /// system text narrows that measure; Android still applies the full
+    /// user font scale to the selected sp size.
+    pub fn adaptive_font(&self, compact_sp: u8, wide_sp: u8, weight: Weight) -> Font {
+        let width = self.width() * 100 / self.scaled(100);
+        let t = width.clamp(280, 520) - 280;
+        let size = (compact_sp as u32 * (240 - t) + wide_sp as u32 * t + 120) / 240;
+        Font::new(size.clamp(8, 72) as u8, weight)
+    }
+
+    fn edge(&self, align: Align) -> Align {
+        if !self.rtl() { return align; }
+        match align { Align::Start => Align::End, Align::End => Align::Start, Align::Center => Align::Center }
+    }
 
     /// Preferred height in dp for a scene at a given width. Text reserves
     /// one scaled line box; Android still shapes and ellipsizes the glyphs.
@@ -666,17 +697,25 @@ impl<'a, M: Copy> Screen<'a, M> {
     /// A native editor. Submit receives the complete UTF-8 value, never a partial composition.
     pub fn scene_editor<const N: usize>(&mut self, key: u32, message: M, title: &str,
         value: &crate::Text<N>, search: bool, height: u32, root: &Element) {
+        let keyboard = if search { Keyboard::Search } else { Keyboard::Text };
+        self.scene_input(key, message, title, value, keyboard, height, root);
+    }
+
+    /// Edit a scene field in place. Android owns text selection, composing
+    /// spans and undo. Only explicit Save/Search produces Event::Submit.
+    pub fn scene_input<const N: usize>(&mut self, key: u32, message: M, title: &str,
+        value: &crate::Text<N>, keyboard: Keyboard, height: u32, root: &Element) {
         assert!(N > 0 && N <= 16384 && !title.is_empty() && title.len() <= 1024);
-        self.editor_data(key, message, title, value.as_str(), N as u32, search as u32);
-        self.contents(height.max(48), root);
+        // Bit 2 is the existing selection suffix flag.
+        let mode = keyboard as u32;
+        self.editor_data(key, message, title, value.as_str(), N as u32, if mode < 4 { mode } else { mode + 4 });
+        self.contents(height.max(if matches!(keyboard, Keyboard::Multiline) { 88 } else { 48 }), root);
     }
 
     /// Native scrolling editor. Enter inserts a newline; only Save commits.
     pub fn scene_text_area<const N: usize>(&mut self, key: u32, message: M, title: &str,
         value: &crate::Text<N>, height: u32, root: &Element) {
-        assert!(N > 0 && N <= 16384 && !title.is_empty() && title.len() <= 1024);
-        self.editor_data(key, message, title, value.as_str(), N as u32, 2);
-        self.contents(height.max(88), root);
+        self.scene_input(key, message, title, value, Keyboard::Multiline, height, root);
     }
 
     /// Open an editor with a selected UTF-8 byte range. Equal boundaries

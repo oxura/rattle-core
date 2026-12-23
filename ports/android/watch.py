@@ -121,6 +121,9 @@ class Compiler:
 # The reference is always the last *acknowledged* ELF, never the last build.
 # Bound CPU and memory for unusually large programs; they use the streaming path.
 DELTA_LIMIT = 4 << 20
+# A complete inline header still fits a single atomic Linux pipe write.
+INLINE_LIMIT = 768
+OCTAL = tuple(f'\\0{n:03o}'.encode() for n in range(256))
 
 
 def delta(base, image):
@@ -152,16 +155,20 @@ class Hot:
 cd files
 umask 077
 id={self.channel}{secrets.token_hex(8)}
-trap 'rm -f "$id.ack"; if test -n "$p"; then rm -f "$p" "$p.tmp"; fi' EXIT
+trap 'rm -f "$id.ack"; if test -n "$p"; then rm -f "$p"; fi' EXIT
 mkfifo "$id.ack"
 exec 3<>"$id.ack"
 umask 377
-while read -r nonce size crc; do
-    p=$id-$nonce-$size-$crc.so
-    {receive} >"$p.tmp"
-    mv "$p.tmp" "$p"
+set -C
+while read -r nonce size crc inline; do
+    p=$id-$nonce-$size-$crc.wire.so
+    if test -n "$inline"; then
+        print -n -- "$inline" >"$p"
+    else
+        {receive} >"$p"
+    fi
     read -r -t 8 result <&3
-    printf '%s\\n' "$result"
+    print -r -- "$result"
 done'''
         command = shlex.join(['run-as', package, 'sh', '-c', script])
         # Ctrl-C belongs to the watcher. Let close() deliver EOF so the
@@ -239,7 +246,13 @@ done'''
         if not self.transport:
             self.open()
         nonce = secrets.token_hex(8).encode()
-        header = nonce + f' {size} {checksum}\n'.encode()
+        header = nonce + f' {size} {checksum}'.encode()
+        # Android mksh can emit small binary deltas without launching head,
+        # mv or base64. Never interpolate app bytes into a shell command.
+        if isinstance(stream, io.BytesIO) and 0 < size <= INLINE_LIMIT:
+            header += b' ' + b''.join(map(OCTAL.__getitem__, stream.read(size)))
+            size = 0
+        header += b'\n'
         ack = self.windows_transfer(stream, header) if apk.WINDOWS else self.splice(stream, header, size)
         if not ack or len(ack) > 256 or not ack.endswith(b'\n'):
             return None

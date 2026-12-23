@@ -18,13 +18,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Two CPU-only lookahead slots. A scroll can start with all twelve visible
+// slots pinned. Never use speculative work to evict one of those textures.
+enum { LOOKAHEAD = 2, PHOTO_HINT = 1u << 31 };
 enum state { EMPTY, QUEUED, READING, READY, UPLOADED, FAILED };
 typedef char image_path[sizeof("images/") + 96];
 struct photo {
     image_path path;
     uint64_t used;
     enum state state;
-    uint32_t texture, width, height;
+    uint32_t texture, width, height, resident;
 #ifndef RATTLE_VULKAN
     uint16_t texture_width, texture_height;
 #endif
@@ -39,7 +42,11 @@ struct images {
     pthread_cond_t work;
     bool stop;
     uint64_t frame;
-    struct photo photos[PHOTO_SLOTS];
+    struct photo photos[PHOTO_SLOTS + LOOKAHEAD];
+    uint32_t resident, budget;
+#ifdef RATTLE_VULKAN
+    void *renderer;
+#endif
     // Render thread only. A deferred miss reserves one of the frame's
     // distinct names, but cannot displace another visible tile until present.
     unsigned requested, waiting;
@@ -130,7 +137,8 @@ static void *reader(void *arg) {
     pthread_mutex_lock(&c->lock);
     while (!c->stop) {
         struct photo *p = NULL;
-        for (int i = 0; i < PHOTO_SLOTS; ++i) {
+        for (int i = 0; i < PHOTO_SLOTS + LOOKAHEAD; ++i) {
+            if (i == PHOTO_SLOTS && p) break; // visible demand before any hint
             struct photo *candidate = &c->photos[i];
             if (candidate->state == QUEUED && (!p || candidate->used > p->used)) p = candidate;
         }
@@ -161,6 +169,10 @@ struct images *rattle_images(struct host *h) {
     c->files = h->app->activity->internalDataPath;
     c->vm = h->app->activity->vm;
     c->frame = 1;
+    // Budget about one viewport of cached RGBA. The visible working set
+    // always wins, even on a small screen showing twelve full-size photos.
+    uint64_t bytes = (uint64_t)h->width * h->height * 4;
+    c->budget = bytes < (1 << 20) ? 1 << 20 : bytes > (8 << 20) ? 8 << 20 : bytes;
     if (!pthread_mutex_init(&c->lock, NULL)) {
         if (!pthread_cond_init(&c->work, NULL)) {
             if (!pthread_create(&c->thread, NULL, reader, c)) return c;
@@ -181,7 +193,7 @@ void rattle_images_close(struct images *c) {
     pthread_cond_destroy(&c->work);
     pthread_mutex_destroy(&c->lock);
     // The renderer releases the textures with its context (also on context loss).
-    for (int i = 0; i < PHOTO_SLOTS; ++i) free(c->photos[i].rgba);
+    for (int i = 0; i < PHOTO_SLOTS + LOOKAHEAD; ++i) free(c->photos[i].rgba);
     free(c);
 }
 
@@ -193,20 +205,77 @@ static void queue(struct images *c, struct photo *p, const char *path) {
     pthread_cond_signal(&c->work);
 }
 
+// All path and state changes happen with the worker lock held. Move decoded
+// ownership, not pixels. An in-flight read already owns the only copy.
+static bool demand(struct images *c, struct photo *p, const char *path) {
+    for (unsigned i = PHOTO_SLOTS; i < PHOTO_SLOTS + LOOKAHEAD; ++i) {
+        struct photo *hint = &c->photos[i];
+        if (strcmp(hint->path, path)) continue;
+        if (hint->state == READING) return false;
+        free(p->rgba);
+        p->rgba = hint->rgba;
+        p->width = hint->width;
+        p->height = hint->height;
+        p->state = hint->state;
+        memcpy(p->path, hint->path, sizeof p->path);
+        *hint = (struct photo){0};
+        return true;
+    }
+    queue(c, p, path);
+    return true;
+}
+
+static void hint(struct images *c, const char *path) {
+    struct photo *old = NULL;
+    for (unsigned i = PHOTO_SLOTS; i < PHOTO_SLOTS + LOOKAHEAD; ++i) {
+        struct photo *p = &c->photos[i];
+        if (!strcmp(p->path, path)) { p->used = c->frame; return; }
+        if (p->state != READING && p->used < c->frame && (!old || p->used < old->used)) old = p;
+    }
+    if (old) {
+        queue(c, old, path);
+        old->used = c->frame;
+    }
+}
+
+static void trim(struct images *c) {
+    for (unsigned i = 0; i < PHOTO_SLOTS && c->resident > c->budget; ++i) {
+        struct photo *p = &c->photos[i];
+        if (!p->resident || p->used + 4 >= c->frame) continue;
+        // A queued replacement can still own its predecessor's texture.
+        // The worker never touches texture names or resident byte counts.
+        pthread_mutex_lock(&c->lock);
+        if (p->state == UPLOADED) {
+            p->state = EMPTY;
+            p->path[0] = 0;
+            p->used = 0;
+        }
+        pthread_mutex_unlock(&c->lock);
+#ifdef RATTLE_VULKAN
+        rattle_vk_release_photo(c->renderer, i);
+#else
+        glDeleteTextures(1, &p->texture);
+#endif
+        p->texture = 0;
+        c->resident -= p->resident;
+        p->resident = 0;
+    }
+}
+
 void rattle_images_presented(struct images *c) {
     if (c->waiting) {
         pthread_mutex_lock(&c->lock);
         for (unsigned i = 0; i < PHOTO_SLOTS && c->waiting; ++i) {
             struct photo *p = &c->photos[i];
             if (p->used == c->frame || p->state == READING) continue;
-            queue(c, p, c->deferred[--c->waiting]);
-            p->used = c->frame;
+            if (demand(c, p, c->deferred[--c->waiting])) p->used = c->frame;
         }
         // A worker still decoding a displaced tile can delay the miss
         // another frame. The recorder already requested that redraw.
         c->waiting = 0;
         pthread_mutex_unlock(&c->lock);
     }
+    trim(c);
     c->last = NULL;
     c->requested = 0;
     ++c->frame;
@@ -215,7 +284,8 @@ void rattle_images_presented(struct images *c) {
 static uint32_t upload(struct images *c, struct photo *p, uint64_t renderer) {
 #ifdef RATTLE_VULKAN
     unsigned index = p - c->photos;
-    return rattle_vk_photo((void *)(uintptr_t)renderer, index, p->width, p->height, p->rgba) ? index + 1 : 0;
+    c->renderer = (void *)(uintptr_t)renderer;
+    return rattle_vk_photo(c->renderer, index, p->width, p->height, p->rgba) ? index + 1 : 0;
 #else
     (void)c;
     bool fresh = !p->texture;
@@ -242,8 +312,11 @@ static uint32_t upload(struct images *c, struct photo *p, uint64_t renderer) {
 }
 
 // Pin until present, including transition capture and intermediate flushes.
-// Zero means pending, UINT64_MAX means unavailable (draw the alternative text).
+// Zero means pending, UINT64_MAX means unavailable. Bit 32 on a texture
+// signals a new upload even when the slot and its geometry were reused.
 uint64_t rattle_photo(struct images *c, uint64_t renderer, const uint8_t *name, uint32_t n) {
+    bool preload = n & PHOTO_HINT;
+    n &= ~PHOTO_HINT;
     if (!n || n > 96 || memchr(name, '/', n) || memchr(name, 0, n)) return UINT64_MAX;
     // A successful lookup pins the slot for this frame. The decoder
     // cannot mutate an uploaded slot, even across intermediate submits.
@@ -259,6 +332,11 @@ uint64_t rattle_photo(struct images *c, uint64_t renderer, const uint8_t *name, 
         if (!strcmp(slot->path, path)) { p = slot; break; }
         if (slot->state != READING && slot->used < c->frame && (!old || slot->used < old->used)) old = slot;
     }
+    if (preload) {
+        if (!p) hint(c, path);
+        pthread_mutex_unlock(&c->lock);
+        return 0;
+    }
     if (!p || p->used != c->frame) {
         if (c->requested == PHOTO_SLOTS) {
             pthread_mutex_unlock(&c->lock);
@@ -269,12 +347,11 @@ uint64_t rattle_photo(struct images *c, uint64_t renderer, const uint8_t *name, 
     if (!p) {
         // At the leading edge of a scroll the next eleven requests may
         // still use those eleven old tiles. Evict only after seeing them.
-        if (!old || (old->used && old->used + 1 == c->frame)) {
+        if (!old || (old->used && old->used + 1 == c->frame) || !demand(c, old, path)) {
             memcpy(c->deferred[c->waiting++], path, sizeof path);
             pthread_mutex_unlock(&c->lock);
             return 0;
         }
-        queue(c, old, path);
         p = old;
     }
     p->used = c->frame;
@@ -282,12 +359,18 @@ uint64_t rattle_photo(struct images *c, uint64_t renderer, const uint8_t *name, 
     pthread_mutex_unlock(&c->lock);
     if (state == READY) {
         uint32_t texture = upload(c, p, renderer);
+        c->resident -= p->resident;
+        p->resident = texture ? p->width * p->height * 4 : 0;
+        c->resident += p->resident;
         free(p->rgba);
         p->rgba = NULL;
         pthread_mutex_lock(&c->lock);
         p->texture = texture;
-        p->state = state = texture ? UPLOADED : FAILED;
+        p->state = texture ? UPLOADED : FAILED;
         pthread_mutex_unlock(&c->lock);
+        if (!texture) return UINT64_MAX;
+        c->last = p;
+        return (UINT64_C(1) << 32) | texture;
     }
     if (state == UPLOADED) c->last = p;
     return state == UPLOADED ? p->texture : state == FAILED ? UINT64_MAX : 0;

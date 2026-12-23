@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FUNCTIONS: usize = 32768;
-const MAGIC: &[u8] = b"RT-ARM64-CODE-3";
+const MAGIC: &[u8] = b"RT-ARM64-CODE-4";
 
 fn put(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
@@ -51,9 +51,9 @@ pub(super) fn scope(units: &[Unit]) -> Vec<u8> {
     out
 }
 
-// The only non-local inputs to compile_function are the type/impl map
-// (including method and associated-constant resolution) and which IDs
-// denote imports. Static contents and import adapters are emitted afresh.
+// Type/impl layouts and the set of import IDs affect all callers. Small
+// expression templates are checked per caller, not against a global key.
+// Static contents and import adapters are emitted afresh.
 fn context(crates: &[Unit], name: &str, limits: CompilationConfig, foreign: &HashMap<u64, Crossing>,
            room: usize) -> Vec<u8> {
     // Build the next file in place: the declaration context is often
@@ -154,12 +154,23 @@ fn instantiate(types: &mut Types<'_>, bytes: &[u8]) -> Option<Vec<Concrete>> {
 // Static references use stable ItemIds; branch indices are local to this record.
 #[partial]
 fn compile(record: &mut Vec<u8>, types: &mut Types<'_>, callee: &CalleeKey, body: &PackedFunction,
-           foreign: &HashMap<u64, Crossing>) -> Result<(), String> {
+           foreign: &HashMap<u64, Crossing>, program: emit::Program<'_>) -> Result<(), String> {
     let mut local = Interner::new();
-    let code = emit::compile_function(types, &body.get(), &callee.args, &mut local, foreign, true, true)?;
+    let code = emit::compile_function(types, &body.get(), &callee.args, &mut local, foreign, Some(program), true, true)?;
     let size = code.words.len() * 4;
     record.clear();
     record.reserve(size + 32 * local.worklist.len() + 12 * code.fixups.len() + 8);
+    // Check both transitions: an inlined target can gain side effects,
+    // and an ordinary call can become an inline candidate after an edit.
+    record.extend_from_slice(&0u32.to_le_bytes());
+    for item in &local.callees {
+        let id = item.id.to_bits();
+        if program.functions.get(&id).is_some_and(|&(i, _)| i < program.pinned) { continue; }
+        record.extend_from_slice(&id.to_le_bytes());
+        record.extend_from_slice(&program.template(id).to_le_bytes());
+    }
+    let size_of_guards = (record.len() - 4) as u32;
+    record[..4].copy_from_slice(&size_of_guards.to_le_bytes());
     record.extend_from_slice(&(local.worklist.len() as u32).to_le_bytes());
     for item in local.worklist {
         record.push(item.kind);
@@ -199,6 +210,18 @@ fn compile(record: &mut Vec<u8>, types: &mut Types<'_>, callee: &CalleeKey, body
     Ok(())
 }
 
+fn unchanged(bytes: &[u8], program: emit::Program<'_>) -> bool {
+    let mut input = Decoder::new(bytes);
+    let Ok(guards) = input.read_bytes() else { return false; };
+    let mut guard = Decoder::new(guards);
+    while guard.len() != 0 {
+        let Ok(id) = u64::decode(&mut guard) else { return false; };
+        let Ok(saved) = u64::decode(&mut guard) else { return false; };
+        if saved != program.template(id) { return false; }
+    }
+    true
+}
+
 #[derive(Drop)]
 struct Remap {
     functions: Vec<u64>,
@@ -210,6 +233,7 @@ struct Remap {
 #[partial]
 fn replay<'a>(map: &mut Remap, types: &mut Types<'_>, global: &mut Interner, bytes: &'a [u8]) -> Option<&'a [u8]> {
     let mut record = Decoder::new(bytes);
+    let _ = record.read_bytes().ok()?;
     map.functions.clear();
     map.adapters.clear();
     map.syscalls.clear();
@@ -299,6 +323,7 @@ impl<'a> Previous<'a> {
 #[derive(Drop)]
 pub(super) struct Cache<'a> {
     previous: Previous<'a>,
+    resident: bool,
     // A run of identical records can borrow the validated old prefix. Only
     // an actual difference requires allocating and copying the next image.
     prefix: &'a [u8],
@@ -316,32 +341,36 @@ impl<'a> Cache<'a> {
     pub(super) fn new(bytes: &'a [u8], crates: &[Unit], name: &str, limits: CompilationConfig,
                       foreign: &HashMap<u64, Crossing>, resident: bool) -> Self {
         let next = context(crates, name, limits, foreign, if resident { 0 } else { bytes.len() });
+        // Only disk records cross an I/O boundary. Resident bytes are the
+        // linker's own last successful generation, never supplied by a client.
         let remaining = if next.is_empty() || bytes.len() > MAX_CACHE_BYTES { &[][..] } else {
-            encoding::strip_checksum(bytes).ok().and_then(|p| p.strip_prefix(next.as_slice())).unwrap_or(&[])
+            let data = if resident { Some(bytes) } else { encoding::strip_checksum(bytes).ok() };
+            data.and_then(|p| p.strip_prefix(next.as_slice())).unwrap_or(&[])
         };
         let previous = Previous { remaining, by_key: HashMap::new() };
         let prefix = if resident { remaining } else { &[] };
         let map = Remap { functions: Vec::new(), adapters: Vec::new(), syscalls: Vec::new(), fixups: Vec::new() };
-        Cache { previous, prefix, matched: 0, next, fresh: Vec::new(), map, saved: 0, reused: 0, emitted: 0 }
+        Cache { previous, resident, prefix, matched: 0, next, fresh: Vec::new(), map, saved: 0, reused: 0, emitted: 0 }
     }
 
     #[partial]
     pub(super) fn emit(&mut self, out: &mut Output<'_>, types: &mut Types<'_>, callee: &CalleeKey,
                        packed: &PackedFunction, pinned: bool, global: &mut Interner,
-                       foreign: &HashMap<u64, Crossing>) -> Result<(), String> {
+                       foreign: &HashMap<u64, Crossing>, program: emit::Program<'_>) -> Result<(), String> {
         let args = arguments(types, &callee.args);
         let key = (callee.id.to_bits(), args.as_slice());
         // A resident SDK body cannot change. Its empty marker is distinct
         // from every encoded PackedFunction, including a zero-statement one.
         let body = if pinned { Vec::new() } else { encoding::to_payload(packed) };
         let mut encoded = None;
-        let code = if let Some((old, code, raw)) = self.previous.find(key) && old == body.as_slice() {
+        let code = if let Some((old, code, raw)) = self.previous.find(key)
+            && old == body.as_slice() && unchanged(code, program) {
             self.reused += 1;
             encoded = Some(raw);
             code
         } else {
             self.emitted += 1;
-            compile(&mut self.fresh, types, callee, packed, foreign)?;
+            compile(&mut self.fresh, types, callee, packed, foreign, program)?;
             self.fresh.as_slice()
         };
         let words = replay(&mut self.map, types, global, code)
@@ -387,6 +416,6 @@ impl<'a> Cache<'a> {
             if unchanged { self.matched } else { 0 });
         if unchanged { return (Vec::new(), stats); }
         self.next.extend_from_slice(&self.prefix[..self.matched]);
-        (encoding::with_checksum(self.next), stats)
+        (if self.resident { self.next } else { encoding::with_checksum(self.next) }, stats)
     }
 }

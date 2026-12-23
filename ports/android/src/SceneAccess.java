@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 /** Virtual children of the native surface. Only the UI looper touches these objects. */
 final class SceneAccess extends View implements AccessibilityManager.AccessibilityStateChangeListener {
     private static final int CLICK = 65536, BACKWARD = 65537, FORWARD = 65538, EXPAND = 65539;
+    private static final int FOCUS = 65540, BLUR = 65541;
     private final ParcelFileDescriptor channel;
     private final AccessibilityManager manager;
     private final SparseArray<Item> nodes = new SparseArray<>();
@@ -102,6 +103,7 @@ final class SceneAccess extends View implements AccessibilityManager.Accessibili
         layer = stack;
         generation = serial;
         scroll = data.getInt();
+        int previous = keyboard;
         keyboard = data.getInt();
         int y = data.getInt(), limit = data.getInt();
         nodes.clear();
@@ -114,6 +116,9 @@ final class SceneAccess extends View implements AccessibilityManager.Accessibili
         }
         if (nodes.get(focused) == null) clearFocusNode();
         if (nodes.get(hovered) == null) hovered = 0;
+        if (keyboard != previous && nodes.get(keyboard) != null) {
+            notifyNode(keyboard, AccessibilityEvent.TYPE_VIEW_FOCUSED);
+        }
         AccessibilityEvent e = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         e.setContentChangeTypes(AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
         sendAccessibilityEventUnchecked(e);
@@ -200,7 +205,9 @@ final class SceneAccess extends View implements AccessibilityManager.Accessibili
             getLocationOnScreen(offset);
             screen.offset(offset[0], offset[1]);
             n.setBoundsInScreen(screen);
-            n.setFocusable(true);
+            n.setFocusable(item.kind != 23 && scroll != 4);
+            if (n.isFocusable()) n.addAction(id == keyboard ? AccessibilityNodeInfo.ACTION_CLEAR_FOCUS
+                                                             : AccessibilityNodeInfo.ACTION_FOCUS);
             n.setFocused(id == keyboard);
             n.setAccessibilityFocused(id == focused);
             n.addAction(id == focused ? AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS
@@ -243,6 +250,10 @@ final class SceneAccess extends View implements AccessibilityManager.Accessibili
                 return true;
             }
             if (scroll == 4 && action == AccessibilityNodeInfo.ACTION_CLICK) return send(0, EXPAND);
+            if (scroll != 4 && item.kind != 23) {
+                if (action == AccessibilityNodeInfo.ACTION_FOCUS && id != keyboard) return send(id, FOCUS);
+                if (action == AccessibilityNodeInfo.ACTION_CLEAR_FOCUS && id == keyboard) return send(id, BLUR);
+            }
             if (item.kind == 42) {
                 if (action == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD && item.value > 0) return send(id, item.value - 1);
                 if (action == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD && item.value < item.max) return send(id, item.value + 1);

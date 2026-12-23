@@ -25,6 +25,14 @@ pub fn solid(color: u32, radius: u16) -> Material {
 pub enum Button { Primary, Secondary, Destructive, Cancel }
 pub enum Overlay { Sheet, Dialog }
 
+/// Move a row to the index returned by Gesture::reorder. A keyboard or tap
+/// alternative can use the same operation. Other rows keep their order.
+pub fn move_item<T>(rows: &mut [T], from: usize, to: usize) {
+    assert!(from < rows.len() && to < rows.len());
+    if from < to { rows[from..=to].rotate_left(1); }
+    if to < from { rows[to..=from].rotate_right(1); }
+}
+
 /// A bounded draft. A validation failure leaves the exact input available
 /// for correction. Custom rules can set a message after cross-field checks.
 #[derive(Clone, Copy)]
@@ -72,6 +80,10 @@ impl<'a, M: Copy> Screen<'a, M> {
     pub fn dark(&self) -> bool { self.viewport >> 31 != 0 }
 
     pub fn theme(&self) -> Theme {
+        self.custom_theme().unwrap_or_else(|| self.system_theme())
+    }
+
+    pub fn system_theme(&self) -> Theme {
         if self.dark() {
             Theme { canvas: 0xff10191c, surface: 0xff1d2a2e, ink: 0xfff4f8f6, muted: 0xffb0c3c5,
                 accent: 0xff74e2bd, on_accent: 0xff0a342d, track: 0xff405358, danger: 0xffae3234,
@@ -85,6 +97,7 @@ impl<'a, M: Copy> Screen<'a, M> {
 
     pub fn themed_page(&mut self, id: u32, t: Theme) {
         assert!(id > 0);
+        self.set_theme(t);
         self.widget(35, t.canvas, id, "");
     }
 
@@ -93,6 +106,7 @@ impl<'a, M: Copy> Screen<'a, M> {
         assert!(id > 0);
         self.foreground();
         self.widget(match kind { Overlay::Sheet => 46, Overlay::Dialog => 47 }, t.surface, id, "");
+        if self.rtl() != (self.viewport & (1 << 30) != 0) { self.layout_rtl(self.rtl()); }
     }
 
     /// Start a sheet with a collapsed stop in dp. Tap the preview or drag
@@ -123,7 +137,7 @@ impl<'a, M: Copy> Screen<'a, M> {
             Cell(self.scaled(28), Text(Action, Start, t.ink, field.value.as_str())), Cell(reserve, error)];
         let count = if reserve == 0 { 2 } else { 3 };
         let lines = Column(0, &labels[..count]);
-        let bg = if t.surface == self.theme().surface { t.canvas } else { t.surface };
+        let bg = if t.surface == self.system_theme().surface { t.canvas } else { t.surface };
         self.editor_data(key, message, title, field.value.as_str(), N as u32, mode);
         self.contents(self.scaled(22) + self.scaled(28) + reserve + 28,
             &Inset(0, 4, &Surface(solid(bg, t.radius), &Inset(14, 10, &lines))));
@@ -182,6 +196,36 @@ impl<'a, M: Copy> Screen<'a, M> {
         let rows = [Cell(height, heading),
             Cell(8, Surface(solid(t.track, 4), &ProgressTo(percent, t.accent, 320)))];
         self.measured_panel(key, &Inset(0, t.gap, &Column(8, &rows)));
+    }
+
+    /// Adjacent icon actions with spoken names and keyboard focus. Each
+    /// item occupies at least 48dp, wrapping before labels have to shrink.
+    pub fn toolbar(&mut self, key: u32, actions: &[(M, Symbol, &str)]) {
+        let t = self.theme();
+        let columns = (self.width() / self.scaled(88)).max(1) as usize;
+        for (line, items) in actions.chunks(columns).enumerate() {
+            for (i, &(message, icon, label)) in items.iter().enumerate() {
+                assert!(!label.is_empty());
+                let cells = [Cell(26, Icon(icon, t.accent)), Cell(self.scaled(22), Text(Note, Center, t.ink, label))];
+                self.control(33, key + (line * columns + i) as u32, "", PRESS, message);
+                self.cell(i as u32, items.len() as u32, self.scaled(22) + 46,
+                    &Inset(4, 4, &Surface(solid(t.surface, t.radius), &Inset(4, 6, &Column(0, &cells)))));
+            }
+        }
+    }
+
+    /// An adaptive title and description that use the current palette and
+    /// reserve the full line budget at the system font scale.
+    pub fn page_title(&mut self, key: u32, title: &str, detail: &str) {
+        use crate::scene::Weight;
+        let t = self.theme();
+        let font = self.adaptive_font(26, 36, Weight::Bold);
+        let heading = Styled(font, Start, t.ink, title);
+        let body = Paragraph(16, Weight::Regular, Start, t.muted, 2, detail);
+        let rows = [Cell(self.measure(self.width(), &heading), heading),
+            Cell(self.measure(self.width(), &body), body)];
+        let count = if detail.is_empty() { 1 } else { 2 };
+        self.measured_panel(key, &Inset(0, t.gap, &Column(4, &rows[..count])));
     }
 
     pub fn action_row(&mut self, key: u32, msg: M, t: Theme, label: &str, detail: &str) {

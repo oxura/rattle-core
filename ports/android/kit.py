@@ -25,7 +25,7 @@ def package():
                 glue / 'android_native_app_glue.c', '-o', work / 'glue.o')
         cc.extend(['-Wall', '-Wextra', '-Werror'])
         # Export only the allocator pair from the bridge, never a model entry.
-        apk.run(*cc, '-DNATIVE_ACTIVITY', '-c', port / 'bridge.c', '-o', work / 'bridge.o')
+        apk.run(*cc, '-DNATIVE_ACTIVITY', '-DRATTLE_REPORT', '-c', port / 'bridge.c', '-o', work / 'bridge.o')
         for name, flags in [('app', ['-DRATTLE_APP']), ('hot', ['-DRATTLE_APP', '-DRATTLE_HOT']),
                             ('update', ['-DRATTLE_UPDATE'])]:
             apk.run(*cc, *flags, '-fvisibility=hidden', '-c', port / 'kit.c',
@@ -46,7 +46,7 @@ def package():
                 sources.append('vulkan.c')
                 graphics = ['-lvulkan']
             apk.run(*cc, *flags, '-shared', '-s', '-Wl,-soname,librattle_host.so,-z,defs,-z,max-page-size=16384',
-                    '-Wl,-z,now,-z,relro,--build-id=sha1,--icf=safe,--pack-dyn-relocs=android',
+                    '-Wl,--wrap=write,-z,now,-z,relro,--build-id=sha1,--icf=safe,--pack-dyn-relocs=android',
                     out.parent / (backend + '.o'), work / 'glue.o', work / 'bridge.o',
                     *(port / name for name in sources), '-ljnigraphics', '-lz', *graphics, '-landroid', '-llog',
                     '-o', folder / 'librattle_host.so')

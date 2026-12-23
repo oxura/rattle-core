@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Android SDK 0.2.0-rc.7
+
+- [Forma](examples/forma/) demonstrates a 30,000-purchase SQLite ledger, background summaries, search, editing and checked account transfers. Run its [proof and negative controls](examples/forma/verify.py) separately from the Android build.
+- Preview destinations on interactive drags, link elements across screens, stagger entrances and collapse headers. Native scenes support logical RTL layout, reusable themes and more keyboard types.
+- Repair previously presented Vulkan images, prefetch nearby photos and trim idle textures. Run the [Forma comparison](docs/platforms.md#forma) on a dedicated Android device without root.
+- Use APK v2 signing for local debug builds and a private close-notified pipe/file exchange for Hot Reload. Release signing is unchanged.
+
 ## Android SDK 0.2.0-rc.6
 
 - Browse 30,000 simulated frames in [Lighttable](examples/lighttable/), open a preview, pinch to zoom and edit a bilingual note. The example uses two cancellable background jobs.

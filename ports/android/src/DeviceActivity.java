@@ -117,6 +117,15 @@ public final class DeviceActivity extends NativeActivity {
         });
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        // NativeActivity forwards onLowMemory, but Android can deliver only a
+        // trim hint. Do not purge a healthy cache on every UI_HIDDEN.
+        if (!closed && (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_BACKGROUND)) {
+            super.onLowMemory();
+        }
+    }
+
     @Override protected void onDestroy() {
         closed = true;
         if (access != null) access.close();

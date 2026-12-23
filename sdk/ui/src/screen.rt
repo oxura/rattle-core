@@ -53,10 +53,15 @@ pub(crate) struct Bindings<M: Copy> {
     count: usize,
     prefix: usize,
     first: usize,
+    rtl: bool,
+    theme: Option<crate::controls::Theme>,
 }
 
 impl<M: Copy> Bindings<M> {
-    pub fn new() -> Self { Self { slots: [None; 128], inputs: [0; 32], generation: 0, count: 0, prefix: 0, first: 0 } }
+    pub fn new() -> Self {
+        Self { slots: [None; 128], inputs: [0; 32], generation: 0, count: 0,
+            prefix: 0, first: 0, rtl: false, theme: None }
+    }
 
     pub fn lookup(&self, token: u32) -> Option<Binding<M>> {
         let index = (token & 127) as usize;
@@ -85,6 +90,10 @@ impl<'a, M: Copy> Screen<'a, M> {
         if patch.is_none() {
             bindings.count = if body_only { bindings.prefix } else { 0 };
             bindings.first = 0;
+            if !body_only {
+                bindings.rtl = viewport & (1 << 30) != 0;
+                bindings.theme = None;
+            }
         }
         Self { patch, ..Self::parts(bytes, bindings, viewport) }
     }
@@ -94,6 +103,21 @@ impl<'a, M: Copy> Screen<'a, M> {
     pub(crate) fn parts(bytes: &'a mut [u8], bindings: &'a mut Bindings<M>, viewport: u32) -> Self {
         Self { out: Writer::new(bytes), label: 0, bindings, viewport, patch: None, dirty: 0, region: None, seen: 0 }
     }
+
+    /// The system layout direction unless overridden by layout_rtl.
+    pub fn rtl(&self) -> bool { self.bindings.rtl }
+
+    /// Native scene override. Call immediately after the page and its
+    /// transition. Patches, virtual cells and overlays inherit the direction.
+    pub fn layout_rtl(&mut self, rtl: bool) {
+        self.bindings.rtl = rtl;
+        self.widget(70, 0, rtl as u32, "");
+    }
+
+    /// Select a palette once per full view. Reusable components, redraws and
+    /// virtual items can use theme() without threading colors through the model.
+    pub fn set_theme(&mut self, theme: crate::controls::Theme) { self.bindings.theme = Some(theme); }
+    pub(crate) fn custom_theme(&self) -> Option<crate::controls::Theme> { self.bindings.theme }
 
     /// Stable, disjoint groups of retained rows. Only rerun groups that
     /// read a changed signal last time. Recompute dependencies on each run.

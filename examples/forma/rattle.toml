@@ -1,0 +1,6 @@
+name = "forma"
+package = "org.oxura.forma"
+version_code = 1
+version_name = "1.0"
+sqlite = true
+accessibility = true

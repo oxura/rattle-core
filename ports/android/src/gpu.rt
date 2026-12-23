@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn glUniform2f(location: i32, x: f32, y: f32);
     fn glUniform1f(location: i32, x: f32);
     fn glBindTexture(target: u32, texture: u32);
+    fn glActiveTexture(unit: u32);
     fn glTexParameteri(target: u32, parameter: u32, value: i32);
     fn glTexImage2D(target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32,
                     format: u32, ty: u32, pixels: *const u8);
@@ -141,16 +142,29 @@ impl Resources {
 // Separate from the transition layers: a captured page may itself contain
 // glass. These names belong to the native EGL context, not the Java header.
 struct Backdrop {
-    fbo: u32, layers: [u32; 2], width: u32, height: u32,
+    fbo: u32, layers: [u32; 2], width: u32, height: u32, idle: u32,
 }
 
 impl Backdrop {
-    fn new() -> Self { Self { fbo: 0, layers: [0; 2], width: 0, height: 0 } }
+    fn new() -> Self { Self { fbo: 0, layers: [0; 2], width: 0, height: 0, idle: 0 } }
+
+    fn presented(&mut self) {
+        if self.fbo == 0 { return; }
+        self.idle += 1;
+        if self.idle > 4 {
+            unsafe {
+                glDeleteFramebuffers(1, &self.fbo);
+                glDeleteTextures(2, self.layers.as_ptr());
+            }
+            *self = Self::new();
+        }
+    }
 
     unsafe fn capture(&mut self, p: &[u32], blur: (u32, i32, i32)) -> bool {
         const DRAW: u32 = 0x8ca9;
         let (program, step, radius) = blur;
         let (w, h) = (p[14], p[15]);
+        self.idle = 0;
         unsafe {
             if self.fbo == 0 {
                 glGenFramebuffers(1, &mut self.fbo);
@@ -223,9 +237,12 @@ unsafe fn command(res: &mut Resources, data: *mut u8, op: u32, object: u32, byte
                 if used == 0 { return 0; }
                 glBindBuffer(BUFFER, res.vbo);
                 glBufferSubData(BUFFER, 0, used as isize, data);
-                if op == 12 { glBindTexture(TEXTURE, object); }
+                if op == 12 {
+                    glActiveTexture(0x84c1); // unit one: photos; atlas remains on zero
+                    glBindTexture(TEXTURE, object);
+                    glActiveTexture(0x84c0);
+                }
                 glDrawArraysInstanced(STRIP, 0, 4, (used / STRIDE) as i32);
-                if op == 12 { glBindTexture(TEXTURE, res.atlas); }
             }
             2 if bytes == 20 => {
                 glUseProgram(object);
@@ -301,10 +318,15 @@ unsafe fn submit(mut data: *mut u8, mut bytes: u32, mut native: Option<&mut Rend
                 if size != 24 * 4 || object > 2 { return 0; }
                 let Some(blur) = renderer.blur() else { return 0; };
                 let args = core::slice::from_raw_parts(data as *const u32, 24);
+                if renderer.backdrop.width != args[14] || renderer.backdrop.height != args[15] {
+                    core::mem::swap(&mut renderer.backdrop, &mut renderer.spare);
+                }
                 if !renderer.backdrop.capture(args, blur) { return 0; }
                 glBindFramebuffer(FBO, if object == 0 { 0 } else { res.fbo });
                 glUseProgram(renderer.scene);
-                if command(res, data, 12, renderer.backdrop.layers[0], STRIDE) == 0 { return 0; }
+                glBindTexture(TEXTURE, renderer.backdrop.layers[0]);
+                if command(res, data, 9, 0, STRIDE) == 0 { return 0; }
+                glBindTexture(TEXTURE, res.atlas);
             } else if op == 10 || op == 11 {
                 let Some(renderer) = &mut native else { return 0; };
                 let slot = object as usize;

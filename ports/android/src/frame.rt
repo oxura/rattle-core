@@ -189,6 +189,12 @@ pub struct Transform {
 }
 
 impl Transform {
+    fn read(xy: u32, size: u32, style: u32) -> Self {
+        Self { x: xy as i16 as f32, y: (xy >> 16) as i16 as f32,
+            width: (size & 65535) as f32, height: (size >> 16) as f32,
+            scale: (style & 65535) as f32 / 100.0, opacity: (style >> 16) as f32 }
+    }
+
     pub fn mix(self, from: Self, left: f32) -> Self {
         let lerp = |a: f32, b: f32| a + (b - a) * left;
         Self { x: lerp(self.x, from.x), y: lerp(self.y, from.y), width: lerp(self.width, from.width),
@@ -254,7 +260,8 @@ impl<T: Tween> Tracks<T> {
         self.used = 0;
     }
 
-    fn bind(&mut self, h: &Host, key: u32, slot: u16, spec: Option<(T, Animation)>, release: Option<T::Velocity>) -> u16 {
+    fn bind(&mut self, h: &Host, key: u32, slot: u16, spec: Option<(T, Animation)>,
+            release: Option<T::Velocity>, entrance: Option<T>) -> u16 {
         let Some((to, animation)) = spec else {
             // A patch may remove and later re-add a track. Keep the row's
             // slot reserved but discard the unmounted animation.
@@ -267,7 +274,7 @@ impl<T: Tween> Tracks<T> {
             if i == self.items.len() || self.items[i].key != key {
                 let pos = self.items[i..].iter().position(|m| m.key == key);
                 let j = if let Some(offset) = pos { i + offset } else {
-                    self.items.push(Track { key, from: to, to, velocity: T::REST, start: h.now,
+                    self.items.push(Track { key: 0, from: to, to, velocity: T::REST, start: h.now,
                         animation: Cell::new(Animation::smooth(0)) });
                     self.items.len() - 1
                 };
@@ -278,17 +285,25 @@ impl<T: Tween> Tracks<T> {
         let track = &mut self.items[i];
         let old = track.animation.get();
         if track.key != key || h.animate == 0 || animation.snap() {
+            let from = entrance.unwrap_or(to);
+            let entering = track.key != key && h.animate != 0 && from != to;
             track.key = key;
+            track.from = from;
             track.to = to;
-            track.animation.set(Animation::smooth(0));
+            track.velocity = T::REST;
+            track.start = h.now;
+            track.animation.set(if entering { animation } else { Animation::smooth(0) });
         } else if track.to != to || !old.snap() && old != animation {
             // An unchanged descriptor never restarts its clock. Only an
             // immediate spring carries momentum through a retarget.
-            let (from, v, _) = track.sample(h);
+            let (from, v, running) = track.sample(h);
             track.from = from;
             track.to = to;
-            track.start = h.now;
-            track.velocity = if animation.kind == SPRING && animation.delay == 0 { release.unwrap_or(v) } else { T::REST };
+            // Skip a second stagger wait on an interrupted entrance. Keep
+            // the descriptor intact so a matching redraw cannot restart it.
+            let skip = running && entrance.is_some();
+            track.start = if skip { h.now.wrapping_sub(animation.delay as u32) } else { h.now };
+            track.velocity = if animation.kind == SPRING && (skip || animation.delay == 0) { release.unwrap_or(v) } else { T::REST };
             track.animation.set(if from == to && track.velocity == T::REST { Animation::smooth(0) } else { animation });
         }
         i as u16
@@ -300,8 +315,12 @@ pub struct Row {
     pub value: u32, pub max: u32,
     pub width: u32, pub height: u32, pub column: u32, pub columns: u32,
     pub top: i32, pub bottom: i32,
-    pub image: bool, pub shared: bool, meter: u16, motion: u16,
-    parts: Parts,
+    pub image: bool, pub header: bool, pub shared: bool, meter: u16, motion: u16,
+    pub link: u32, pub arc: i16, parts: Parts,
+}
+
+impl Row {
+    pub fn shared_key(&self) -> u32 { if self.link == 0 { self.key } else { self.link } }
 }
 
 // Prefix sums only at height changes. The host can jump to the last item
@@ -312,6 +331,7 @@ pub struct Page {
     pub id: u32, pub color: u32, pub layer: u8, pub rows: Vec<Row>,
     pub back: Option<usize>, pub bar: i32, pub scroll: i32, pub extent: i32,
     pub carousel: [u32; 2],
+    pub rtl: bool,
     pub padding: i32, pub peek: i32, pub count: u32, pub step: i32, pub list_top: i32,
     pub first: u32, pub labels: Vec<usize>, pub text: Vec<u8>,
     rich: u32, prefix: usize, runs: Vec<Run>,
@@ -325,7 +345,7 @@ impl Page {
         Self { id: 0, color: 0, layer: 35, rows: Vec::new(), back: None, bar: 0, scroll: 0,
                extent: 0, padding: 0, peek: 0, count: 0, step: 0, list_top: 0, first: 0,
                labels: Vec::new(), text: Vec::new(), commands: Vec::new(), revision: 0, images: 0,
-               rich: 0, prefix: 0, runs: Vec::new(), carousel: [0; 2],
+               rich: 0, prefix: 0, runs: Vec::new(), carousel: [0; 2], rtl: false,
                groups: Vec::new(), meters: Tracks::new(), motions: Tracks::new() }
     }
 
@@ -346,7 +366,8 @@ impl Page {
     }
 
     pub fn motion(&self, row: &Row, h: &Host) -> (Transform, bool) {
-        let (pose, _, running) = self.motions.items[row.motion as usize].sample(h);
+        let (mut pose, _, running) = self.motions.items[row.motion as usize].sample(h);
+        if self.rtl { pose.x = row.width as f32 - pose.width - pose.x; }
         (pose, running)
     }
 
@@ -372,6 +393,12 @@ impl Page {
             self.bar = 0;
             self.back = None;
             self.carousel = [0; 2];
+            self.rtl = h.rtl != 0;
+            if data.first() == Some(&70) {
+                let (_, key, direction, bytes) = record(data)?;
+                if key != 0 || direction > 1 || !bytes.is_empty() { return None; }
+                self.rtl = direction != 0;
+            }
             if self.layer == 35 && data.first() == Some(&67) {
                 let (_, prev, next, extra) = record(data)?;
                 if prev == next || prev.max(next) >= 1 << 24 || !extra.is_empty() { return None; }
@@ -394,7 +421,16 @@ impl Page {
         } else if self.step != 0 { return None; }
         while !matches!(data.first(), Some(0 | 46 | 47)) {
             let mut shared = false;
+            let (mut link, mut arc) = (0, 0);
             let mut release = None;
+            let mut entrance = None;
+            let header = data.first() == Some(&72);
+            let collapse = if header {
+                let (_, key, spec, bytes) = record(data)?;
+                if key != 0 || spec >> 16 > 100 || !bytes.is_empty() || self.layer != 35
+                    || !patch && index != 0 || data.first() != Some(&23) { return None; }
+                spec
+            } else { 0 };
             let motion_target = if data.first() == Some(&53) {
                 let (_, xy, size, a) = record(data)?;
                 let (op, style, millis, b) = record(data)?;
@@ -406,8 +442,17 @@ impl Page {
                 } else { Animation::smooth(millis) };
                 if data.first() == Some(&63) {
                     let (_, a, b, bytes) = record(data)?;
-                    if a != 0 || b != 0 || !bytes.is_empty() || data.first() != Some(&23) { return None; }
+                    if a != 0 || b > 65535 || !matches!(data.first(), Some(23 | 33)) { return None; }
+                    if bytes.len() == 4 {
+                        link = word(bytes);
+                        if link == 0 { return None; }
+                        arc = b as i16;
+                    } else if !bytes.is_empty() || b != 0 { return None; }
                     shared = true;
+                } else if data.first() == Some(&71) {
+                    let (_, xy, size, bytes) = record(data)?;
+                    if bytes.len() != 4 || word(bytes) >> 24 != 0 || data.first() != Some(&23) { return None; }
+                    entrance = Some(Transform::read(xy, size, word(bytes)));
                 } else if data.first() == Some(&64) {
                     let (_, vx, vy, bytes) = record(data)?;
                     if animation.kind != SPRING || vx > 65535 || vy > 65535 || !bytes.is_empty()
@@ -415,9 +460,7 @@ impl Page {
                     release = Some(Transform { x: vx as i16 as f32, y: vy as i16 as f32, ..Transform::REST });
                 }
                 if !matches!(data.first(), Some(23 | 33)) { return None; }
-                Some((Transform { x: xy as i16 as f32, y: (xy >> 16) as i16 as f32,
-                    width: (size & 65535) as f32, height: (size >> 16) as f32,
-                    scale: (style & 65535) as f32 / 100.0, opacity: (style >> 16) as f32 }, animation))
+                Some((Transform::read(xy, size, style), animation))
             } else { None };
             let control = frame.len() - data.len();
             let (flags, key, token, extra) = record(data)?;
@@ -469,10 +512,15 @@ impl Page {
             let (value, max) = if kind == 42 {
                 if extra.len() < 8 { return None; }
                 (word(extra), word(&extra[4..]))
+            } else if header {
+                if columns != 1 || collapse & 65535 > height { return None; }
+                (collapse & 65535, collapse >> 16)
             } else { (0, 0) };
             // Retain labels and editor metadata independently of model scratch.
             let start = if matches!(kind, 42 | 49 | 69) { control } else { frame.len() - data.len() };
-            let mut image = false;
+            // A collapsing header changes geometry with scroll; a cached
+            // page offset cannot express that change.
+            let mut image = header;
             let mut target = None;
             while matches!(data.first(), Some(26..=32 | 36..=41 | 50 | 51 | 55 | 59..=61)) {
                 let (part, _, _, bytes) = record(data)?;
@@ -491,7 +539,7 @@ impl Page {
             if patch {
                 index = self.rows.iter().position(|r| r.key == key)?;
                 let old = &self.rows[index];
-                if old.kind != kind || old.columns != 1 || columns != 1 || kind == 45 { return None; }
+                if old.kind != kind || old.columns != 1 || columns != 1 || kind == 45 || header && index != 0 { return None; }
                 top = old.top;
                 bottom = old.bottom;
                 meter = old.meter;
@@ -510,8 +558,10 @@ impl Page {
                 if kind == 45 { self.bar = h.px(height); }
                 else if self.bar != 0 { return None; }
             }
-            if target.is_some() || meter != NONE { meter = self.meters.bind(h, key, meter, target, None); }
-            if motion_target.is_some() || motion != NONE { motion = self.motions.bind(h, key, motion, motion_target, release); }
+            if target.is_some() || meter != NONE { meter = self.meters.bind(h, key, meter, target, None, None); }
+            if motion_target.is_some() || motion != NONE {
+                motion = self.motions.bind(h, key, motion, motion_target, release, entrance);
+            }
             let storage = if !patch {
                 Parts::Shared(start, end)
             } else {
@@ -534,7 +584,8 @@ impl Page {
                 }
             };
             let row = Row { kind, key, token, checked: flags >= 128, value, max,
-                width: size & 65535, height, column, columns, top, bottom, image, shared, meter, motion, parts: storage };
+                width: size & 65535, height, column, columns, top, bottom, image, header, shared,
+                link, arc, meter, motion, parts: storage };
             if patch { self.rows[index] = row; } else { self.rows.push(row); }
             index += 1;
         }
@@ -588,17 +639,41 @@ impl Page {
         h.height - self.bar - self.origin(h) * if self.layer == 47 { 2 } else { 1 }
     }
     pub fn limit(&self, h: &Host) -> i32 { (self.extent - self.view(h)).max(0) }
+    pub fn column(&self, row: &Row) -> u32 {
+        if self.rtl { row.columns - 1 - row.column } else { row.column }
+    }
+
+    pub fn header_bounds(&self, h: &Host) -> (i32, i32) {
+        let Some(row) = self.rows.first() else { return (0, 0); };
+        if !row.header { return (0, 0); }
+        // Even in landscape with a large font, leave a complete action
+        // reachable beneath the pinned title.
+        let floor = h.px(row.value).min((self.view(h) - h.px(48)).max(0));
+        let top = (row.top - self.scroll).max(0);
+        let bottom = (row.bottom - self.scroll).max(floor);
+        let span = (row.bottom - row.top - floor).max(1) as i64;
+        let moved = (row.bottom - row.top - (bottom - top)) as i64;
+        let drift = if h.animate == 0 { 0 } else { moved * (span - moved) * row.max as i64 / (100 * span) };
+        (top - drift as i32, bottom.min(self.view(h).max(0)))
+    }
+
+    // Never play a mounting animation twice as a preview becomes a page.
+    pub fn settle(&self) {
+        for track in &self.motions.items { track.animation.set(Animation::smooth(0)); }
+    }
+
     pub fn hit(&self, h: &Host, x: i32, y: i32) -> Option<usize> {
         let edge = h.gutter();
         if x < edge || x >= h.width - edge { return None; }
         let local = y - self.origin(h);
         let view = self.view(h);
+        if local < self.header_bounds(h).1 { return None; }
         for (i, r) in self.rows.iter().enumerate() {
             if r.token == 0 { continue; }
             if r.kind == 45 {
                 if local < view { continue; }
             } else if local < 0 || local >= view || local + self.scroll < r.top || local + self.scroll >= r.bottom { continue; }
-            if (x - edge) * r.columns as i32 / (h.width - 2 * edge) == r.column as i32 { return Some(i); }
+            if (x - edge) * r.columns as i32 / (h.width - 2 * edge) == self.column(r) as i32 { return Some(i); }
         }
         None
     }
@@ -646,7 +721,8 @@ impl Page {
 
             self.rows.push(Row { kind: 65, key: 0x0100_0000 + i, token: i + 1, checked: false,
                 value: 0, max: 0, width, height, column, columns, top, bottom: top + step,
-                image, shared: false, meter: NONE, motion: NONE, parts: Parts::Edited(parts.to_vec()) });
+                image, header: false, shared: false, link: 0, arc: 0,
+                meter: NONE, motion: NONE, parts: Parts::Edited(parts.to_vec()) });
         }
         if begin < old { self.rows[self.prefix..].sort_unstable_by_key(|r| r.token); }
         self.first = begin;

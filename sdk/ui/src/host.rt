@@ -24,6 +24,7 @@ const DATABASE_OPEN: u64 = 26;
 const COMMAND: u64 = 27;
 const LIST_ITEM: u64 = 28;
 const SELECT_ITEM: u64 = 29;
+const PREVIEW: u64 = 30;
 const PAGE: u64 = 0xffff_ffff_0000_0000;
 const INERTIA: u32 = 1 << 30;
 const CANCELLED: u32 = 1 << 31;
@@ -69,6 +70,18 @@ unsafe fn initialize<A: Application>(ptr: *mut Session<A>, viewport: u32, snapsh
     unsafe { ptr.write(Session { app, bindings: Bindings::new(), viewport, gesture: Touch::new(),
         capture: None, commands: [0; 4] }); }
     Some(flags)
+}
+
+// A destination must not consume live tokens or change the source's
+// dependencies, palette or direction. Only allocate the table on a swipe.
+#[inline(never)]
+fn preview<A: Application>(session: &Session<A>, bytes: &mut [u8], token: u32) -> u64 {
+    let Some(binding) = session.bindings.lookup(token) else { return 0; };
+    if binding.kind != PRESS { return 0; }
+    let mut bindings = Bindings::new();
+    let mut ui = Screen::new(bytes, &mut bindings, false, session.viewport, None);
+    session.app.preview(binding.message, &mut ui);
+    ui.finish()
 }
 
 /// The host owns a private zeroed 80 KiB buffer. Serialize calls, never touch the
@@ -121,6 +134,7 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     if *live == 0 { return 0; }
     let session = unsafe { &mut *ptr };
     if op == COMMAND { return session.commands.get(token as usize).copied().unwrap_or(0); }
+    if op == PREVIEW { return preview(session, bytes, token); }
     if op == REQUEST {
         let mut out = Writer::new(&mut bytes[..PAYLOAD]);
         session.app.request(token, &mut out);
@@ -157,10 +171,11 @@ pub unsafe fn dispatch<A: Application>(buffer: *mut u8, op: u64, token: u32, val
     }
     if op == CAPTURE {
         let Some(binding) = session.bindings.lookup(token) else { return 0; };
-        if binding.kind != PRESS || value == 0 || session.capture.is_some() { return 0; }
+        let dpi = value & 0x7fff_ffff;
+        if binding.kind != PRESS || dpi == 0 || session.capture.is_some() { return 0; }
         let mode = session.app.gestures(binding.message);
-        if matches!(mode, Gestures::None) { return 0; }
-        let drag = Capture::new(binding.key, mode, Sample::read(bytes), value);
+        if matches!(mode, Gestures::None) || matches!(mode, Gestures::Pull) && value != dpi { return 0; }
+        let drag = Capture::new(binding.key, mode, Sample::read(bytes), dpi);
         session.capture = Some((binding.message, drag));
         return 1;
     }

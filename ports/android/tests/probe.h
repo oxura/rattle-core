@@ -69,9 +69,16 @@ static uint32_t word(const uint8_t *p) {
 
 static uint32_t token_for(uint32_t key) {
     for (unsigned i = 0; i + 11 <= frame && session[i]; ) {
-        // Layer and carousel metadata share the key field with controls.
-        if (word(session + i + 1) == key && session[i] != 10 && session[i] != 52 && session[i] != 67)
-            return word(session + i + 5);
+        // Only binding records carry tokens. Motion parameters, geometry and
+        // passive panel IDs can all equal a control key on the same page.
+        if (word(session + i + 1) == key) {
+            switch (session[i] & 127) {
+            case 7: case 8: case 9: case 11: case 12: case 14: case 16: case 19:
+            case 21: case 22: case 24: case 33: case 34: case 42: case 43:
+            case 44: case 45: case 49: case 69:
+                return word(session + i + 5);
+            }
+        }
         i += 11 + session[i + 9] + 256 * session[i + 10];
     }
     return 0;

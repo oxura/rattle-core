@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+android {
+    defaultConfig.applicationId 'org.oxura.bench.forma'
+    def abi = project.findProperty('formaAbi')
+    if (abi) defaultConfig.ndk.abiFilters.add(abi)
+    sourceSets.main.manifest.srcFile 'src/main/AndroidManifest.xml'
+}

@@ -7,7 +7,7 @@ mod elf;
 
 pub use cache::MAX_CACHE_BYTES;
 use crate::arm64::*;
-use crate::buf::{Fixup, FixupKind, KIND_FOREIGN_ADAPTER, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC};
+use crate::buf::{Fixup, FixupKind, KIND_FOREIGN_ADAPTER, KIND_FUNCTION, KIND_RUNTIME, KIND_STATIC, KIND_SYSCALL, RT_OVERFLOW, RT_PANIC, RT_STACK};
 use crate::data::{EncodedData, Interner, encode_static};
 use crate::emit;
 use base::ItemId;
@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 // AAPCS64 and the emitter agree on x0..x3 and the scalar result. Set a
-// 64 KiB stack budget in x28. x27 is added to materialized addresses: use
-// zero since ADRP + ADD gives absolute addresses. Android reserves x18.
+// 64 KiB stack budget in x28. ADRP + ADD materializes absolute addresses
+// without touching the standalone backend's x27. Android reserves x18.
 const ENTRY: &str = "\
 .text
 .p2align 2
@@ -32,17 +32,20 @@ rattle_entry:
     hint #34
     stp x29, x30, [sp, #-32]!
     mov x29, sp
-    stp x27, x28, [sp, #16]
-    mov x27, xzr
+    str x28, [sp, #16]
     sub x28, sp, #16, lsl #12
     bl .Lfn0
-    ldp x27, x28, [sp, #16]
+    ldr x28, [sp, #16]
     ldp x29, x30, [sp], #32
     ret
 .size rattle_entry, .-rattle_entry
 .Ltrap:
     brk #1
+.Loverflow:
+    brk #4
 ";
+
+const STACK_MESSAGE: &str = "Rattle: stack limit exceeded (64 KiB)\n";
 
 #[partial]
 fn append<I: Iterator<Item = u32> + Drop>(out: &mut String, words: I, fixups: &[Fixup]) -> Result<(), String> {
@@ -75,8 +78,12 @@ fn append<I: Iterator<Item = u32> + Drop>(out: &mut String, words: I, fixups: &[
                 KIND_FUNCTION => out.push_str(if link { "    bl .Lfn" } else { "    b .Lfn" }),
                 KIND_FOREIGN_ADAPTER if link => out.push_str("    bl .Lc"),
                 KIND_SYSCALL if link => out.push_str("    bl .Lsys"),
-                KIND_RUNTIME if !link && matches!(fix.target.id, RT_OVERFLOW | RT_PANIC) => {
-                    out.push_str("    b .Ltrap\n");
+                KIND_RUNTIME if !link && matches!(fix.target.id, RT_OVERFLOW | RT_PANIC | RT_STACK) => {
+                    out.push_str(match fix.target.id {
+                        RT_STACK => "    b .Lstack\n",
+                        RT_OVERFLOW => "    b .Loverflow\n",
+                        _ => "    b .Ltrap\n",
+                    });
                     continue;
                 }
                 _ => return Err(String::from("scalar: runtime or system call is unsupported")),
@@ -343,6 +350,7 @@ fn render(tables: &Tables, crates: &[Unit], name: &str, mut out: Output<'_>,
     // A watch session owns the immutable SDK prefix and its previous
     // generation together. A disk sidecar always compares every unit.
     let pinned = tables.pinned;
+    let program = emit::Program { units: crates, functions: &tables.functions, pinned };
     let mut cache = previous.map(|bytes| cache::Cache::new(bytes, &crates[pinned..], name, tables.items.limits(), foreign, pinned != 0));
     let mut index = 0usize;
     while let Some(key) = interner.worklist.get(index).copied() {
@@ -460,11 +468,11 @@ fn render(tables: &Tables, crates: &[Unit], name: &str, mut out: Output<'_>,
         }
         let explain = |error: String| format!("{error} in `{}`", function.name().as_str());
         if let Some(cache) = &mut cache {
-            cache.emit(&mut out, &mut types, &callee, packed, i < pinned, &mut interner, foreign).map_err(explain)?;
+            cache.emit(&mut out, &mut types, &callee, packed, i < pinned, &mut interner, foreign, program).map_err(explain)?;
         } else {
             // LLVM still walks and checks the same reachable graph.
             let code = emit::compile_function(&mut types, &packed.get(), &callee.args,
-                                              &mut interner, foreign, true, true).map_err(explain)?;
+                                              &mut interner, foreign, Some(program), true, true).map_err(explain)?;
             if !interner.tables.is_empty() {
                 return Err(explain(String::from("scalar: indirect type tables are unsupported")));
             }
@@ -474,6 +482,22 @@ fn render(tables: &Tables, crates: &[Unit], name: &str, mut out: Output<'_>,
                 Output::Imports(_) => {}
             }
         }
+    }
+    // Core's `report` already carries the precise source when available.
+    // A stack guard runs before the callee's first instruction and has no
+    // source location. Don't add a libc dependency to a freestanding leaf.
+    let report = !interner.syscalls.is_empty();
+    match out {
+        Output::Object(file) => file.stack_trap(report),
+        Output::Assembly(text) => {
+            text.push_str(".Lstack:\n");
+            if report {
+                write!(text, "    mov x0, #2\n    adrp x1, .Lreason\n    add x1, x1, :lo12:.Lreason\n    mov x2, #{}\n    bl write\n    .pushsection .rodata\n.Lreason:\n    .ascii {STACK_MESSAGE:?}\n    .popsection\n", STACK_MESSAGE.len())
+                    .map_err(|_| String::from("scalar: cannot write stack diagnostic"))?;
+            }
+            text.push_str("    brk #2\n");
+        }
+        Output::Imports(_) => {}
     }
     Ok(match cache {
         Some(cache) => cache.finish(),

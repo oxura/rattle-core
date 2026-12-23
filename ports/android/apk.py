@@ -355,13 +355,16 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         obj = folder / ('model.o' if model_only else 'renderer.o' if split else 'app.o')
         flags = [abi, mode, graph[-1][0].name, obj.name, *bodies]
 
-        if compiler and not backend:
-            compiler.link(False, bool(hot))
-            program = folder / 'program'
-            if snapshot is not None:
-                return compiler.remember(snapshot, program)
-            program.replace(obj)
-            return obj
+        if compiler:
+            # F retains checked bodies in memory. Only I materializes the
+            # translator's app.rtb, which must exist *before* cache lookup.
+            compiler.link(bool(backend), bool(hot))
+            if not backend:
+                program = folder / 'program'
+                if snapshot is not None:
+                    return compiler.remember(snapshot, program)
+                program.replace(obj)
+                return obj
 
         def fingerprint(path):
             if compiler and path.parent == dev.SDK / 'lib':
@@ -370,9 +373,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
 
         with cache_files.compiling(obj, tools=tools, flags=flags, inputs=paths, fingerprint=fingerprint) as needed:
             if needed:
-                if compiler:
-                    compiler.link(bool(backend), bool(hot))
-                else:
+                if not compiler:
                     run(*command, *bodies)
                 program = folder / 'program'
                 if backend:
@@ -399,7 +400,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         policy = '--build-id=0x' + '00' * 20 + ',--no-relax,--icf=none' if direct else '--build-id=sha1,--icf=safe'
 
         def invoke():
-            run(CLANG, linker, '-shared', *scheduling,
+            run(CLANG, linker, '-shared', *scheduling, *(['-Wl,--wrap=write'] if host_bridge else []),
                 f'-Wl,-soname,{name},-z,defs,-z,max-page-size=16384,-z,now,-z,relro',
                 f'-Wl,{policy},--pack-dyn-relocs=android', '-s', *flags, *inputs, '-Wl,--as-needed',
                 *graphics, '-landroid', '-llog', '-o', lib)
@@ -526,7 +527,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                 options, headers = flags, defines
                 if path.name in ('bridge.c', 'llvm.c'):
                     compiler = cc
-                    headers = ['-DNATIVE_ACTIVITY'] if path.name == 'bridge.c' else []
+                    headers = ['-DNATIVE_ACTIVITY', '-DRATTLE_REPORT'] if path.name == 'bridge.c' else []
                     if hot and path.name == 'bridge.c':
                         headers.append('-DRATTLE_HOT')
                 elif path.name == 'reload.c':

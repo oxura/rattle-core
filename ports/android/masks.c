@@ -98,7 +98,7 @@ static jstring decode(JNIEnv *e, const uint8_t *bytes, int n, bool *simple) {
 }
 
 static jobject line(struct host *h, const uint8_t *bytes, int n, int style, float px, int *width, int *height,
-                    uint32_t *advance, int *baseline, unsigned layout_spec, bool fragment) {
+                    uint32_t *advance, int *baseline, unsigned layout_spec, bool fragment, bool rtl) {
     JNIEnv *e = h->env;
     bool simple = false;
     jstring text = decode(e, bytes, n, &simple);
@@ -155,6 +155,20 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
     if (!b) return NULL;
     OBJ(b, METHOD(builder, "setIncludePad", "(Z)Landroid/text/StaticLayout$Builder;"), JNI_FALSE);
     OBJ(b, METHOD(builder, "setMaxLines", "(I)Landroid/text/StaticLayout$Builder;"), 1 + (layout_spec & 7));
+    // ALIGN_NORMAL follows paragraph direction, not the page. A Latin
+    // title on a mirrored page still starts on the right; do not reverse
+    // it a second time for a paragraph Android already lays out RTL.
+    if (rtl && (layout_spec >> 3) != 1) {
+        bool reverse = false;
+        if (!simple) {
+            jclass heuristics = CLASS("android/text/TextDirectionHeuristics");
+            jobject first = (*e)->GetStaticObjectField(e, heuristics, (*e)->GetStaticFieldID(e, heuristics,
+                "FIRSTSTRONG_LTR", "Landroid/text/TextDirectionHeuristic;"));
+            reverse = (*e)->CallBooleanMethod(e, first, METHOD(CLASS("android/text/TextDirectionHeuristic"),
+                "isRtl", "(Ljava/lang/CharSequence;II)Z"), text, 0, (*e)->GetStringLength(e, text));
+        }
+        if (!reverse) layout_spec ^= 16;
+    }
     if (layout_spec >> 3) {
         jclass alignment = CLASS("android/text/Layout$Alignment");
         const char *name = (layout_spec >> 3) == 1 ? "ALIGN_CENTER" : "ALIGN_OPPOSITE";
@@ -272,7 +286,8 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     }
     uint32_t advance = 0;
     unsigned layout_spec = style >> 16;
-    style &= 0xffff;
+    bool rtl = (style & 0x8000) != 0;
+    style &= 0x7fff;
     bool fragment = style >= 128 && style < 134;
     if (fragment) style -= 128;
     float px = 0;
@@ -296,7 +311,7 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     int height = width, baseline = 0;
     jobject shape = style >= 256 ? icon(h, style - 256, width)
                                  : line(h, bytes, n, style, px, &width, &height,
-                                        &advance, &baseline, layout_spec, fragment);
+                                        &advance, &baseline, layout_spec, fragment, rtl);
     jobject image = NULL;
     if (!failed(e) && shape && width > 0 && height > 0 && height <= 2046) {
         jclass canvas = CLASS("android/graphics/Canvas");

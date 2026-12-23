@@ -16,11 +16,16 @@ void main() {
     if (radius > 0.0) {
         vec4 sum = texture(source, uv);
         float total = 1.0;
+        // At i = 1.5, 3.5, ... the first squared distance is 2.25,
+        // the first difference 10, and every second difference 8.
+        vec3 kernel = exp(vec3(2.25, 10.0, 8.0) * (-4.5 / (radius * radius)));
+        float weight = 2.0 * kernel.x;
+        float ratio = kernel.y;
         for (float i = 1.5; i <= radius; i += 2.0) {
-            float t = i / radius;
-            float weight = 2.0 * exp(-4.5 * t * t);
             sum += (texture(source, uv - stepUV * i) + texture(source, uv + stepUV * i)) * weight;
             total += 2.0 * weight;
+            weight *= ratio;
+            ratio *= kernel.z;
         }
         outColor = sum / total;
         return;

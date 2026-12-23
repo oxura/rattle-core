@@ -35,6 +35,7 @@ struct image {
     VkImageLayout layout;
     VkFramebuffer framebuffer;
     VkSemaphore ready; // Presentation waits belong to swapchain images, not CPU frames.
+    uint64_t presented;
     VkDeviceMemory memory;
     VkDescriptorPool pool;
     VkDescriptorSet set;
@@ -50,7 +51,7 @@ struct page {
     void *map;
     size_t size, used;
     VkBufferImageCopy *copies;
-    uint32_t count, capacity;
+    uint32_t count, capacity, idle;
 };
 
 struct batch {
@@ -63,7 +64,7 @@ struct batch {
 // survive a render pass break, but never the start of a new command buffer.
 struct bindings {
     VkPipeline pipeline;
-    VkDescriptorSet set;
+    VkDescriptorSet set, photo;
     VkRect2D clip;
     float params[4];
     struct batch pending;
@@ -94,8 +95,12 @@ struct renderer {
     VkFormat format;
     VkExtent2D extent;
     uint32_t count, index;
+    uint64_t presented;
+    bool repairing;
+    VkRect2D repair;
     struct image *windows, *atlas, *layers[2], *target;
-    struct image *backdrop[2], *canvas;
+    struct image *backdrop[2], *spare[2], *canvas;
+    uint64_t backdrop_used, spare_used;
     bool copy_window;
     struct image *photos[PHOTO_SLOTS];
     struct batch retained[SLOTS];
@@ -225,7 +230,8 @@ static bool swapchain(struct renderer *v) {
         .preTransform = caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
             ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform,
         .compositeAlpha = caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha,
-        .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE};
+        // Even occluded pixels must survive presentation for buffer-age repair.
+        .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_FALSE};
     return OK(vkCreateSwapchainKHR(v->device, &info, NULL, &v->swapchain));
 }
 
@@ -261,8 +267,9 @@ static bool layout(struct renderer *v) {
         .bindingCount = 1, .pBindings = &sample};
     if (!OK(vkCreateDescriptorSetLayout(v->device, &binding, NULL, &v->binding))) return false;
     VkPushConstantRange push = {STAGES, 0, sizeof v->params};
-    VkPipelineLayoutCreateInfo info = {INFO(PIPELINE_LAYOUT_CREATE_INFO), .setLayoutCount = 1,
-        .pSetLayouts = &v->binding, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
+    VkDescriptorSetLayout sets[] = {v->binding, v->binding}; // atlas, independent photo
+    VkPipelineLayoutCreateInfo info = {INFO(PIPELINE_LAYOUT_CREATE_INFO), .setLayoutCount = 2,
+        .pSetLayouts = sets, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
     return OK(vkCreatePipelineLayout(v->device, &info, NULL, &v->layout));
 }
 
@@ -445,10 +452,15 @@ static void release_windows(struct renderer *v) {
     v->swapchain = VK_NULL_HANDLE;
 }
 
+static void drop_pair(struct renderer *v, struct image **pair) {
+    retire(v, &pair[0]);
+    retire(v, &pair[1]);
+}
+
 static void drop_backdrop(struct renderer *v) {
     retire(v, &v->canvas);
-    retire(v, &v->backdrop[0]);
-    retire(v, &v->backdrop[1]);
+    drop_pair(v, v->backdrop);
+    drop_pair(v, v->spare);
 }
 
 int32_t rattle_vk_detach(void *ctx) {
@@ -535,6 +547,15 @@ static bool begin(struct renderer *v) {
             if (p && p->used < end) p->used = end;
         }
     }
+    // A burst of uploads must not set a permanent staging high-water mark.
+    // The first page stays hot; retained and borrowed ranges above stay pinned.
+    if (f->pages) {
+        for (struct page **slot = &f->pages->next; *slot;) {
+            struct page *p = *slot;
+            if (!p->used && ++p->idle > 4) free_page(v->device, slot);
+            else slot = &p->next;
+        }
+    }
     // Large transfers cannot contain retained vertices. Keep them available
     // for the next use of this frame slot, then drop idle staging allocations.
     for (struct page **slot = &f->large; *slot;) {
@@ -579,6 +600,7 @@ static struct page *reserve(struct renderer *v, size_t bytes, bool mask, VkDevic
     v->cursor[large] = slot;
     *offset = p->used;
     p->used += bytes;
+    p->idle = 0;
     return p;
 failed:
     free_page(v->device, slot);
@@ -612,7 +634,8 @@ static void barrier(struct renderer *v, struct image *im, VkImageLayout next) {
     VkPipelineStageFlags src = access_stage(im->layout, &b.srcAccessMask);
     VkPipelineStageFlags dst = access_stage(next, &b.dstAccessMask);
     // Chain the swapchain's first layout transition to the acquire wait.
-    if (im->ready && im->layout == VK_IMAGE_LAYOUT_UNDEFINED) src = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (im->ready && (im->layout == VK_IMAGE_LAYOUT_UNDEFINED || im->layout == PRESENT))
+        src = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     vkCmdPipelineBarrier(v->cmd, src, dst, 0, 0, NULL, 0, NULL, 1, &b);
     im->layout = next;
 }
@@ -624,7 +647,7 @@ static void start_pass(struct renderer *v) {
     im->layout = COLOR;
     VkRenderPassBeginInfo info = {INFO(RENDER_PASS_BEGIN_INFO), .renderPass = v->clearing ? v->clear : v->load,
         .framebuffer = im->framebuffer, .renderArea.extent = im->size, .clearValueCount = 1, .pClearValues = &v->background};
-    if (im == v->backdrop[0] || im == v->backdrop[1]) info.renderArea = v->clip;
+    if (v->repairing || im == v->backdrop[0] || im == v->backdrop[1]) info.renderArea = v->clip;
     vkCmdBeginRenderPass(v->cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
     v->clearing = false;
     v->drawing = true;
@@ -708,7 +731,10 @@ int32_t rattle_vk_photo(void *ctx, unsigned index, unsigned w, unsigned h, const
     }
     VkDeviceSize offset;
     struct page *p = reserve(v, 4 * w * h, false, &offset);
-    if (!p) return 0;
+    if (!p) {
+        retire(v, slot);
+        return 0;
+    }
     memcpy((uint8_t *)p->map + offset, pixels, 4 * w * h);
     VkBufferImageCopy copy = {.bufferOffset = offset,
         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {w, h, 1}};
@@ -717,6 +743,11 @@ int32_t rattle_vk_photo(void *ctx, unsigned index, unsigned w, unsigned h, const
     vkCmdCopyBufferToImage(v->cmd, p->buffer, (*slot)->handle, TRANSFER, 1, &copy);
     barrier(v, *slot, SAMPLED);
     return 1;
+}
+
+void rattle_vk_release_photo(void *ctx, unsigned index) {
+    struct renderer *v = ctx;
+    retire(v, &v->photos[index]);
 }
 
 static bool acquire(struct renderer *v) {
@@ -730,8 +761,20 @@ static bool acquire(struct renderer *v) {
     v->suboptimal = result == VK_SUBOPTIMAL_KHR;
     if (!v->suboptimal && !OK(result)) return false;
     v->acquired = true;
-    v->windows[v->index].layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
+}
+
+// The compositor can recycle images in any order. Measure from this
+// particular image's last successful presentation, not the CPU frame slot.
+uint32_t rattle_vk_age(void *ctx) {
+    struct renderer *v = ctx;
+    if (v->recreate || !begin(v) || !acquire(v)) return 0;
+    // On surfaces without transfer-src support the scene lives in a single
+    // persistent canvas. Only the final copy uses the acquired image.
+    if (!v->copy_window) return v->canvas && v->canvas->layout == SAMPLED;
+    uint64_t last = v->windows[v->index].presented;
+    uint64_t age = v->presented + 1 - last;
+    return last && age <= UINT32_MAX ? (uint32_t)age : 0;
 }
 
 static int32_t clamp_edge(int64_t value, uint32_t limit) {
@@ -740,7 +783,7 @@ static int32_t clamp_edge(int64_t value, uint32_t limit) {
 
 static VkRect2D scissor(struct renderer *v) {
     VkExtent2D size = v->target->size;
-    if (!v->clipped) return (VkRect2D){.extent = size};
+    if (!v->clipped) return v->repairing ? v->repair : (VkRect2D){.extent = size};
     int64_t end = size.height - v->bottom;
     int32_t x = clamp_edge(v->x, size.width), y = clamp_edge(end - v->height, size.height);
     return (VkRect2D){{x, y}, {clamp_edge(v->x + v->width, size.width) - x, clamp_edge(end, size.height) - y}};
@@ -782,7 +825,9 @@ static bool visible(struct renderer *v) {
 }
 
 static void clear(struct renderer *v) {
-    if (!v->clipped && !v->drawing) {
+    // A partial pass must LOAD the acquired image. The normal clear pass
+    // starts in UNDEFINED and would discard the pixels outside renderArea.
+    if (!v->repairing && !v->clipped && !v->drawing) {
         v->clearing = true; // Fold into the render pass, even across intervening uploads.
         return;
     }
@@ -794,18 +839,22 @@ static void clear(struct renderer *v) {
     vkCmdClearAttachments(v->cmd, 1, &color, 1, &area);
 }
 
-static bool draw(struct renderer *v, struct image *source, VkPipeline pipeline, const float *params, struct batch batch) {
+static bool draw(struct renderer *v, struct image *source, struct image *photo, VkPipeline pipeline,
+                 const float *params, struct batch batch) {
     if (!v->target || !source || source == v->target) return false;
     if (!visible(v)) return true;
     struct bindings *state = &v->bound;
     struct batch *prev = &state->pending;
+    // Vulkan requires both statically used descriptors to be valid, even
+    // for a draw that has no photos. Reuse the atlas as its unused sampler.
+    VkDescriptorSet second = photo ? photo->set : source->set;
     bool new_clip = memcmp(&state->clip, &v->clip, sizeof v->clip) != 0;
     bool new_params = !state->pipeline || memcmp(state->params, params, sizeof state->params) != 0;
     // Adjacent groups may share one draw, but a scrolled batch needs its own
     // instance zero: the shader keeps that background stationary.
     if (prev->count && batch.page && prev->page == batch.page &&
         prev->offset + STRIDE * prev->count == batch.offset && !params[3] &&
-        state->pipeline == pipeline && state->set == source->set && !new_clip && !new_params) {
+        state->pipeline == pipeline && state->set == source->set && state->photo == second && !new_clip && !new_params) {
         prev->count += batch.count;
         return true;
     }
@@ -823,9 +872,14 @@ static bool draw(struct renderer *v, struct image *source, VkPipeline pipeline, 
         vkCmdBindPipeline(v->cmd, GRAPHICS, pipeline);
         state->pipeline = pipeline;
     }
-    if (state->set != source->set) {
-        vkCmdBindDescriptorSets(v->cmd, GRAPHICS, v->layout, 0, 1, &source->set, 0, NULL);
+    bool atlas_changed = state->set != source->set;
+    bool photo_changed = pipeline == v->scene && state->photo != second;
+    if (atlas_changed || photo_changed) {
+        VkDescriptorSet sets[] = {source->set, second};
+        vkCmdBindDescriptorSets(v->cmd, GRAPHICS, v->layout, !atlas_changed, atlas_changed + photo_changed,
+                                sets + !atlas_changed, 0, NULL);
         state->set = source->set;
+        if (photo_changed) state->photo = second;
     }
     if (new_params) {
         vkCmdPushConstants(v->cmd, v->layout, STAGES, 0, sizeof state->params, params);
@@ -850,13 +904,22 @@ static bool backdrop(struct renderer *v, const uint32_t *p) {
         return false;
     }
     if (!v->blur && !pipeline(v, true)) return false;
-    for (int i = 0; i < 2; i++) {
-        struct image **slot = &v->backdrop[i];
-        if (!*slot || (*slot)->size.width != size.width || (*slot)->size.height != size.height) {
-            retire(v, slot);
-            if (!texture(v, slot, size, BACKDROP)) return false;
+    // Keep the last two exact crops. Alternating panels then reuse both
+    // pairs without changing the bilinear clamp at either crop boundary.
+    struct image *active = v->backdrop[0];
+    if (!active || active->size.width != size.width || active->size.height != size.height) {
+        struct image *spare = v->spare[0];
+        if (spare && (spare->size.width != size.width || spare->size.height != size.height))
+            drop_pair(v, v->spare);
+        for (int i = 0; i < 2; i++) {
+            struct image *saved = v->spare[i];
+            v->spare[i] = v->backdrop[i];
+            v->backdrop[i] = saved;
+            if (!saved && !texture(v, &v->backdrop[i], size, BACKDROP)) return false;
         }
+        v->spare_used = v->backdrop_used;
     }
+    v->backdrop_used = v->presented;
     finish_target(v);
     barrier(v, scene, COPY_FROM);
     barrier(v, v->backdrop[0], TRANSFER);
@@ -877,7 +940,7 @@ static bool backdrop(struct renderer *v, const uint32_t *p) {
         step[i] = 1.f / (i ? size.height : size.width);
         v->target = v->backdrop[1-i];
         v->clearing = true;
-        if (!draw(v, v->backdrop[i], v->blur, step, (struct batch){.count = 1})) return false;
+        if (!draw(v, v->backdrop[i], NULL, v->blur, step, (struct batch){.count = 1})) return false;
         finish_target(v);
     }
     v->target = scene;
@@ -904,7 +967,7 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         memcpy(&v->params[3], p + 1, sizeof(float));
         struct frame *f = &v->frames[v->slot];
         if (!f->borrowed[object].page) f->borrowed[object] = *b;
-        bool ok = draw(v, v->atlas, v->scene, v->params, *b);
+        bool ok = draw(v, v->atlas, NULL, v->scene, v->params, *b);
         v->params[3] = 0;
         return ok;
     }
@@ -918,7 +981,9 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         if (!bytes || bytes > BATCH * STRIDE || bytes % STRIDE || !v->params[0]) return false;
         if (op == 10 && object >= SLOTS) return false;
         if (op == 12 && (!object || object > PHOTO_SLOTS)) return false;
-        struct image *source = op == 13 ? v->backdrop[0] : op == 12 ? v->photos[object-1] : v->atlas;
+        struct image *source = op == 13 ? v->backdrop[0] : v->atlas;
+        struct image *photo = op == 12 ? v->photos[object-1] : NULL;
+        if (op == 12 && !photo) return false;
         // A clipped capture is still needed for future retained draws.
         if (op != 10 && !visible(v)) return v->target && source;
         struct batch b = {.count = bytes / STRIDE};
@@ -926,7 +991,7 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         if (!b.page) return false;
         memcpy((uint8_t *)b.page->map + b.offset, p, bytes);
         if (op == 10) v->retained[object] = b;
-        return draw(v, source, v->scene, v->params, b);
+        return draw(v, source, photo, v->scene, v->params, b);
     }
     case 2:
         if (bytes != 20 || !p[1] || !p[2]) return false;
@@ -940,7 +1005,7 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         struct image *source = v->layers[p[1] == 1];
         float step[4] = {0};
         if (p[1] != 2) step[p[1]] = 1.f / (p[1] ? source->size.height : source->size.width);
-        return draw(v, source, v->blur, step, (struct batch){.count = 1});
+        return draw(v, source, NULL, v->blur, step, (struct batch){.count = 1});
     }
     case 4:
         if (bytes != 8 || !p[0] || !p[1] || p[0] > 2048 || p[1] > 2048) return false;
@@ -991,7 +1056,20 @@ uint64_t rattle_vk_submit(void *ctx, const uint32_t *commands, uint32_t byte_cou
     if (!v || !commands || ((uintptr_t)commands & 3) || byte_count < 28 || !begin(v)) return 0;
     if (v->recreate) return 1; // Surface status is delivered by present, never as a bad stream.
     if (v->atlas && !uploads(v)) return 0;
-    commands += 7; // GLES resource names are private to that backend.
+    if (commands[0]) {
+        // Only an age query on a complete window stream can request repair.
+        uint32_t x = commands[1], bottom = commands[2], w = commands[3], h = commands[4];
+        if (!v->acquired || v->target) return 0;
+        if (v->canvas ? v->canvas->layout != SAMPLED : v->windows[v->index].layout != PRESENT) return 0;
+        if (x > v->extent.width || w > v->extent.width - x ||
+            bottom > v->extent.height || h > v->extent.height - bottom) {
+            v->recreate = true; // Resize between layout and acquisition.
+            return 1;
+        }
+        v->repair = (VkRect2D){{x, v->extent.height - bottom - h}, {w, h}};
+        v->repairing = true;
+    }
+    commands += 7;
     byte_count -= 28;
     while (byte_count) {
         if (byte_count < 12) return 0;
@@ -1014,15 +1092,20 @@ uint64_t rattle_vk_present(void *ctx) {
     struct image *im = &v->windows[v->index];
     if (v->canvas) {
         if (!v->blur && !pipeline(v, true)) return 0;
+        v->repairing = false;
         v->target = im;
         v->clip = (VkRect2D){.extent = v->extent};
         VkViewport viewport = {0, 0, v->extent.width, v->extent.height, 0, 1};
         vkCmdSetViewport(v->cmd, 0, 1, &viewport);
         v->clearing = true;
-        if (!draw(v, v->canvas, v->blur, (float[4]){0}, (struct batch){.count = 1})) return 0;
+        if (!draw(v, v->canvas, NULL, v->blur, (float[4]){0}, (struct batch){.count = 1})) return 0;
         finish_target(v);
     }
-    barrier(v, im, PRESENT);
+    // With empty damage there is no pass or layout transition, but the
+    // acquire/present semaphores must still be consumed and signalled.
+    if (im->layout != PRESENT) barrier(v, im, PRESENT);
+    if (v->spare[0] && v->presented - v->spare_used >= 4) drop_pair(v, v->spare);
+    if (v->backdrop[0] && v->presented - v->backdrop_used >= 4) drop_pair(v, v->backdrop);
     struct frame *f = &v->frames[v->slot];
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo submit = {INFO(SUBMIT_INFO), .waitSemaphoreCount = 1, .pWaitSemaphores = &f->available,
@@ -1033,6 +1116,8 @@ uint64_t rattle_vk_present(void *ctx) {
     VkPresentInfoKHR present = {INFO(PRESENT_INFO_KHR), .waitSemaphoreCount = 1, .pWaitSemaphores = &im->ready,
         .swapchainCount = 1, .pSwapchains = &v->swapchain, .pImageIndices = &v->index};
     VkResult result = vkQueuePresentKHR(v->queue, &present);
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) im->presented = ++v->presented;
+    v->repairing = false;
     v->acquired = false;
     v->target = NULL;
     v->cmd = VK_NULL_HANDLE;

@@ -445,6 +445,25 @@ These checks exercise the application and SDK, not Android views. To test proces
 
 On Android, add two tasks, mark one complete, hide completed tasks, type a draft and rotate. The filter, pending task and draft should survive. Show and clear completed tasks; the pending task must remain. In the warehouse, ship 3 from the initial 8 held and 10 shipped. Expect 5 held and 13 shipped. Try 6 next: the totals and log must not change. Rotate and reset the batch.
 
+### Forma
+
+The [offline example](../examples/forma/) needs the full Android NDK, not a bank account. From `examples/forma`, run `../../rattle run android`. Tap an account to start a transfer, tap or swipe the chart to select a weekday, or open Activity to filter and edit purchases. Amounts are integer cents. Each purchase is limited to 1–65,535 cents. Opening balances already reflect the sample history. Names and categories repeat; the 30,000 editable amounts occupy 120 SQLite page records, not 30,000 SQL rows. Edits update Checking and the matching weekday. The seven bars are totals over the entire history, not the last seven days.
+
+After [proof setup](verification.md), run `python3 examples/forma/verify.py` from the repository root. It checks the exact transfer module in a small executable with the default AnTT tactic and rejects six compiling mutations under unchanged contracts. The proof covers the pure debit, credit and revision rules, including rejection and conservation. It does not establish Android, storage, UI, compiler or whole-application correctness.
+
+For a side-by-side run, use JDK 17, the full SDK and a warm Gradle dependency cache. The benchmark builds separate application IDs in a new directory. It restricts both APKs to the same ABI, uses R8 for Compose and selects the direct backend for ARM64. Use `--abi x86_64` with the LLVM translator for an x86-64 emulator. Build time includes signing and all work after each build command starts, not key generation or source staging. SDK and Gradle caches are not cleared.
+
+```sh
+gradle -p ports/android/bench :formaCompose:assembleRelease
+python3 -B ports/android/bench/forma.py build /tmp/forma-run --abi arm64-v8a
+python3 -B ports/android/bench/forma.py run /tmp/forma-run SERIAL --runs 3
+python3 -B ports/android/bench/forma.py run /tmp/forma-run SERIAL --runs 1 --windows 5 --seconds 61
+```
+
+Use a dedicated unlocked portrait device (API 30+, default text scale, four complete list rows visible) with USB debugging enabled and a stable refresh rate. No root, trace upload or APK replacement. The harness needs shell access to UI Automator, process counters and SurfaceFlinger presentation history; some vendor builds restrict them. It refuses existing test packages, installs the two builds, clears only their test data, and removes both and the input driver on exit. Run only locally built artifacts.
+
+`activity_ms` is Android’s cold launch milestone. `tap_to_buffer_ms` starts at injected touch-down and ends at the first subsequent presentation, not necessarily the completed transition. `sum_cpu_ns` adds both worker thread CPU times for the second aggregation (including Rattle packet decoding, excluding scheduling). Clocks are inserted only in the staged copies. The two apps share amounts, ordering, query semantics, chart totals, row heights and touch trace, not identical toolkits or SQLite schemas. Inspect all runs, including slow ones. `cpu_one_core_pct` uses process CPU ticks over wall time; `--host-gpu /sys/class/drm/cardN/device` samples supported Linux emulator hosts only, never phone GPU utilization. PSS growth is a warning signal, not proof of a leak. At least four windows enable a sustained-growth check after warm-up (`--max-growth-kib`); `--max-p99-ms` optionally enforces a per-window frame interval budget. CI also checks allocations, batch and upload budgets without timing the runner.
+
 ### Atlas comparison app
 
 Build `gradle -p ports/android/bench :atlasCompose:assembleRelease` and a signed release of `examples/atlas` for the device's native ABI. The [Compose reference](../ports/android/bench/atlasCompose) uses the same six images, a private SQLite journal, eight-row pages, trip editor, forecasts and system actions. Test both on the same device with the same data. The reference uses Android widgets for text entry, a different SQLite schema and Android's own location and photo APIs; it is a workload comparison, not a claim of identical rendering, storage durability or framework overhead. `am start -W` measures Android's launch milestone, not the time until the last photo appears.

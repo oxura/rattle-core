@@ -6,6 +6,7 @@ import secrets
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -14,7 +15,7 @@ sys.path.insert(0, str(TESTS.parent))
 import apk
 
 
-def check(frame, reversed_edge):
+def check(frame, phase):
     width, height, fmt = struct.unpack_from('<III', frame)
     if fmt != 1 or len(frame) != 16 + width * height * 4:
         raise AssertionError('expected API 30 RGBA8888 screencap')
@@ -37,6 +38,24 @@ def check(frame, reversed_edge):
         if any(abs(a - b) > 6 for a, b in zip(actual, expected)):
             raise AssertionError((x, y, expected, actual))
 
+    point = divmod((start - 16) // 4 + round(58 * dp) * width + round(128 * dp), width)
+    if phase >= 2:
+        # Repeated growth/shrink must repair old pixels, not blend once per
+        # acquired image. Both samplers stay live in the same instance batch.
+        near(64, 150, (0, 200, 230))
+        if not any(min(pixel(x, y)) > 190 for y in range(120, 184) for x in range(128, 224)):
+            raise AssertionError('missing white text beside photo')
+        near(128, 16, (0, 0, 0))
+        filled = pixel(50, 48)
+        if not (120 <= filled[0] <= 155 and max(filled[1:]) < 30):
+            raise AssertionError(('translucent fill', filled))
+        if phase == 3:
+            near(160, 48, filled)
+        elif max(pixel(160, 48)) > 45:
+            raise AssertionError('stale fill after shrinking')
+        return point
+
+    reversed_edge = phase == 1
     # Untinted blur must mix the two sides, leave the reference edge sharp
     # and reverse when only the earlier layers change. The child stays sharp.
     left, right = (255, 0) if reversed_edge else (0, 255)
@@ -60,7 +79,7 @@ def check(frame, reversed_edge):
     near(90, 237, (0, 0, 0))  # negative spread erased the caster before blur
     if not 80 < pixel(30, 170)[2] < 170 or not 80 < pixel(164, 216)[0] < 170:
         raise AssertionError('shadow offset, spread or softness')
-    return divmod((start - 16) // 4 + round(58 * dp) * width + round(128 * dp), width)
+    return point
 
 
 def run(serial):
@@ -69,19 +88,28 @@ def run(serial):
     package = 'org.oxura.rattle.test.' + name
     with TemporaryDirectory() as path:
         apk.OUT = Path(path)
+        images = apk.OUT / 'images'
+        images.mkdir()
+
+        def chunk(kind, data):
+            return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+
+        header = struct.pack('>IIBBBBB', 1, 1, 8, 6, 0, 0, 0)
+        (images / 'cyan.png').write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header)
+            + chunk(b'IDAT', zlib.compress(bytes([0, 0, 200, 230, 255]))) + chunk(b'IEND', b''))
         for vulkan in (False, True):
-            apk.build(TESTS / 'panels.rt', name, package, activity=True, vulkan=vulkan)
+            apk.build(TESTS / 'panels.rt', name, package, activity=True, vulkan=vulkan, images=images)
             suffix = apk.apk_suffix(apk.ARM, True, False, False, vulkan)
             apk.run(*adb, 'install', '--no-incremental', apk.OUT / f'{name}{suffix}.apk')
             try:
                 apk.run(*adb, 'shell', 'am', 'start', '-W', '-n', package + '/android.app.NativeActivity')
-                for reversed_edge in (False, True):
+                for i, phase in enumerate((0, 1, 2, 3, 2)):
+                    if i:
+                        apk.run(*adb, 'shell', 'input', 'tap', str(x), str(y))
                     apk.run(*adb, 'shell', 'uiautomator dump /dev/tty > /dev/null')
                     frame = subprocess.check_output([*adb, 'exec-out', 'screencap'], timeout=8)
-                    y, x = check(frame, reversed_edge)
-                    if not reversed_edge:
-                        apk.run(*adb, 'shell', 'input', 'tap', str(x), str(y))
-                print('Passed:', 'Vulkan' if vulkan else 'GLES', 'live backdrop, tint, outline, shadow')
+                    y, x = check(frame, phase)
+                print('Passed:', 'Vulkan' if vulkan else 'GLES', 'backdrop, tint, outline, shadow, photo/text, damage')
             finally:
                 apk.run(*adb, 'uninstall', package)
 

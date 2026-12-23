@@ -18,7 +18,13 @@ uniform float scroll;
 layout(location = 2) in vec4 startColor;
 layout(location = 3) in vec4 endColor;
 layout(location = 4) in vec2 params;
+#ifdef VULKAN
+layout(set = 0, binding = 0) uniform sampler2D atlas;
+layout(set = 1, binding = 0) uniform sampler2D photo;
+#else
 uniform sampler2D atlas;
+uniform sampler2D photo;
+#endif
 out vec2 local;
 out vec2 texel;
 flat out vec2 extent;
@@ -55,11 +61,23 @@ void main() {
 #endif
     } else if (mode == 6.0) {
         texel = offset;
-    } else {
+    } else if (params.y < 0.0) {
+        // Center crop is affine; compute it at four vertices, not per pixel.
+        vec2 ratio = extent / vec2(textureSize(photo, 0));
+        texel = (corner - 0.5) * ratio / max(ratio.x, ratio.y) + 0.5;
+    } else if (data.z > 0.0) {
         texel = (data.xy + data.zw * corner) / vec2(textureSize(atlas, 0));
+    } else {
+        texel = corner;
     }
-    // Little-endian ARGB words arrive as normalized BGRA bytes.
+    // Little-endian ARGB words arrive as normalized BGRA bytes. Panel
+    // and vector brushes interpolate premultiplied stops, including alpha.
     firstColor = startColor.bgra;
     lastColor = endColor.bgra;
-    effect = vec4(params, mode == 6.0 ? spread : data.z, mode);
+    if (mode > 0.0 || data.z > 0.0) {
+        firstColor.rgb *= firstColor.a;
+        lastColor.rgb *= lastColor.a;
+    }
+    float radius = data.z > 0.0 && mode == 0.0 ? params.x : min(params.x, min(extent.x, extent.y) * 0.5);
+    effect = vec4(radius, params.y, mode == 6.0 ? spread : data.z, mode);
 }

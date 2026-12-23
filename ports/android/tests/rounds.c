@@ -66,6 +66,9 @@ static int exercise(void) {
     CHECK(!touch(10, 5, 300, 60) && touch(11, 100, 300, 77) >> 32 == 5);
     CHECK(touch(12, 200, 302, 90) >> 32 == 4);
     CHECK(!touch(10, 25, 20, 111) && !touch(13, 0, 0, 120) && !touch(12, 25, 20, 121));
-    CHECK(!touch(10, 100, 80, 150) && !touch(12, 25, 81, 180));
+    // Recognize physical left even without an intervening MOVE. It means
+    // Back on RTL pages; only the host knows the current layout and route.
+    CHECK(!touch(10, 100, 80, 150) && touch(12, 25, 81, 180) >> 32 == 6);
+    CHECK(!touch(10, 100, 80, 190) && !touch(12, 37, 81, 210));
     return 0;
 }

@@ -3,6 +3,7 @@ use core::alloc::{AllocError, Allocator};
 
 unsafe extern "C" {
     fn rattle_alloc(size: usize, align: usize) -> *mut u8;
+    fn rattle_realloc(p: *mut u8, old: usize, new_size: usize, align: usize) -> *mut u8;
     fn rattle_free(p: *mut u8);
 }
 
@@ -14,6 +15,11 @@ static HEAP: AndroidHeap = AndroidHeap;
 unsafe impl Allocator for AndroidHeap {
     fn allocate(&self, size: usize, align: usize) -> Result<*mut u8, AllocError> {
         let p = unsafe { rattle_alloc(size, align) };
+        if p.is_null() { Err(AllocError) } else { Ok(p) }
+    }
+
+    unsafe fn reallocate(&self, block: *mut u8, size: usize, new_size: usize, align: usize) -> Result<*mut u8, AllocError> {
+        let p = unsafe { rattle_realloc(block, size, new_size, align) };
         if p.is_null() { Err(AllocError) } else { Ok(p) }
     }
 

@@ -39,9 +39,9 @@ class DebugSigner {
                 bytes = current;
             }
             var output = dir.resolve("signed.apk").toFile();
-            // All native debug APKs target API 26 or newer. Request only
-            // Android's APK signing schemes, never legacy JAR signing.
-            new ApkSigner.Builder(List.of(signer)).setV1SigningEnabled(false)
+            // Debug has one local key, no signing lineage and minSdk >= 26.
+            // V2 covers every supported device; do not sign the same APK twice.
+            new ApkSigner.Builder(List.of(signer)).setV1SigningEnabled(false).setV3SigningEnabled(false)
                 .setInputApk(dir.resolve("unsigned.apk").toFile())
                 .setAlignmentPreserved(false).setLibraryPageAlignmentBytes(16384)
                 .setOutputApk(output).setV4SigningEnabled(false).build().sign();

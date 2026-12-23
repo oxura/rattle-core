@@ -6,6 +6,8 @@ These runs answer three different questions: how long a developer waits for a re
 
 Commands below start at the repository root on Linux. The recorded host was a Core i7-11700 (8 cores, 16 threads) running Fedora x86-64 with a Radeon RX 6600. The reference projects use [AGP, Kotlin 2.1.0 and Compose Material 1.7.6](build.gradle). Use JDK 17, Gradle 8.11, Android platforms 35 and 36, Build Tools 36.0.0 and a local filesystem supporting file notifications. Gradle and Kotlin are only needed to build the comparison apps.
 
+For a matched SQLite, chart and 30,000-purchase list workload, see [Forma](../../../docs/platforms.md#forma). It supports dedicated ARM64 devices without root and keeps new measurements separate from the historical samples above.
+
 ## Edit to signed APK
 
 [Level](level.rt) has a slider, percentage label and Reset action. Compare [Java Views](javaViews/), [Kotlin Views](views/) and [Kotlin Compose](compose/). [The runner](builds.py) works on temporary copies. It changes the visible string `Reset` to `Reset N`, starts the clock immediately before writing the file and stops when the builder reports that it is watching again. It rejects unchanged DEX/native payloads and calls `apksigner verify` outside the timed interval. The initial build and first edit are excluded.

@@ -22,6 +22,7 @@ const DRAG: u64 = 20;
 const RELEASE: u64 = 21;
 const CANCEL: u64 = 22;
 const GLIDE: u64 = 23;
+const PREVIEW: u64 = 30;
 const PAGE: u64 = 0xffff_ffff_0000_0000;
 
 // Prefix of struct host in activity.h. The C owner allocates engine storage
@@ -32,6 +33,7 @@ struct Host {
     width: i32, height: i32, dpi: u32, font: u32, dark: u32, animate: u32, now: u32,
     left: u32, bottom: u32, top: i32,
     pointer: i32, other: i32, other_x: i32, other_y: i32, change: i32,
+    rtl: u32,
 }
 
 unsafe extern "C" {
@@ -77,6 +79,7 @@ struct Runtime {
     list_position: Option<(u32, i32)>,
     leaving: Option<(Page, Travel)>,
     start_x: i32, drag: i32, turn: i32, rebound: Option<Travel>, remainder: i32,
+    preview: Option<Page>, preview_direction: i32,
     editor: Option<u32>,
     pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<(i32, u32)>, outside: bool,
     velocity: i32, last: u32,
@@ -89,6 +92,7 @@ impl Runtime {
             handle: None, pull: 0, stop: 0, entering: None, leaving: None,
             list_position: None,
             start_x: 0, drag: 0, turn: 0, rebound: None, remainder: 0,
+            preview: None, preview_direction: 0,
             editor: None,
             active: false, persistent: false, pointer: -1, capture: None, pressed: 0, focused: 0, slide: None,
             outside: false, velocity: 0, last: 0 }
@@ -97,8 +101,54 @@ impl Runtime {
     fn top_mut(&mut self) -> &mut Page {
         if let Some(ref mut page) = self.modal { page } else { &mut self.page }
     }
+    fn clear_preview(&mut self) {
+        self.preview_direction = 0;
+        if self.preview.take().is_some() { self.display.interrupt(); }
+    }
+
+    // Ask once per direction after touch slop, never on every MOVE. The
+    // temporary page has no live bindings, workers or access nodes.
+    fn drag_page(&mut self, h: &Host, x: i32) -> Option<()> {
+        let dx = (x - self.start_x).clamp(-h.width, h.width);
+        if dx == 0 {
+            self.drag = 0;
+            self.clear_preview();
+            return Some(());
+        }
+        let direction = if dx < 0 { 1 } else { -1 };
+        if self.preview_direction == direction {
+            self.drag = dx;
+            return Some(());
+        }
+        self.clear_preview();
+        let next = (dx < 0) != self.page.rtl;
+        let target = if self.page.carousel != [0; 2] {
+            let key = self.page.carousel[next as usize];
+            if key == 0 { None } else { self.page.rows.iter().position(|r| r.key == key && r.kind == 33) }
+        } else if !next { self.page.back } else { None };
+        let Some(index) = target else { self.drag = 0; return Some(()); };
+        self.drag = dx;
+        self.preview_direction = direction;
+        let n = h.model(PREVIEW, self.page.rows[index].token, 0) as usize;
+        if n <= 1 { return Some(()); }
+        let mut bytes = h.bytes(n)?;
+        let header = frame::header(&mut bytes)?;
+        let mut page = Page::new();
+        page.read(&mut bytes, h, Some(header))?;
+        if bytes != [0] || page.step != 0 || page.layer != 35 || page.id == self.page.id { return None; }
+        page.settle();
+        // A speculative layout must never populate the committed page or
+        // group cache, even when their local revisions happen to coincide.
+        page.images += 1;
+        for group in &mut page.groups { group.slot = 0; }
+        self.display.match_panels(h, &self.page, &page, 0);
+        self.preview = Some(page);
+        Some(())
+    }
+
     fn cancel(&mut self, h: &Host) -> Option<()> {
         if self.capture.is_some() { self.gesture(h, CANCEL)?; }
+        self.clear_preview();
         self.pointer = -1;
         self.pressed = 0;
         self.slide = None;
@@ -125,7 +175,9 @@ impl Runtime {
                 let header = frame::header(&mut data)?;
                 let old = self.page.id;
                 let switch = opening || header.id != old;
+                let previewed = self.preview.as_ref().is_some_and(|p| p.id == header.id);
                 if switch {
+                    self.clear_preview();
                     self.display.interrupt();
                     if !opening && self.page.step != 0 { self.list_position = Some((old, self.page.scroll)); }
                 }
@@ -135,8 +187,9 @@ impl Runtime {
                     let mut next = Page::new();
                     next.revision = self.page.revision;
                     next.read(&mut data, h, Some(header))?;
+                    if previewed { next.settle(); }
                     let previous = core::mem::replace(&mut self.page, next);
-                    self.display.turn(h, previous, self.turn, self.drag);
+                    self.display.turn(h, previous, &self.page, self.turn, self.drag);
                 } else if animate && self.page.rows.iter().any(|r| r.shared) {
                     // Only shared transitions need both layouts simultaneously.
                     let mut next = Page::new();
@@ -144,7 +197,8 @@ impl Runtime {
                     let entry = header.transition;
                     next.read(&mut data, h, Some(header))?;
                     self.display.capture(h, &self.page, Some(&next), self.drag, entry)?;
-                    self.page = next;
+                    let previous = core::mem::replace(&mut self.page, next);
+                    self.display.keep_source(previous, &self.page);
                 } else {
                     if animate { self.display.capture(h, &self.page, None, self.drag, header.transition)?; }
                     self.page.read(&mut data, h, Some(header))?;
@@ -260,7 +314,7 @@ impl Runtime {
     fn window(&mut self, h: &Host) -> Option<()> {
         if h.width <= 0 || h.height <= 0 { return Some(()); }
         let dp = (((h.width - 2*h.gutter()) as u32 * 160 + h.dpi/2) / h.dpi).max(1);
-        let viewport = dp | (h.font << 16) | (h.dark << 31);
+        let viewport = dp | (h.font << 16) | (h.rtl << 30) | (h.dark << 31);
         if self.viewport != viewport {
             self.cancel(h)?;
             let n = if self.viewport == 0 {
@@ -298,9 +352,10 @@ impl Runtime {
                 let title = data.get(8..8+n as usize)?;
                 let top = self.top().origin(h) + row.top - self.top().scroll;
                 let mut bounds = [h.gutter(), top, h.width - 2*h.gutter(), row.bottom - row.top,
-                    (value & 65535) as i32 - 1 - h.gutter(), (value >> 16) as i32 - 1 - top.max(0), -1, -1];
+                    (value & 65535) as i32 - 1 - h.gutter(), (value >> 16) as i32 - 1 - top.max(0),
+                    -1, -1, self.top().rtl as i32];
                 let mut value = &data[8+n as usize..];
-                if spec >> 16 == 4 || spec >> 16 == 6 {
+                if spec >> 16 & 4 != 0 {
                     let end = value.len().checked_sub(4)?;
                     let range = frame::word(&value[end..]);
                     bounds[6] = (range & 65535) as i32;
@@ -308,7 +363,7 @@ impl Runtime {
                     value = &value[..end];
                 }
                 if unsafe { rattle_edit(h, token, title.as_ptr(), n, value.as_ptr(), value.len() as u32,
-                    spec & 65535, spec >> 16 & 3, bounds.as_ptr()) } == 0 { return None; }
+                    spec & 65535, spec >> 16 & !4, bounds.as_ptr()) } == 0 { return None; }
                 self.editor = Some(token);
                 return Some(());
             }
@@ -321,7 +376,9 @@ impl Runtime {
             _ => h.model(1, row.token, 0),
         };
         let key = row.key;
-        self.turn = if key == self.top().carousel[0] { -1 } else if key == self.top().carousel[1] { 1 } else { 0 };
+        let forward = if self.top().rtl { -1 } else { 1 };
+        self.turn = if key == self.top().carousel[0] || row.kind == 34 && self.preview.is_some() { -forward }
+            else if key == self.top().carousel[1] { forward } else { 0 };
         let applied = self.apply(h, result, false);
         self.turn = 0;
         applied
@@ -341,7 +398,8 @@ impl Runtime {
         self.action(h, i, 0)?;
         Some(FRAME)
     }
-    fn slider_value(h: &Host, x: i32, max: u32) -> u32 {
+    fn slider_value(&self, h: &Host, x: i32, max: u32) -> u32 {
+        let x = if self.top().rtl { h.width - x } else { x };
         let edge = h.gutter() + h.px(14);
         let width = (h.width - 2*edge).max(1) as u32;
         let pos = (x - edge).clamp(0, width as i32) as u32;
@@ -351,7 +409,7 @@ impl Runtime {
         let i = self.top().rows.iter().position(|r| r.key == self.pressed && r.kind == 42)?;
         let max = self.top().rows[i].max;
         self.slide = Some((x, max));
-        self.action(h, i, Self::slider_value(h, x, max))
+        self.action(h, i, self.slider_value(h, x, max))
     }
     fn scroll(&mut self, h: &Host, distance: i32) {
         let page = self.top_mut();
@@ -425,7 +483,8 @@ impl Runtime {
                 if kind == 42 { self.slide = Some((x, max)); return Some(FRAME); }
                 if kind == 33 {
                     h.sample(x, y);
-                    if h.model(CAPTURE, token, h.dpi) != 0 { self.capture = Some(i); }
+                    let density = h.dpi | (((self.top().scroll != 0) as u32) << 31);
+                    if h.model(CAPTURE, token, density) != 0 { self.capture = Some(i); }
                 }
             }
             self.outside = outside;
@@ -464,7 +523,7 @@ impl Runtime {
                 // value: a reversal before vsync must cancel the pending step.
                 if x == previous { return Some(OK); }
                 self.slide = Some((x, max));
-                if Self::slider_value(h, previous, max) == Self::slider_value(h, x, max) { return Some(OK); }
+                if self.slider_value(h, previous, max) == self.slider_value(h, x, max) { return Some(OK); }
             }
             return Some(FRAME);
         }
@@ -474,6 +533,11 @@ impl Runtime {
             *coords.add(1) = y;
         }
         let result = h.model(op, h.now, h.px(8) as u32);
+        if op == 12 && self.drag != 0 {
+            // UP can arrive after the finger has reversed direction or
+            // returned to its origin, without a corresponding final MOVE.
+            self.drag_page(h, x)?;
+        }
         match result >> 32 {
             1 => { self.pressed = 0; self.scroll(h, result as i32); }
             2 if h.animate != 0 => {
@@ -490,9 +554,9 @@ impl Runtime {
                 }
             }
             4 | 6 if self.top().carousel != [0; 2] => {
-                self.turn_page(h, result >> 32 == 6)?;
+                self.turn_page(h, (result >> 32 == 6) != self.top().rtl)?;
             }
-            4 if self.top().back.is_some() => {
+            4 | 6 if self.top().back.is_some() && (result >> 32 == 6) == self.top().rtl => {
                 let i = self.top().back?;
                 self.action(h, i, 0)?;
                 self.cancel(h)?;
@@ -500,12 +564,7 @@ impl Runtime {
             }
             5 => {
                 self.pressed = 0;
-                if h.animate != 0 && self.modal.is_none() {
-                    let dx = (x - self.start_x).clamp(-h.width, h.width);
-                    if self.page.carousel != [0; 2] {
-                        self.drag = if self.page.carousel[(dx < 0) as usize] != 0 { dx } else { 0 };
-                    } else if self.page.back.is_some() { self.drag = dx.max(0); }
-                }
+                if h.animate != 0 && self.modal.is_none() { self.drag_page(h, x)?; }
             }
             _ => {}
         }
@@ -519,6 +578,9 @@ impl Runtime {
     fn key(&mut self, h: &Host, key: u32, action: u32) -> Option<u64> {
         if !matches!(key, 4 | 19..=23 | 61 | 62 | 66 | 92 | 93 | 111 | 122 | 123 | 160) { return Some(PASS); }
         if action & 255 != 0 { return Some(OK); }
+        // Physical Left/Right navigate logical columns and slider values.
+        // Tab and Shift+Tab always follow model order.
+        let key = if self.top().rtl && matches!(key, 21 | 22) { 43 - key } else { key };
         self.leaving = None;
         self.cancel(h)?;
         if self.stop != 0 && !matches!(key, 4 | 111) {
@@ -528,12 +590,13 @@ impl Runtime {
         }
         if key == 4 || key == 111 { return self.back(h); }
         if matches!(key, 92 | 93 | 122 | 123) {
-            let step = self.top().view(h);
+            let step = (self.top().view(h) - self.top().header_bounds(h).1).max(h.px(48));
             self.scroll(h, match key { 92 => -step, 93 => step, 122 => i32::MIN, _ => i32::MAX });
             self.focused = 0;
             self.page.populate(h)?;
             let page = self.top();
-            let visible = |r: &&frame::Row| r.token != 0 && r.kind != 45 && r.top >= page.scroll
+            let first = page.scroll + page.header_bounds(h).1;
+            let visible = |r: &&frame::Row| r.token != 0 && r.kind != 45 && r.top >= first
                 && r.bottom <= page.scroll + page.view(h);
             let target = if key == 123 { page.rows.iter().rev().find(visible) } else { page.rows.iter().find(visible) };
             if let Some(row) = target { self.focused = row.key; }
@@ -593,7 +656,8 @@ impl Runtime {
         let page = self.top();
         let row = &page.rows[i];
         let id = row.key;
-        let delta = if row.kind == 45 { 0 } else if row.top < page.scroll { row.top - page.scroll }
+        let first = page.scroll + page.header_bounds(h).1;
+        let delta = if row.kind == 45 { 0 } else if row.top < first { row.top - first }
             else { (row.bottom - page.view(h) - page.scroll).max(0) };
         self.scroll(h, delta);
         // Key repeats can arrive before the next vsync.
@@ -604,6 +668,7 @@ impl Runtime {
     fn frame(&mut self, h: &Host) -> Option<u64> {
         if !self.active || !self.display.live() || h.width <= 0 || h.height <= 0 { return Some(OK); }
         if h.animate == 0 {
+            self.clear_preview();
             self.velocity = 0;
             self.entering = None;
             self.rebound = None;
@@ -630,8 +695,12 @@ impl Runtime {
             if distance == 0 { self.entering = None; }
         }
         if let Some(ref spring) = self.rebound {
-            self.drag = spring.sample(h.now).unwrap_or(0.0) as i32;
-            if self.drag == 0 { self.rebound = None; }
+            let dx = spring.sample(h.now).unwrap_or(0.0) as i32;
+            if dx == 0 || (dx < 0) != (self.drag < 0) {
+                self.drag = 0;
+                self.rebound = None;
+                self.clear_preview();
+            } else { self.drag = dx; }
         }
         let mut offset = self.pull;
         if let Some((sheet, travel)) = &self.leaving {
@@ -640,11 +709,12 @@ impl Runtime {
             else { offset = (sheet.view(h) - remaining).max(0); }
         }
         let overlay = self.modal.as_ref().or_else(|| self.leaving.as_ref().map(|pair| &pair.0));
-        let status = self.display.present(h, &self.page, overlay, selected, offset, self.drag)?;
+        let status = self.display.present(h, &self.page, overlay, selected, offset, self.drag, self.preview.as_ref())?;
         if status == 2 {
             self.display.close();
             self.display.open(h)?;
-            if self.display.present(h, &self.page, overlay, selected, offset, self.drag)? != 1 { return None; }
+            if let Some(next) = self.preview.as_ref() { self.display.match_panels(h, &self.page, next, 0); }
+            if self.display.present(h, &self.page, overlay, selected, offset, self.drag, self.preview.as_ref())? != 1 { return None; }
         } else if status != 1 { return None; }
         Some(if self.display.animating() || self.velocity != 0 || self.entering.is_some() || self.rebound.is_some()
             || self.leaving.is_some()
@@ -677,7 +747,10 @@ impl Runtime {
             let Some(i) = p.rows.iter().position(|r| r.key == key && r.token != 0) else { return Some(OK); };
             let row = &p.rows[i];
             let valid = if row.kind == 42 { action <= row.max } else { action == 65536 };
-            if self.pull != 0 || !valid { return Some(OK); }
+            if self.pull != 0 { return Some(OK); }
+            if action == 65540 { self.velocity = 0; return self.focus(h, i); }
+            if action == 65541 && self.focused == key { self.focused = 0; return Some(FRAME); }
+            if !valid { return Some(OK); }
             self.velocity = 0;
             self.action(h, i, action & 65535)?;
         }
@@ -715,18 +788,28 @@ impl Runtime {
             7 if self.viewport != 0 => { h.save(false, self.page.scroll)?; }
             9 if self.active && self.display.live() => return self.key(h, a, b),
             10..=12 if self.active && self.display.live() => return self.touch(h, op, a as i32, b as i32),
+            13 if self.drag != 0 && self.active && h.animate != 0 => {
+                self.pointer = -1;
+                self.pressed = 0;
+                self.rebound = Some(Travel::new(h.now, self.drag, Animation::NAVIGATION));
+                return Some(FRAME);
+            }
             13 => { self.cancel(h)?; if self.display.live() { return Some(FRAME); } }
             14 if !self.display.live() => self.display.close(),
             16 => {
                 // COMPLETED owns scratch and cancels the model preview itself.
-                if self.capture.take().is_some() { self.cancel(h)?; }
+                if self.capture.take().is_some() || self.preview_direction != 0 { self.cancel(h)?; }
                 self.apply(h, h.model(18, a, b), false)?;
                 return Some(FRAME);
             }
             15 => {
                 // Editor results may arrive after a configuration change. Never
                 // dispatch an obsolete binding against a different page.
-                if self.editor.take() == Some(a) && self.top().rows.iter().any(|r| r.kind == 49 && r.token == a) {
+                // UINT32_MAX is an explicit dismissal, distinct from saving
+                // an empty string. Release the editing lease in both cases.
+                if self.editor == Some(a) {
+                    self.editor = None;
+                    if b == u32::MAX || !self.top().rows.iter().any(|r| r.kind == 49 && r.token == a) { return Some(OK); }
                     self.apply(h, h.model(3, a, b), false)?;
                     return Some(FRAME);
                 }

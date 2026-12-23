@@ -11,6 +11,52 @@ from tempfile import TemporaryDirectory
 from build import ROOT, dev, prepare_link
 
 
+# The same boundary and byte-order checks run on the original x86 backend
+# and through each scalar AArch64 entry. No C library performs the transfers.
+BULK = '''
+#[inline(never)]
+fn bulk(n: usize) -> bool {
+    let mut src = [0u8; 132];
+    let mut dst = [0xa5u8; 132];
+    for i in 0..132 { src[i] = (i.wrapping_mul(17) % 95 + 32) as u8; }
+    unsafe {
+        core::ptr::copy_nonoverlapping(src.as_ptr().add(1), dst.as_mut_ptr().add(2), n);
+    }
+    if &src[1..1+n] != &dst[2..2+n] || dst[1] != 0xa5 || dst[n + 2] != 0xa5 { return false; }
+    for down in [true, false] {
+        let mut shifted = src;
+        let from = if down { 1 } else { 2 };
+        let to = 3 - from;
+        unsafe {
+            let start = shifted.as_mut_ptr();
+            core::ptr::copy(start.add(from), start.add(to), n);
+        }
+        for i in 0..132 {
+            let want = if i >= to && i < to+n { from + (i - to) } else { i };
+            if shifted[i] != src[want] { return false; }
+        }
+    }
+    unsafe { core::ptr::write_bytes(dst.as_mut_ptr().add(2), b'm', n); }
+    if dst[1] != 0xa5 || dst[n + 2] != 0xa5 { return false; }
+    for i in 0..n { if dst[i + 2] != b'm' { return false; } }
+    let expected = [b'm'; 132];
+    let left = core::str::from_utf8(&expected[1..1+n]).unwrap();
+    for i in 0..n {
+        // The later difference has the opposite order in the same word.
+        dst[2 + i] = b'l';
+        if i + 1 < n { dst[3 + i] = b'z'; }
+        let right = core::str::from_utf8(&dst[2..2+n]).unwrap();
+        if left <= right || right >= left { return false; }
+        dst[2 + i] = b'm';
+    }
+    true
+}
+fn transfers() -> bool {
+    for n in 0..130 { if !bulk(n) { return false; } }
+    true
+}
+'''
+
 SOURCE = '''#![dialect(Rust)]
 use core::cell::UnsafeCell;
 
@@ -29,6 +75,7 @@ unsafe impl Sync for Pointer {}
 static CLEAR: Scratch = Scratch(UnsafeCell::new([0; 512]));
 static POINTER: Pointer = Pointer(UnsafeCell::new(&CLEAR));
 unsafe extern "C" {
+    fn advance(start: *mut u8, cookie: usize, step: usize, factor: usize) -> *mut u8;
     fn mix(a: f32, b: u64, c: f64, d: i32, e: f32, f: u32, g: f64, h: i64, i: f32,
            j: f64, k: f32, l: f32, m: f64, n: f32, o: i64, p: i64) -> f64;
     fn last(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, p: *mut u8) -> u64;
@@ -129,6 +176,11 @@ fn multiple() -> u64 { 0x100010000 }
 fn set(slot: &mut u32) -> u64 { *slot = 17; 65535 }
 pub fn rattle_entry(p: *mut u8, n: u64, a: u32, b: u32) -> u64 {
     let mut slot = 0;
+    if !transfers() { return 0; }
+    let mut request = [7u8, 0];
+    let start = request.as_mut_ptr();
+    let result = unsafe { advance(start, 0x100000003, 1, 5) };
+    if result != unsafe { start.add(1) } || request[1] != 35 { return 0; }
     if set(&mut slot) != limit() || slot != 17 || large() != limit() + 1 { return 0; }
     if high() != 0x9234000000000000 || middle() != 0x432100000000 || multiple() != 0x100010000 { return 0; }
     let wide = unsafe { mix(0.5, 0x100000001, -0.25, -4, 5.5, 6, 7.25, -8, 9.5,
@@ -178,6 +230,11 @@ CALLER = b'''
 #include <stdint.h>
 typedef uint64_t Entry(uint8_t *, uint64_t, uint32_t, uint32_t);
 extern Entry rattle_entry, rattle_model, rattle_startup;
+uint8_t *advance(uint8_t *start, uintptr_t cookie, uintptr_t step, uintptr_t factor) {
+    if (cookie != 0x100000003 || step != 1 || factor != 5) return 0;
+    start[step] = start[0] * factor;
+    return start + step;
+}
 static int check(Entry *entry) {
     uint8_t b = 42;
     return entry(&b, 1, 3, 2) == 34 && entry(&b, 0, 1, 0) == 47;
@@ -192,7 +249,7 @@ __asm__(".globl write; write: mov w8, #64; svc #0; ret");
 
 def exercise(work, linker, qemu):
     source = work / 'fixture.rt'
-    source.write_text(SOURCE)
+    source.write_text(SOURCE + BULK)
     graph = [(dev.Target('', 'android_entry'), '/standalone.rt', [dev.CORE])]
     command, bodies = prepare_link(ROOT, graph, 'aarch64-obj', work, source_file=source)
     if linker:
@@ -236,7 +293,67 @@ def exercise(work, linker, qemu):
                        cwd=work, check=True)
         subprocess.run([*dev.SANDBOX, '--ro-bind', work / 'probe', '/probe', '--ro-bind', qemu, '/qemu',
                         '/qemu', '-cpu', 'cortex-a53', '/probe'], timeout=10, check=True)
-    print('AArch64 ET_REL: identical PIC images, GOT/RELRO/BSS, C ABI, spills, tail calls and overlapping records')
+    source.write_text('#![dialect(Rust)]\n' + BULK + 'fn main() -> u8 { if transfers() { 0 } else { 1 } }\n')
+    native = work / 'reference'
+    subprocess.run([dev.SDK / 'bin/rattle', 'build', '--unproved', '--crate-name', 'reference', '--output', native,
+                    '--library-crates', dev.LIBS, f'core={dev.SDK}/lib/core.rti', f'reference={source},core'], check=True)
+    subprocess.run([*dev.SANDBOX, '--ro-bind', native, '/reference', '/reference'], check=True, timeout=10)
+    print('AArch64 ET_REL: identical PIC, C ABI, spills, overlapping records, bulk tails and string order vs x86-64')
+
+
+def diagnostics(work, linker, qemu):
+    (work / 'main.rt').write_text('''#![dialect(Rust)]
+mod faults;
+pub fn rattle_entry(_p: *mut u8, n: u64, _a: u32, _b: u32) -> u64 {
+    if n == 0 { faults::quotient(n) }
+    else if n == 1 { core::panicking::abort_at("without a location", &[]) }
+    else { faults::descend(n) }
+}
+''')
+    (work / 'faults.rt').write_text('''pub fn quotient(n: u64) -> u64 {
+    29 / n
+}
+#[inline(never)]
+pub fn descend(n: u64) -> u64 {
+    if n == 0 { 0 } else { descend(n - 1).wrapping_add(1) }
+}
+''')
+    graph = [(dev.Target('', 'app'), '/app/main.rt', [dev.CORE])]
+    command, bodies = prepare_link(ROOT, graph, 'aarch64-obj', work, source_file=work)
+    if linker:
+        command[command.index('/link') - 1] = linker
+    target = command.index('aarch64-obj')
+    for mode in ('aarch64-obj', 'aarch64-obj-opt', 'aarch64-model'):
+        command[target] = mode
+        subprocess.run(command + bodies, check=True)
+        entry = 'rattle_model' if mode.endswith('model') else 'rattle_entry'
+        for n in (0, 1, 4000):
+            caller = f'''.globl _start, write
+_start:
+    mov x1, #{n}
+    bl {entry}
+    mov x8, #93
+    svc #0
+write:
+    mov x8, #64
+    svc #0
+    ret
+'''
+            subprocess.run(['clang', '--target=aarch64-linux-gnu', '-x', 'assembler', '-c', '-', '-o', 'start.o'],
+                           input=caller.encode(), cwd=work, check=True)
+            subprocess.run(['ld.lld', '-static', 'start.o', 'program', '-o', 'trap'], cwd=work, check=True)
+            result = subprocess.run([*dev.SANDBOX, '--ro-bind', work / 'trap', '/trap', '--ro-bind', qemu, '/qemu',
+                                     '/qemu', '-cpu', 'cortex-a53', '/trap'], capture_output=True, timeout=5)
+            assert result.returncode == 133, (mode, n, result)
+            message = result.stderr
+            if n == 0:
+                assert message.startswith(b'panicked at /app/faults.rt:2:'), message
+                assert b'attempt to divide by zero' in message, message
+            elif n == 1:
+                assert message.startswith(b'panicked: without a location\n'), message
+            else:
+                assert message.startswith(b'Rattle: stack limit exceeded (64 KiB)\n'), message
+    print('AArch64 traps: tracked module and line, unlocated abort and stack guard')
 
 
 if __name__ == '__main__':
@@ -248,3 +365,5 @@ if __name__ == '__main__':
         parser.error('install qemu-aarch64-static')
     with TemporaryDirectory() as folder:
         exercise(Path(folder), args.linker, qemu)
+    with TemporaryDirectory() as folder:
+        diagnostics(Path(folder), args.linker, qemu)

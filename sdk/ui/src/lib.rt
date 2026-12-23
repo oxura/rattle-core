@@ -48,6 +48,10 @@ pub trait Application: Drop {
     fn init() -> Self;
     fn update(&mut self, event: Event<Self::Message>) -> Reply;
     fn view(&self, ui: &mut Screen<Self::Message>);
+    /// Optional read-only destination for a carousel or Back drag. Emit a
+    /// complete ordinary scene page (no modal or virtual tail), or nothing.
+    /// Its controls are inert. Only release can deliver the actual Press.
+    fn preview(&self, _message: Self::Message, _ui: &mut Screen<Self::Message>) {}
     /// A separately invalidated section after the stable part of this screen.
     fn body(&self, _ui: &mut Screen<Self::Message>) {}
 

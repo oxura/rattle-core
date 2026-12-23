@@ -78,6 +78,8 @@ jobs:
           python3 -ISB ports/windows/link.py
           ./rattle doctor --install-android
           python3 -B ports/android/tests/animation.py
+          python3 -B ports/android/tests/render.py
+          ./ports/android/apk.py --native --probe ports/android/tests/forma.c examples/forma/main.rt
           ./ports/android/apk.py --native --probe ports/android/tests/pulse.c examples/pulse.rt
           ./ports/android/apk.py --native --probe ports/android/tests/depot.c examples/depot.rt
           python3 -B ports/arm64/test_incremental.py
@@ -121,6 +123,7 @@ jobs:
           python3 lsp/tests/verification.py ./lsp/dev.py
           python3 lsp/tests/edit.py ./lsp/dev.py
           python3 examples/warehouse/demo.py --verify
+          python3 examples/forma/verify.py
 
   windows:
     runs-on: windows-2025

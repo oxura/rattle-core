@@ -27,8 +27,8 @@ const VECTOR: u32 = 1 << 31; // low word is raster height, not a text style
 const HEADER: usize = 7;
 const BATCH: usize = 512;
 
-// Shapes never sample the bound texture. A batch only needs to split
-// when two instances really sample different textures.
+// The mask atlas stays bound independently of the current photo. Only
+// switching between two different photos requires a batch boundary.
 enum Sample { Shape, Paint(u32), Shadow(u32, u32), Mask(u32, u32), Photo(u32) }
 
 // Slot zero holds an overscanned page; slots 1..8 hold explicit groups.
@@ -40,13 +40,15 @@ struct Retained {
 
 pub struct Display {
     renderer: scene_gpu::Renderer,
-    commands: Vec<u32>, start: usize, source: Option<u32>, basis: [u32; 11], need_basis: bool,
+    commands: Vec<u32>, start: usize, photo: u32, basis: [u32; 11], need_basis: bool,
+    uploaded: bool,
     viewport: [u32; 5], shift: f32,
     masks: Vec<Mask>, keys: Vec<u8>, heads: [u16; HEADS],
     generation: u32, skyline: [u16; 64], width: i32, height: i32,
     transition: Option<(Transition, Travel)>, retained: [Option<Retained>; 9],
     turn: Option<(Page, Travel, i32)>,
-    shared: Vec<(u32, Option<Transform>)>,
+    shared: Vec<(u32, Option<(Transform, usize)>)>,
+    departed: Option<Page>,
     images: *mut u8, pending: bool,
     background: Option<(u64, i32, i32, i32)>,
 }
@@ -54,12 +56,12 @@ pub struct Display {
 impl Display {
     pub fn new() -> Self {
         Self { renderer: scene_gpu::Renderer::new(),
-            commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, source: None,
+            commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, photo: 0, uploaded: false,
             basis: [0; 11], need_basis: true,
             viewport: [0; 5], shift: 0.0,
             masks: Vec::new(), keys: Vec::new(), heads: [0; HEADS],
             generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, retained: [None; 9],
-            shared: Vec::new(), turn: None,
+            shared: Vec::new(), turn: None, departed: None,
             images: core::ptr::null_mut(), pending: false, background: None }
     }
     pub fn live(&self) -> bool { self.renderer.live() }
@@ -152,11 +154,9 @@ impl Display {
     }
     fn seal(&mut self) {
         if self.start != 0 {
-            if let Some(texture) = self.source {
-                if texture != 0 {
-                    self.commands[self.start - 3] = 12;
-                    self.commands[self.start - 2] = texture;
-                }
+            if self.photo != 0 {
+                self.commands[self.start - 3] = 12;
+                self.commands[self.start - 2] = self.photo;
             }
             let size = (self.commands.len() - self.start) * 4;
             let records = self.commands[self.start..].as_mut_ptr() as *mut u8;
@@ -167,9 +167,14 @@ impl Display {
             self.need_basis = true;
         }
     }
-    fn flush(&mut self) -> Option<()> {
+    fn flush(&mut self) -> Option<()> { self.submit(false) }
+
+    fn submit(&mut self, last: bool) -> Option<()> {
         self.seal();
-        if !self.renderer.submit(self.commands.as_mut_slice()) { return None; }
+        // A recycled mask or photo slot can change pixels without changing
+        // any geometry. Never compare across uploads or a split pass.
+        if !self.renderer.submit(self.commands.as_mut_slice(), last, self.uploaded) { return None; }
+        self.uploaded = false;
         self.commands.truncate(HEADER);
         Some(())
     }
@@ -235,6 +240,7 @@ impl Display {
         };
         let texture = self.renderer.texture(self.commands[0]);
         if unsafe { rattle_upload(h, texture, x, y) } == 0 { return None; }
+        self.uploaded = true;
         let xy = (x + 1) as u32 | (((y + 1) as u32) << 16);
         let index = self.masks.len();
         let offset = self.keys.len();
@@ -299,35 +305,38 @@ impl Display {
 
     fn label(&mut self, h: &Host, text: &[u8], font: u32, align: u32, color: u32,
              rect: [f32; 4], scale: f32) -> Option<()> {
+        let mirrored = align & 4 != 0;
+        let align = align & 3;
         if font >= 512 || !self.number(h, text, font, align, color, rect, scale)? {
             let i = self.mask(h, text, font, (scale * rect[2] + 0.5) as i32)?;
             let mask = &self.masks[i];
             // StaticLayout positions wrapped lines itself. A cropped single
             // line still needs logical start/end resolved in its paragraph.
-            let edge = if mask.advance >> 31 != 0 { 2 - align } else { align };
+            let edge = if !mirrored && mask.advance >> 31 != 0 { 2 - align } else { align };
             self.draw(6 + edge, rect, color, color, 0.0, 0.0, Sample::Mask(mask.xy, mask.size))?;
         }
         Some(())
     }
     fn draw(&mut self, kind: u32, rect: [f32; 4], color: u32, end: u32, radius: f32, shadow: f32,
             sample: Sample) -> Option<()> {
-        let (source, xy, size) = match sample {
-            Sample::Shape => (None, 0, 0),
-            Sample::Paint(mode) => (None, mode, 0),
-            Sample::Shadow(xy, spread) => (None, xy, spread),
-            Sample::Mask(xy, size) => (Some(0), xy, size),
-            Sample::Photo(texture) => (Some(texture), 0, 0),
+        if (color | end) >> 24 == 0 { return Some(()); }
+        let (photo, xy, size) = match sample {
+            Sample::Shape => (0, 0, 0),
+            Sample::Paint(mode) => (0, mode, 0),
+            Sample::Shadow(xy, spread) => (0, xy, spread),
+            Sample::Mask(xy, size) => (0, xy, size),
+            Sample::Photo(texture) => (texture, 0, 0),
         };
         if self.start != 0 {
             let extra = if self.need_basis && kind != 0 { 22 } else { 11 };
             if self.commands.len() - self.start + extra > BATCH * 11 { self.flush()?; }
-            else if source.is_some() && self.source.is_some() && self.source != source { self.seal(); }
+            else if photo != 0 && self.photo != 0 && self.photo != photo { self.seal(); }
         }
         if self.start == 0 {
             self.command(9, 0, &[]);
             self.start = self.commands.len();
-            self.source = source;
-        } else if self.source.is_none() { self.source = source; }
+            self.photo = photo;
+        } else if photo != 0 { self.photo = photo; }
         if self.need_basis && kind != 0 {
             self.commands.extend_from_slice(&self.basis);
             self.need_basis = false;
@@ -412,7 +421,7 @@ impl Display {
         Some(sx)
     }
     fn item(&mut self, h: &Host, page: &Page, r: &Row, y: i32, selected: bool, slack: i32) -> Option<()> {
-        if r.shared && self.origin(r.key).is_some() { return Some(()); }
+        if r.shared && self.origin(r.shared_key()).is_some() { return Some(()); }
         let scale = if page.transformed(r) {
             // Test the transformed bounds, not the stationary layout slot.
             // An offscreen panel may still be moving into the viewport.
@@ -421,10 +430,31 @@ impl Display {
             let Some(scale) = self.motion_row(h, r, y, m, slack) else { return Some(()); };
             scale
         } else {
-            self.row(h, y, r.column, r.columns, r.width, r.height)
+            self.row(h, y, page.column(r), r.columns, r.width, r.height)
         };
         self.paint(h, page, r, selected, scale)
     }
+    fn image(&mut self, h: &Host, asset: &[u8], hint: bool) -> Option<u64> {
+        if self.images.is_null() {
+            self.images = unsafe { rattle_images(h) };
+            if self.images.is_null() { return None; }
+        }
+        let len = asset.len() as u32 | if hint { 1 << 31 } else { 0 };
+        Some(unsafe { rattle_photo(self.images, self.renderer.texture(self.commands[0]), asset.as_ptr(), len) })
+    }
+
+    // The worker can decode the next rows without pinning a visible texture,
+    // uploading anything, or scheduling a frame for an invisible result.
+    fn preload(&mut self, h: &Host, page: &Page, r: &Row, view: i32) {
+        if !r.image || r.bottom <= page.scroll - view/3 || r.top >= page.scroll + view + view/3 { return; }
+        let mut data = page.parts(r);
+        while let Some((op, _, _, p)) = record(&mut data) {
+            if op == 50 && p.len() >= 8 && let Some(asset) = p.get(8..8 + word(&p[4..]) as usize) {
+                let _ = self.image(h, asset, true);
+            }
+        }
+    }
+
     fn paint(&mut self, h: &Host, page: &Page, r: &Row, selected: bool, scale: f32) -> Option<()> {
         let mut data = page.parts(r);
         if matches!(r.kind, 42 | 49 | 69) { record(&mut data)?; record(&mut data)?; }
@@ -434,6 +464,7 @@ impl Display {
             let rect = [(xy & 65535) as f32, (xy >> 16) as f32, (size & 65535) as f32, (size >> 16) as f32];
             if op == 55 {
                 if p.len() < 21 || p[8] > 3 { return None; }
+                if (word(p) | word(&p[4..])) >> 24 == 0 { continue; }
                 // Cache at layout size: moving, resizing or recoloring a
                 // retained vector needs no new path raster during a tween.
                 let width = (rect[2] * scale + 0.5) as i32;
@@ -449,22 +480,19 @@ impl Display {
                 if amount > 0 {
                     let mut fill = rect;
                     fill[2] *= amount as f32 / 10000.0;
+                    if page.rtl { fill[0] += rect[2] - fill[2]; }
                     self.draw(4, fill, color, color, 0.0, 0.0, Sample::Shape)?;
                 }
             } else if op == 50 {
                 let radius = word(p.get(..4)?) as f32;
                 let end = 8 + word(p.get(4..8)?) as usize;
                 let asset = p.get(8..end)?;
-                if self.images.is_null() {
-                    self.images = unsafe { rattle_images(h) };
-                    if self.images.is_null() { return None; }
-                }
-                let texture = unsafe { rattle_photo(self.images, self.renderer.texture(self.commands[0]),
-                    asset.as_ptr(), asset.len() as u32) };
+                let texture = self.image(h, asset, false)?;
                 if texture == 0 || texture == u64::MAX {
                     self.pending |= texture == 0;
                     self.label(h, &p[end..], 2, 1, h.muted(), rect, scale)?;
                 } else {
+                    self.uploaded |= texture >> 32 != 0;
                     self.draw(2, rect, 0xffffffff, 0xffffffff, radius, -1.0, Sample::Photo(texture as u32))?;
                 }
             } else if op == 59 {
@@ -498,6 +526,7 @@ impl Display {
                 inverse = (36..=38).contains(&op);
                 let (style, align, color, text) = if op == 39 {
                     if p.len() < 8 { return None; }
+                    if word(p) >> 24 == 0 { continue; }
                     let spec = word(&p[4..]);
                     if spec & 65536 != 0 {
                         let index = self.mask(h, &[], 256 + (spec & 255), h.px(26))?;
@@ -508,7 +537,9 @@ impl Display {
                     // Alignment is baked into wrapped masks, not single-line runs.
                     let align = (spec >> 8) & 3;
                     let lines = (spec >> 17) & 7;
-                    let layout = if lines == 0 { 0 } else { (lines | (align << 3)) << 16 };
+                    let layout = if lines == 0 { 0 } else {
+                        (lines | (align << 3)) << 16 | (page.rtl as u32) << 15
+                    };
                     // All metrics participate in mask identity. Leave bit 31 for vectors.
                     (spec & 255 | layout | (spec & 0x3ff00000) << 1, align, word(p), &p[8..])
                 } else {
@@ -521,6 +552,9 @@ impl Display {
                 // Keep custom type separate from digit fragments (128) and icons (256).
                 let font = if style >= 9 { 512 + style - 9 } else if style >= 7 { style - 3 }
                     else if style >= 4 { style - 4 } else { style };
+                // The SDK has already mirrored explicit alignment. Do not
+                // apply the paragraph-direction adjustment a second time.
+                let align = if !page.rtl { align } else if op == 39 { align | 4 } else { (2 - align) | 4 };
                 self.label(h, text, font, align, color, rect, scale)?;
             }
         }
@@ -563,9 +597,10 @@ impl Display {
             let pending = self.pending;
             self.pending = false;
             for row in rows {
+                if row.header { continue; }
                 if row.bottom > p.scroll && row.top < p.scroll + h.height || p.transformed(row) {
                     self.item(h, p, row, row.top - p.scroll, selected == row.key, 0)?;
-                }
+                } else { self.preload(h, p, row, h.height); }
             }
             if cache && !self.pending && base > HEADER { self.retain(h, base, group.slot, group.revision, p.scroll, 0); }
             self.pending |= pending;
@@ -608,8 +643,12 @@ impl Display {
             let handle = if p.layer == 46 { p.padding as u32 } else { 0 };
             self.command(7, h.width as u32, &[h.height as u32 + h.bottom, origin as u32, view as u32, handle, h.left]);
         } else { self.solid([0.0, 0.0, w, height], p.color, 0.0)?; }
-        if !p.groups.is_empty() { return self.grouped(h, p, selected); }
+        if !p.groups.is_empty() {
+            self.grouped(h, p, selected)?;
+            return self.header(h, p);
+        }
         for row in &p.rows {
+            if row.header { continue; }
             let top = if row.kind == 45 {
                 if row.column == 0 {
                     self.solid([0.0, view as f32, w, p.bar as f32], p.color, 0.0)?;
@@ -617,7 +656,10 @@ impl Display {
                 }
                 view
             } else {
-                if (row.bottom <= p.scroll - slack || row.top >= p.scroll + view + slack) && !p.transformed(row) { continue; }
+                if (row.bottom <= p.scroll - slack || row.top >= p.scroll + view + slack) && !p.transformed(row) {
+                    if row.image { self.preload(h, p, row, view); }
+                    continue;
+                }
                 origin + row.top - p.scroll
             };
             self.item(h, p, row, top, !overlay && selected == row.key, slack)?;
@@ -629,8 +671,9 @@ impl Display {
             let y = p.list_top + (p.first as i32 + i as i32)*p.step - p.scroll;
             if y >= view + slack || y + p.step <= -slack || text.is_empty() { continue; }
             let scale = self.row(h, y, 0, 1, 1, 1);
-            self.label(h, text, 1, 0, h.ink(), [0.0, 0.0, 1.0, p.step as f32/h.dp()], scale)?;
+            self.label(h, text, 1, if p.rtl { 6 } else { 0 }, h.ink(), [0.0, 0.0, 1.0, p.step as f32/h.dp()], scale)?;
         }
+        self.header(h, p)?;
         // A flush (atlas recycle or capacity) leaves a new batch at HEADER,
         // never at the original position following the page setup command.
         // Only the final sample may be retained, never an intermediate pose.
@@ -641,46 +684,77 @@ impl Display {
     }
     fn highlight(&mut self, h: &Host, p: &Page, selected: u32) -> Option<()> {
         if let Some(row) = p.rows.iter().find(|r| r.key == selected) {
-            self.row(h, row.top - p.scroll, row.column, row.columns, row.width, row.height);
+            self.row(h, row.top - p.scroll, p.column(row), row.columns, row.width, row.height);
             let rect = [0.0, 0.0, row.width as f32, row.height as f32];
             self.draw(scene_gpu::geometry::PANEL, rect, h.accent(), h.accent(), 16.0, 2.0, Sample::Paint(1))?;
         }
         Some(())
     }
-    fn origin(&self, key: u32) -> Option<Transform> {
+    fn header(&mut self, h: &Host, page: &Page) -> Option<()> {
+        let Some(row) = page.rows.first() else { return Some(()); };
+        if !row.header { return Some(()); }
+        let (top, bottom) = page.header_bounds(h);
+        if bottom <= 0 { return Some(()); }
+        let pose = Transform { x: 0.0, y: 0.0, width: row.width as f32, height: (bottom - top) as f32 / h.dp(),
+            scale: 1.0, opacity: 255.0 };
+        if let Some(scale) = self.motion_row(h, row, top, pose, 0) {
+            self.paint(h, page, row, false, scale)?;
+        }
+        Some(())
+    }
+
+    fn origin(&self, key: u32) -> Option<(Transform, usize)> {
         let i = self.shared.binary_search_by_key(&key, |p| p.0).ok()?;
         self.shared[i].1
     }
 
-    // Exclude only pairs from both page captures. Keep the old pose, not
-    // the old command tree or its references to the model's scratch memory.
-    fn match_panels(&mut self, h: &Host, previous: &Page, next: &Page, drag: i32) {
+    // Exclude only matched pairs from the two pages. Index into the
+    // immutable source page; nothing refers back to the model scratch area.
+    pub fn match_panels(&mut self, h: &Host, previous: &Page, next: &Page, drag: i32) {
+        self.shared.clear();
         for row in &next.rows {
-            if row.shared { self.shared.push((row.key, None)); }
+            if row.shared { self.shared.push((row.shared_key(), None)); }
         }
         if self.shared.is_empty() { return; }
         self.shared.sort_unstable_by_key(|p| p.0);
-        for row in &previous.rows {
+        for (source, row) in previous.rows.iter().enumerate() {
             if !row.shared { continue; }
-            if let Ok(i) = self.shared.binary_search_by_key(&row.key, |p| p.0) {
+            if let Ok(i) = self.shared.binary_search_by_key(&row.shared_key(), |p| p.0) {
                 let (mut from, _) = previous.motion(row, h);
                 from.x += drag as f32 / h.dp();
                 from.y += (row.top - previous.scroll) as f32 / h.dp();
-                self.shared[i].1 = Some(from);
+                self.shared[i].1 = Some((from, source));
             }
         }
         self.shared.retain(|p| p.1.is_some());
     }
 
-    fn overlay(&mut self, h: &Host, page: &Page, left: f32) -> Option<()> {
+    pub fn keep_source(&mut self, previous: Page, next: &Page) {
+        if !self.shared.is_empty() && next.rows.iter().any(|row| row.link != 0) {
+            self.departed = Some(previous);
+        }
+    }
+
+    fn overlay(&mut self, h: &Host, page: &Page, source: Option<&Page>, left: f32) -> Option<()> {
         self.scene(h, 0.0);
         for row in &page.rows {
             if !row.shared { continue; }
-            let Some(from) = self.origin(row.key) else { continue; };
+            let Some((from, index)) = self.origin(row.shared_key()) else { continue; };
             let (mut to, running) = page.motion(row, h);
             self.pending |= running;
             to.y += (row.top - page.scroll) as f32 / h.dp();
-            if let Some(scale) = self.motion_row(h, row, 0, to.mix(from, left), 0) {
+            let mut pose = to.mix(from, left);
+            if row.link != 0 && let Some(old) = source {
+                let t = if left > 1.0 { 1.0 } else if left < 0.0 { 0.0 } else { left };
+                pose.y += row.arc as f32 * 4.0 * t * (1.0 - t);
+                let outgoing = Transform { opacity: pose.opacity * t, ..pose };
+                let origin = &old.rows[index];
+                if let Some(scale) = self.motion_row(h, origin, 0, outgoing, 0) {
+                    self.paint(h, old, origin, false, scale)?;
+                }
+                pose.opacity *= 1.0 - t;
+            }
+            if let Some(scale) = self.motion_row(h, row, 0, pose, 0) {
                 self.paint(h, page, row, false, scale)?;
             }
         }
@@ -690,10 +764,10 @@ impl Display {
     pub fn capture(&mut self, h: &Host, previous: &Page, next: Option<&Page>, drag: i32,
                    entry: Option<(Transition, Animation)>) -> Option<()> {
         let (style, animation) = entry.unwrap_or((
-            if previous.back.is_some() { Transition::SlideRight } else { Transition::SlideLeft },
+            if previous.back.is_some() != previous.rtl { Transition::SlideRight } else { Transition::SlideLeft },
             Animation::NAVIGATION));
         let from = match style {
-            Transition::SlideLeft => h.width,
+            Transition::SlideLeft => drag + h.width,
             Transition::SlideRight => drag - h.width,
             Transition::WipeUp => h.height,
             Transition::FadeThrough => 510,
@@ -712,16 +786,18 @@ impl Display {
     }
     // Keep the two pages at native resolution. The outgoing edge stays
     // attached to the incoming edge from the release position to rest.
-    pub fn turn(&mut self, h: &Host, previous: Page, direction: i32, drag: i32) {
+    pub fn turn(&mut self, h: &Host, previous: Page, next: &Page, direction: i32, drag: i32) {
         let span = direction * h.width;
         let remaining = span + drag;
         if remaining != 0 {
+            self.match_panels(h, &previous, next, 0);
             self.turn = Some((previous, Travel::new(h.now, remaining, Animation::NAVIGATION), span));
         }
     }
-    pub fn present(&mut self, h: &Host, page: &Page, modal: Option<&Page>, selected: u32, pull: i32, drag: i32) -> Option<u64> {
+    pub fn present(&mut self, h: &Host, page: &Page, modal: Option<&Page>, selected: u32, pull: i32,
+                   drag: i32, preview: Option<&Page>) -> Option<u64> {
         self.pending = false;
-        if modal.is_some() || h.animate == 0 || drag != 0 { self.interrupt(); }
+        if modal.is_some() || h.animate == 0 || drag != 0 && preview.is_none() { self.interrupt(); }
         // Modal frames only change the scrim and sheet. Keep a sharp, full
         // resolution background in the otherwise idle transition target.
         // Never freeze an animation or a not-yet-decoded photograph.
@@ -770,11 +846,21 @@ impl Display {
             self.command(3, 0, &[0, 2]);
             incoming = false;
         } else if self.transition.is_none() { self.command(6, 1, &[]); }
-        if let Some((previous, travel, span)) = self.turn.take()
-            && span.abs() == h.width && let Some(left) = travel.sample(h.now) {
-            shift = left;
-            self.page(h, &previous, 0, shift - span as f32, 0)?;
-            self.turn = Some((previous, travel, span));
+        let mut turn = self.turn.take();
+        if let Some((previous, travel, span)) = &turn {
+            if span.abs() == h.width && let Some(distance) = travel.sample(h.now) {
+                shift = distance;
+                left = distance / *span as f32;
+                self.page(h, previous, 0, shift - *span as f32, 0)?;
+            } else {
+                turn = None;
+                self.shared.clear();
+            }
+        }
+        if let Some(next) = preview {
+            let span = if drag < 0 { h.width } else { -h.width };
+            left = (span + drag) as f32 / span as f32;
+            self.page(h, next, 0, (span + drag) as f32, 0)?;
         }
         if incoming { self.page(h, page, if modal.is_some() { 0 } else { selected }, shift, 0)?; }
         else { self.scene(h, 0.0); }
@@ -782,12 +868,26 @@ impl Display {
         if fade != 0 {
             self.solid([0.0, 0.0, h.width as f32, h.height as f32], (page.color & 0xffffff) | (fade << 24), 0.0)?;
         }
-        if !self.shared.is_empty() { self.overlay(h, page, left)?; }
+        if !self.shared.is_empty() {
+            if let Some(next) = preview { self.overlay(h, next, Some(page), left)?; }
+            else {
+                let old = self.departed.take();
+                let source = turn.as_ref().map(|t| &t.0).or(old.as_ref());
+                self.overlay(h, page, source, left)?;
+                self.departed = old;
+            }
+        }
+        self.turn = turn;
         if let Some(top) = modal { self.page(h, top, selected, 0.0, pull)?; }
-        self.flush()?;
+        self.submit(true)?;
         if !self.images.is_null() { unsafe { rattle_images_presented(self.images); } }
         Some(self.renderer.present())
     }
-    pub fn interrupt(&mut self) { self.transition = None; self.turn = None; self.shared.clear(); }
+    pub fn interrupt(&mut self) {
+        self.transition = None;
+        self.turn = None;
+        self.departed = None;
+        self.shared.clear();
+    }
     pub fn animating(&self) -> bool { self.transition.is_some() || self.turn.is_some() || self.pending }
 }

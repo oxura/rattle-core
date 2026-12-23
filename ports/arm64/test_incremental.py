@@ -162,6 +162,27 @@ unsafe extern "C" { fn convert(n: u64) -> u64; }
         layout, hits, _ = edit(body, declarations, startup=True, reindex=True)
         assert not hits and layout != redirected
         assert edit('n', reindex=True)[0] == original
+
+        # Changes confined to a callee must invalidate any use of its old
+        # comparison in an otherwise unchanged wrapper. Moving a checked
+        # operation to a later line also changes its embedded panic report.
+        helper = 'fn smaller(n: u64, x: u64) -> bool { n < x }'
+        call = 'if smaller(n, 7) { n / (n & 3) } else { 17 }'
+        one = edit(call, helper, reindex=True)[0]
+        two = edit(call, helper.replace('n < x', 'n >= x'))[0]
+        assert one != two
+        effect = helper.replace('n < x', 'n / x < 2')
+        assert edit(call, effect)[0] != two
+        relocated = edit('\n' + call, effect)[0]
+        assert relocated != edit(call, effect)[0]
+
+        # A translator request is the disk hand-off. Its bodies must
+        # track the latest edit even after multiple direct object links.
+        assert not (work / 'app.rtb').exists()
+        request(b'I')
+        subprocess.run([*box, '/link', 'aarch64-model', 'android_entry', 'translated', core + '.rtb',
+                        'app.rtb', 'android_entry.rtb'], check=True)
+        assert (work / 'translated').read_bytes() == (work / 'clean').read_bytes()
     print('aarch64-model/startup: cached wrappers, edited data, imports and layouts match clean links')
 
 

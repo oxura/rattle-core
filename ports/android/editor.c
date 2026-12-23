@@ -11,9 +11,9 @@
 // Reuse the input buffer for the reply once Android has made its Strings.
 struct draft {
     uint32_t token, title_n, value_n, limit;
-    int x, y, width, height, padding, action_width, font;
-    int tap_x, tap_y, start, end;
-    bool search, multiline, numeric, dark;
+    int x, y, width, height, padding, action_width, action_height, font;
+    int tap_x, tap_y, start, end, input;
+    bool search, multiline, dark, rtl;
     uint8_t bytes[];
 };
 
@@ -50,20 +50,37 @@ bool rattle_edit(struct host *h, uint32_t token, const uint8_t *title, uint32_t 
                  const uint8_t *value, uint32_t value_n, uint32_t limit, uint32_t mode,
                  const int32_t *bounds) {
     struct editor *ed = &h->editor;
-    if (mode > 3 || limit > MAX_BYTES || value_n > limit || title_n > INT32_MAX || ed->draft ||
+    if (limit > MAX_BYTES || value_n > limit || title_n > INT32_MAX || ed->draft ||
         bounds[2] <= 0 || bounds[3] <= 0) return false;
+    // Raw hints do not install a KeyListener that could silently rewrite
+    // an invalid paste into a different, valid value.
+    int input = 0;
+    switch (mode) {
+        case 0: case 1: case 2: break;
+        case 3: input = 2; break;      // number
+        case 8: input = 0x21; break;   // email
+        case 9: input = 0x11; break;   // URI
+        case 10: input = 3; break;     // phone
+        case 11: input = 0x2002; break; // decimal
+        default: return false;
+    }
     size_t size = (size_t)title_n + value_n;
     struct draft *d = malloc(sizeof *d + (size > limit ? size : limit));
     if (!d) return false;
     int button = (64 * h->dpi * h->font + 8000) / 16000;
+    int target = (48 * h->dpi + 80) / 160;
+    if (button < target) button = target;
+    // Preserve the entire editing measure for paragraphs and compact
+    // fields. Only share a row when the editor keeps at least half of it.
+    bool stacked = mode == 2 || bounds[2] < 4 * button;
     *d = (struct draft){
         .token = token, .title_n = title_n, .value_n = value_n, .limit = limit,
         .x = bounds[0], .y = bounds[1] < 0 ? 0 : bounds[1],
         .width = bounds[2], .height = bounds[3], .padding = (8 * h->dpi + 80) / 160,
-        .action_width = button < bounds[2] / 4 ? button : bounds[2] / 4,
+        .action_width = button, .action_height = stacked ? target : 0,
         .font = (14 * h->font + 50) / 100, .search = mode == 1, .multiline = mode == 2,
         .tap_x = bounds[4], .tap_y = bounds[5], .start = bounds[6], .end = bounds[7],
-        .numeric = mode == 3, .dark = h->dark
+        .input = input, .dark = h->dark, .rtl = bounds[8] != 0
     };
     if (title_n) memcpy(d->bytes, title, title_n);
     if (value_n) memcpy(d->bytes + title_n, value, value_n);
@@ -119,12 +136,11 @@ static void finish(struct host *h, bool submit) {
     (*e)->DeleteGlobalRef(e, ed->actions);
     (*e)->DeleteGlobalRef(e, ed->field);
     ed->panel = ed->actions = ed->field = NULL;
-    if (submit) {
-        ed->submitted = true;
-        ALooper_wake(h->app->looper);
-    } else {
-        free(atomic_exchange(&ed->draft, NULL));
-    }
+    // Dismissal must also release the native editor token, otherwise
+    // accessibility and hot reloading stay blocked until another render.
+    if (!submit) ed->draft->value_n = UINT32_MAX;
+    ed->submitted = true;
+    ALooper_wake(h->app->looper);
 }
 
 static void show(struct host *h, JNIEnv *e) {
@@ -135,18 +151,27 @@ static void show(struct host *h, JNIEnv *e) {
     jclass edit = CLASS("android/widget/EditText"), button = CLASS("android/widget/RadioButton");
     jclass params = CLASS("android/widget/RadioGroup$LayoutParams"), panel = CLASS("android/app/Dialog");
     jclass window = CLASS("android/view/Window"), attributes = CLASS("android/view/WindowManager$LayoutParams");
-    jobject host, row, field, layout, proxy;
+    jobject host, row, field, layout, proxy, content;
     CHECK(row = (*e)->NewObject(e, group, METHOD(group, "<init>", "(Landroid/content/Context;)V"), activity));
     CHECK(VOID(row, METHOD(group, "setOrientation", "(I)V"), 0));
     CHECK(VOID(row, METHOD(group, "setBaselineAligned", "(Z)V"), JNI_FALSE));
-    CHECK(VOID(row, METHOD(view, "setBackgroundColor", "(I)V"), d->dark ? 0xff101c20 : 0xfffafcfb));
+    content = row;
+    if (d->action_height) {
+        jclass column = CLASS("android/widget/LinearLayout");
+        CHECK(content = (*e)->NewObject(e, column, METHOD(column, "<init>", "(Landroid/content/Context;)V"), activity));
+        CHECK(VOID(content, METHOD(column, "setOrientation", "(I)V"), 1));
+    }
+    CHECK(VOID(content, METHOD(view, "setLayoutDirection", "(I)V"), d->rtl ? 1 : 0));
+    CHECK(VOID(content, METHOD(view, "setBackgroundColor", "(I)V"), d->dark ? 0xff101c20 : 0xfffafcfb));
     // An autofill service must not be able to select a submit action.
-    CHECK(VOID(row, METHOD(view, "setImportantForAutofill", "(I)V"), 8));
+    CHECK(VOID(content, METHOD(view, "setImportantForAutofill", "(I)V"), 8));
     CHECK(field = (*e)->NewObject(e, edit, METHOD(edit, "<init>", "(Landroid/content/Context;)V"), activity));
     jstring title, value;
     CHECK(title = decode(e, d->bytes, d->title_n));
     CHECK(value = decode(e, d->bytes + d->title_n, d->value_n));
     CHECK(VOID(field, METHOD(edit, "setHint", "(Ljava/lang/CharSequence;)V"), title));
+    CHECK(VOID(field, METHOD(edit, "setTextColor", "(I)V"), d->dark ? 0xffeff9f6 : 0xff132e38));
+    CHECK(VOID(field, METHOD(edit, "setHintTextColor", "(I)V"), d->dark ? 0xffbed2d5 : 0xff4c6270));
     // Some releases install a 5000 UTF-16-unit filter here. Never clip a
     // paste or composition: validate the complete byte string at submit.
     if (d->multiline) {
@@ -157,9 +182,7 @@ static void show(struct host *h, JNIEnv *e) {
         CHECK(VOID(field, METHOD(view, "setVerticalScrollBarEnabled", "(Z)V"), JNI_TRUE));
     } else {
         CHECK(VOID(field, METHOD(edit, "setSingleLine", "()V")));
-        // Set the keyboard hint only. A DigitsKeyListener would silently
-        // turn an invalid paste such as "-7" into a different valid number.
-        if (d->numeric) CHECK(VOID(field, METHOD(edit, "setRawInputType", "(I)V"), 2));
+        if (d->input) CHECK(VOID(field, METHOD(edit, "setRawInputType", "(I)V"), d->input));
     }
     jobjectArray filters;
     CHECK(filters = (*e)->NewObjectArray(e, 0, CLASS("android/text/InputFilter"), NULL));
@@ -176,10 +199,15 @@ static void show(struct host *h, JNIEnv *e) {
     if (d->start >= 0 && d->end >= d->start && d->end <= length) {
         CHECK(VOID(field, METHOD(edit, "setSelection", "(II)V"), d->start, d->end));
     } else CHECK(VOID(field, METHOD(edit, "setSelection", "(I)V"), length));
-    jmethodID add = METHOD(group, "addView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
+    jmethodID add = METHOD(CLASS("android/view/ViewGroup"), "addView",
+                           "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
     jmethodID dimensions = METHOD(params, "<init>", "(IIF)V");
-    CHECK(layout = (*e)->NewObject(e, params, dimensions, 0, -1, 1.f));
-    CHECK(VOID(row, add, field, layout));
+    CHECK(layout = (*e)->NewObject(e, params, dimensions, d->action_height ? -1 : 0, d->action_height ? 0 : -1, 1.f));
+    CHECK(VOID(content, add, field, layout));
+    if (d->action_height) {
+        CHECK(layout = (*e)->NewObject(e, params, dimensions, -1, d->action_height, 0.f));
+        CHECK(VOID(content, add, row, layout));
+    }
 
     // RadioGroup supplies the OS checked-change listener. Borderless actions
     // latch a choice for touch, keyboard and accessibility clicks alike.
@@ -195,10 +223,12 @@ static void show(struct host *h, JNIEnv *e) {
         CHECK(VOID(action, METHOD(button, "setMaxLines", "(I)V"), 1));
         CHECK(VOID(action, METHOD(button, "setAutoSizeTextTypeUniformWithConfiguration", "(IIII)V"),
                    10, d->font > 10 ? d->font : 11, 1, 1));
-        if (id == SUBMIT) CHECK(VOID(action, METHOD(button, "setTextColor", "(I)V"), d->dark ? 0xff65d7b1 : 0xff08775e));
+        int color = id == SUBMIT ? (d->dark ? 0xff65d7b1 : 0xff08775e) : (d->dark ? 0xffbed2d5 : 0xff4c6270);
+        CHECK(VOID(action, METHOD(button, "setTextColor", "(I)V"), color));
         CHECK(VOID(action, METHOD(button, "setText", "(Ljava/lang/CharSequence;)V"),
                    STR(id == CANCEL ? "Cancel" : d->search ? "Search" : "Save")));
-        CHECK(layout = (*e)->NewObject(e, params, dimensions, d->action_width, -1, 0.f));
+        CHECK(layout = (*e)->NewObject(e, params, dimensions, d->action_height ? 0 : d->action_width,
+                                       -1, d->action_height ? 1.f : 0.f));
         CHECK(VOID(row, add, action, layout));
     }
 
@@ -210,14 +240,14 @@ static void show(struct host *h, JNIEnv *e) {
     CHECK(host = OBJ(proxy, METHOD(panel, "getWindow", "()Landroid/view/Window;")));
     CHECK(VOID(host, METHOD(window, "setBackgroundDrawableResource", "(I)V"), 17170445)); // transparent
     CHECK(VOID(host, METHOD(window, "setElevation", "(F)V"), 0.f));
-    CHECK(VOID(proxy, METHOD(panel, "setContentView", "(Landroid/view/View;)V"), row));
+    CHECK(VOID(proxy, METHOD(panel, "setContentView", "(Landroid/view/View;)V"), content));
     CHECK(VOID(proxy, METHOD(panel, "setCanceledOnTouchOutside", "(Z)V"), JNI_TRUE));
     CHECK(VOID(host, METHOD(window, "clearFlags", "(I)V"), 2)); // DIM_BEHIND
     CHECK(VOID(host, METHOD(window, "addFlags", "(I)V"), 0x40020)); // WATCH_OUTSIDE_TOUCH | NOT_TOUCH_MODAL
     CHECK(VOID(host, METHOD(window, "setWindowAnimations", "(I)V"), 0));
     CHECK(VOID(host, METHOD(window, "setSoftInputMode", "(I)V"), 0x15)); // RESIZE | ALWAYS_VISIBLE
     CHECK(VOID(host, METHOD(window, "setGravity", "(I)V"), 0x33)); // TOP | LEFT
-    CHECK(VOID(host, METHOD(window, "setLayout", "(II)V"), d->width, d->height));
+    CHECK(VOID(host, METHOD(window, "setLayout", "(II)V"), d->width, d->height + d->action_height));
     CHECK(layout = OBJ(host, METHOD(window, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;")));
     CHECK((*e)->SetIntField(e, layout, (*e)->GetFieldID(e, attributes, "x", "I"), d->x));
     CHECK((*e)->SetIntField(e, layout, (*e)->GetFieldID(e, attributes, "y", "I"), d->y));
@@ -253,11 +283,13 @@ static void collect(struct host *h, JNIEnv *e) {
                 // scripts, shaping clusters, line breaks and scroll offsets.
                 if (d->start < 0 && d->tap_x >= 0 && d->tap_y >= 0 && d->value_n) {
                     jclass text = CLASS("android/widget/EditText");
-                    int width, pos;
-                    CHECK(width = (*e)->CallIntMethod(e, ed->field, METHOD(CLASS("android/view/View"), "getWidth", "()I")));
-                    if (d->tap_x < width) {
+                    int width, left, pos;
+                    jclass view = CLASS("android/view/View");
+                    CHECK(width = (*e)->CallIntMethod(e, ed->field, METHOD(view, "getWidth", "()I")));
+                    CHECK(left = (*e)->CallIntMethod(e, ed->field, METHOD(view, "getLeft", "()I")));
+                    if (d->tap_x >= left && d->tap_x < left + width) {
                         CHECK(pos = (*e)->CallIntMethod(e, ed->field, METHOD(text, "getOffsetForPosition", "(FF)I"),
-                                                        (float)d->tap_x, (float)d->tap_y));
+                                                        (float)(d->tap_x - left), (float)d->tap_y));
                         if (pos >= 0) CHECK(VOID(ed->field, METHOD(text, "setSelection", "(I)V"), pos));
                     }
                 }
@@ -380,7 +412,7 @@ int editor_deliver(struct host *h) {
     struct editor *ed = &h->editor;
     struct draft *d = atomic_exchange(&ed->draft, NULL);
     ed->submitted = false;
-    if (d->value_n) memcpy(h->model, d->bytes, d->value_n);
+    if (d->value_n && d->value_n != UINT32_MAX) memcpy(h->model, d->bytes, d->value_n);
     int status = (int)rattle_entry((uint8_t *)h, 15, d->token, d->value_n);
     free(d);
     return status;

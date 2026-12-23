@@ -23,7 +23,7 @@ with TemporaryDirectory() as folder:
     exe = work / 'render'
     apk.run(apk.clang(apk.ARM), '-std=gnu23', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-DNATIVE_ACTIVITY',
             '-DRATTLE_VULKAN', '-I', apk.NDK_ROOT / 'sources/android/native_app_glue', '-ffunction-sections',
-            '-Wl,--gc-sections,--wrap=rattle_images,--wrap=rattle_images_close',
+            '-Wl,--gc-sections,--wrap=rattle_images,--wrap=rattle_images_close,--wrap=rattle_alloc,--wrap=rattle_realloc,--wrap=rattle_free',
             TESTS / 'render.c', obj, apk.PORT / 'bridge.c', '-o', exe)
     sandbox = apk.arm64.dev.SANDBOX + ['--ro-bind', shutil.which('qemu-aarch64-static'), '/qemu',
                                       '--ro-bind', exe, '/render', '/qemu', '-cpu', 'cortex-a53', '/render']

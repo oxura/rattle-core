@@ -41,9 +41,7 @@ JNIEXPORT void rattle_activate(ANativeActivity *a, void *state, size_t bytes, co
     rattle_begin(a, state, bytes);
 }
 
-// Keep the model's platform imports explicit. Only this host, not application
-// code, links directly against Android's libc and graphics libraries.
-JNIEXPORT ssize_t __wrap_write(int fd, const void *bytes, size_t n) { return write(fd, bytes, n); }
+
 #ifdef RATTLE_HOT
 const char *rattle_channel(void) { return current->channel; }
 uint64_t rattle_startup(uint8_t *p, uint64_t op, uint32_t key, uint32_t value) {

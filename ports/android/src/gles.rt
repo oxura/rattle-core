@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native GLES resources. The widget host supplies its own program bindings.
 use crate::egl::Window;
+use crate::geometry::Damage;
 
 unsafe extern "C" {
     fn AAssetManager_open(manager: *mut u8, name: *const u8, mode: i32) -> *mut u8;
@@ -17,6 +18,7 @@ unsafe extern "C" {
     fn glLinkProgram(id: u32);
     fn glGetProgramiv(id: u32, what: u32, value: *mut i32);
     fn glGetUniformLocation(id: u32, name: *const u8) -> i32;
+    fn glUniform1i(location: i32, value: i32);
 }
 
 fn program(assets: *mut u8, vert: &[u8], frag: &[u8]) -> Option<u32> {
@@ -43,74 +45,10 @@ fn program(assets: *mut u8, vert: &[u8], frag: &[u8]) -> Option<u32> {
     }
 }
 
-// Track damage in the actual packed stream, including both old and new
-// bounds. Only a complete opaque-window pass with one atlas batch qualifies.
-// A flush, texture recycle, live backdrop, transition or scrolled replay
-// breaks the chain. Never infer buffer contents from the last CPU frame.
-struct Damage {
-    viewport: [u32; 4], previous: Vec<u32>, history: [(i32, i32); 3], supported: bool,
-}
-
-impl Damage {
-    fn new() -> Self { Self { viewport: [0; 4], previous: Vec::new(), history: [(0, 0); 3], supported: true } }
-
-    fn clip(&mut self, commands: &[u32], age: impl FnOnce() -> Option<usize>) -> Option<(i32, i32, i32, i32)> {
-        if !self.supported { return None; }
-        let pass = &commands[7..];
-        // target(5), clear(6), bind(2), draw(9) or retain(10).
-        if pass.len() < 31 || pass[..3] != [5, 0, 16] || pass[7..13] != [6, 1, 0, 2, 0, 20]
-            || pass[17] != 0 || !matches!(pass[18], 9 | 10) || pass[19] != 0
-            || pass[20] as usize != (pass.len() - 21) * 4 {
-            self.previous.clear();
-            return None;
-        }
-        let Some(age) = age() else {
-            // The driver rejected the attribute. Retry only on a new surface.
-            self.supported = false;
-            self.previous.clear();
-            return None;
-        };
-        let viewport = [pass[3], pass[4], pass[5], pass[6]];
-        let height = pass[4] as i32;
-        let rows = &pass[21..];
-        let full = (0, height);
-        let mut band = full;
-        if viewport == self.viewport && !self.previous.is_empty() {
-            band = (height, 0);
-            let mut a = self.previous.as_slice();
-            let mut b = rows;
-            while a.len() >= 10 && b.len() >= 10 && a[..10] == b[..10] { a = &a[10..]; b = &b[10..]; }
-            while a.len() >= 10 && b.len() >= 10 && a[a.len()-10..] == b[b.len()-10..] {
-                a = &a[..a.len()-10]; b = &b[..b.len()-10];
-            }
-            for q in a.as_chunks::<10>().0.iter().chain(b.as_chunks::<10>().0.iter()) {
-                // Offset, spread and soft shadow footprints may leave the row.
-                if q[5] >> 16 == 65535 || q[5] == 0 && q[4] == 0 && f32::from_bits(q[9]) > 0.0 {
-                    band = full;
-                    break;
-                }
-                let y = f32::from_bits(q[1]);
-                band.0 = band.0.min((y as i32 - 1).max(0));
-                band.1 = band.1.max(((y + f32::from_bits(q[3])) as i32 + 2).min(height));
-            }
-        } else { self.history = [full; 3]; }
-        self.viewport = viewport;
-        self.previous.clear();
-        self.previous.extend_from_slice(rows);
-        let mut repair = band;
-        if (1..=4).contains(&age) {
-            for &(lo, hi) in &self.history[..age-1] { repair = (repair.0.min(lo), repair.1.max(hi)); }
-        } else { repair = full; }
-        self.history = [band, self.history[0], self.history[1]];
-        if repair == full { return None; }
-        Some((pass[5] as i32, pass[6] as i32 + height - repair.1, pass[3] as i32, (repair.1 - repair.0).max(0)))
-    }
-}
-
 pub struct Renderer {
     window: Window, assets: *mut u8, damage: Damage,
     pub(crate) scene: u32, viewport: u32, shift: u32, blur: u32, step: i32, radius: i32,
-    pub(crate) backdrop: crate::Backdrop,
+    pub(crate) backdrop: crate::Backdrop, pub(crate) spare: crate::Backdrop,
     pub(crate) scroll: i32, pub(crate) arrays: [u32; 9], pub(crate) retained: [u32; 9],
 }
 
@@ -118,14 +56,14 @@ impl Renderer {
     pub fn new() -> Self {
         Self { window: Window::new(), assets: core::ptr::null_mut(), damage: Damage::new(),
             scene: 0, viewport: 0, shift: 0, blur: 0, step: -1, radius: -1,
-            backdrop: crate::Backdrop::new(), scroll: -1, arrays: [0; 9], retained: [0; 9] }
+            backdrop: crate::Backdrop::new(), spare: crate::Backdrop::new(),
+            scroll: -1, arrays: [0; 9], retained: [0; 9] }
     }
 
     pub fn live(&self) -> bool { self.scene != 0 && self.window.attached() }
 
     pub fn detach(&mut self) -> bool {
-        self.damage.previous.clear();
-        self.damage.supported = true;
+        self.damage.reset();
         unsafe { self.window.detach() }
     }
 
@@ -143,6 +81,8 @@ impl Renderer {
                 self.viewport = glGetUniformLocation(self.scene, b"viewport\0".as_ptr()) as u32;
                 self.shift = glGetUniformLocation(self.scene, b"shift\0".as_ptr()) as u32;
                 self.scroll = glGetUniformLocation(self.scene, b"scroll\0".as_ptr());
+                crate::glUseProgram(self.scene);
+                glUniform1i(glGetUniformLocation(self.scene, b"photo\0".as_ptr()), 1);
             }
         }
         Some(())
@@ -173,12 +113,13 @@ impl Renderer {
 
     pub fn texture(&self, atlas: u32) -> u64 { atlas as u64 }
 
-    pub fn submit(&mut self, commands: &mut [u32]) -> bool {
+    pub fn submit(&mut self, commands: &mut [u32], complete: bool, uploaded: bool) -> bool {
         let size = commands.len() as u32 * 4;
         let window = &self.window;
-        let clip = self.damage.clip(commands, || window.age());
+        let clip = self.damage.clip(commands, complete, uploaded, || window.age());
         unsafe {
-            if let Some((x, y, w, h)) = clip {
+            if let Some([x, y, w, h]) = clip {
+                if w == 0 && !self.damage.capture { return true; }
                 crate::glEnable(crate::SCISSOR);
                 crate::glScissor(x, y, w, h);
             }
@@ -188,7 +129,9 @@ impl Renderer {
         }
     }
 
-    pub fn present(&self) -> u64 {
+    pub fn present(&mut self) -> u64 {
+        self.backdrop.presented();
+        self.spare.presented();
         match unsafe { self.window.present() } {
             1 => 1,
             0x300e | 0x300d => 2, // context lost or bad surface: reattach

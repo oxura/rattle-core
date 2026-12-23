@@ -15,7 +15,7 @@ fn describe(bytes: &mut Vec<u8>, page: &Page, row: &Row) -> Option<()> {
         else {
             let n = word(meta.get(4..8)?) as usize;
             bytes.extend_from_slice(meta.get(8..8+n)?);
-            let end = meta.len().checked_sub(if word(meta) >> 16 >= 4 { 4 } else { 0 })?;
+            let end = meta.len().checked_sub(if word(meta) >> 16 & 4 != 0 { 4 } else { 0 })?;
             let text = meta.get(8+n..end)?;
             if !text.is_empty() { bytes.extend_from_slice(b", "); bytes.extend_from_slice(text); }
         }
@@ -46,6 +46,8 @@ pub fn snapshot(bytes: &mut Vec<u8>, h: &Host, p: &Page, pull: i32, focus: u32) 
     let origin = p.origin(h) + pull;
     let top = origin + if p.layer == 46 { p.padding } else { 0 };
     let bottom = (origin + p.view(h)).min(h.height);
+    let (heading, covered) = p.header_bounds(h);
+    let content_top = top.max(covered);
     let scroll = (p.scroll > 0) as u32 | (((p.scroll < p.limit(h)) as u32) << 1);
     for value in [0, p.id, p.layer as u32, if pull > 0 { 4 } else { scroll }, focus, p.scroll as u32, p.limit(h) as u32] {
         push(bytes, value);
@@ -53,13 +55,16 @@ pub fn snapshot(bytes: &mut Vec<u8>, h: &Host, p: &Page, pull: i32, focus: u32) 
     for row in &p.rows {
         let bar = row.kind == 45;
         let y = if bar { bottom } else { origin + row.top - p.scroll };
-        let lo = y.max(top);
-        let hi = (y + row.bottom - row.top).min(if bar { h.height } else { bottom });
+        let lo = if row.header { heading.max(top) } else { y.max(content_top) };
+        let hi = if row.header { covered.min(bottom) } else {
+            (y + row.bottom - row.top).min(if bar { h.height } else { bottom })
+        };
         if hi <= lo { continue; }
-        let pos = |i: u32| (edge + i as i32*w / row.columns as i32) as u32;
+        let column = p.column(row);
+        let pos = |i: u32| (edge + (i as i32*w + row.columns as i32 - 1) / row.columns as i32) as u32;
         let at = bytes.len();
         let role = row.kind as u32 | ((row.checked as u32) << 8);
-        for value in [row.key, role, pos(row.column), lo as u32, pos(row.column+1), hi as u32, row.value, row.max, 0] {
+        for value in [row.key, role, pos(column), lo as u32, pos(column+1), hi as u32, row.value, row.max, 0] {
             push(bytes, value);
         }
         describe(bytes, p, row)?;
@@ -73,7 +78,7 @@ pub fn snapshot(bytes: &mut Vec<u8>, h: &Host, p: &Page, pull: i32, focus: u32) 
         start = end;
         let index = p.first + i as u32;
         let y = p.list_top + index as i32*p.step - p.scroll;
-        let lo = y.max(top);
+        let lo = y.max(content_top);
         let hi = (y + p.step).min(bottom);
         if hi <= lo || text.is_empty() { continue; }
         for value in [0x0100_0000 + index, 23, edge as u32, lo as u32, (edge+w) as u32, hi as u32, 0, 0, text.len() as u32] {

@@ -363,6 +363,8 @@ static void command(struct android_app *app, int32_t cmd) {
             h->left = r.left;
             h->top = r.top;
             h->bottom = height - r.bottom;
+            h->rtl = AConfiguration_getLayoutDirection(app->config) == ACONFIGURATION_LAYOUTDIR_RTL;
+            result_time(h);
             dispatch(h, WINDOW, 0, 0);
             break;
         case APP_CMD_TERM_WINDOW:

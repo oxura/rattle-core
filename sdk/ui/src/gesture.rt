@@ -14,6 +14,8 @@ pub enum Gestures {
     PanZoom,
     /// Moving before a 350 ms hold scrolls the page; moving after it drags the item.
     HoldDrag,
+    /// Downward pull at the top of a page. Upward drags still scroll.
+    Pull,
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +51,34 @@ pub struct Gesture {
     pub fingers: u32,
     /// Only on Release of a directional single-finger drag.
     pub swipe: Option<Direction>,
+}
+
+impl Gesture {
+    /// Only commit a horizontal action on release, never on preview,
+    /// cancellation or inertia. Directions are physical, like dx.
+    pub fn swipe_action(&self, threshold_dp: u32) -> Option<Direction> {
+        if !matches!(self.phase, GesturePhase::Release) || self.fingers != 1
+            || magnitude(self.dx) < threshold_dp.max(1) as f32 || magnitude(self.dx) <= magnitude(self.dy) {
+            return None;
+        }
+        Some(if self.dx < 0.0 { Direction::Left } else { Direction::Right })
+    }
+
+    /// Use with Gestures::Pull. A drag that crosses the threshold but
+    /// retreats before the finger lifts does not refresh.
+    pub fn pull_refresh(&self, threshold_dp: u32) -> bool {
+        matches!(self.phase, GesturePhase::Release) && self.fingers == 1
+            && self.dy >= threshold_dp.max(1) as f32 && self.dy > magnitude(self.dx)
+    }
+
+    /// Target for a held row in an evenly spaced list. Preview during
+    /// Drag, move the item on Release. Cancellation restores its old slot.
+    pub fn reorder(&self, from: usize, count: usize, step_dp: u32) -> usize {
+        assert!(from < count && step_dp != 0);
+        if !matches!(self.phase, GesturePhase::Drag | GesturePhase::Release) { return from; }
+        let slots = (magnitude(self.dy) / step_dp as f32 + 0.5) as usize;
+        if self.dy < 0.0 { from.saturating_sub(slots) } else { from.saturating_add(slots).min(count - 1) }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -259,11 +289,12 @@ impl Capture {
                 return Delivery::Page;
             }
             if matches!(self.mode, Gestures::Horizontal) && ay >= ax
-                || matches!(self.mode, Gestures::Vertical) && ax > ay { return Delivery::Page; }
+                || matches!(self.mode, Gestures::Vertical) && ax > ay
+                || matches!(self.mode, Gestures::Pull) && (e.dy <= 0.0 || ax > ay) { return Delivery::Page; }
             self.active = true;
         }
         if matches!(self.mode, Gestures::Horizontal) { e.dy = 0.0; e.vy = 0.0; }
-        if matches!(self.mode, Gestures::Vertical) { e.dx = 0.0; e.vx = 0.0; }
+        if matches!(self.mode, Gestures::Vertical | Gestures::Pull) { e.dx = 0.0; e.vx = 0.0; }
         if up {
             e.phase = GesturePhase::Release;
             self.time = p.now;

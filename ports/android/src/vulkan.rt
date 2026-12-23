@@ -7,18 +7,22 @@ unsafe extern "C" {
     fn rattle_vk_prepare() -> *mut u8;
     fn rattle_vk_open(context: *mut u8, host: *const u8) -> i32;
     fn rattle_vk_detach(context: *mut u8) -> i32;
+    fn rattle_vk_age(context: *mut u8) -> u32;
     fn rattle_vk_submit(context: *mut u8, words: *const u32, bytes: u32) -> u64;
     fn rattle_vk_present(context: *mut u8) -> u64;
     fn rattle_vk_close(context: *mut u8);
 }
 
-pub struct Renderer { context: *mut u8, attached: bool }
+pub struct Renderer { context: *mut u8, attached: bool, damage: geometry::Damage }
 
 impl Renderer {
-    pub fn new() -> Self { Self { context: unsafe { rattle_vk_prepare() }, attached: false } }
+    pub fn new() -> Self {
+        Self { context: unsafe { rattle_vk_prepare() }, attached: false, damage: geometry::Damage::new() }
+    }
     pub fn live(&self) -> bool { self.attached }
 
     pub unsafe fn open(&mut self, host: *const u8, _native: *mut u8, _assets: *mut u8) -> Option<()> {
+        self.damage.reset();
         if self.context.is_null() { self.context = unsafe { rattle_vk_prepare() }; }
         self.attached = unsafe { rattle_vk_open(self.context, host) != 0 };
         if self.attached { Some(()) } else { None }
@@ -39,8 +43,18 @@ impl Renderer {
 
     pub fn texture(&self, _atlas: u32) -> u64 { self.context as u64 }
 
-    pub fn submit(&mut self, commands: &mut [u32]) -> bool {
-        unsafe { rattle_vk_submit(self.context, commands.as_ptr(), commands.len() as u32 * 4) == 1 }
+    pub fn submit(&mut self, commands: &mut [u32], complete: bool, uploaded: bool) -> bool {
+        let ctx = self.context;
+        let mut words = commands.len();
+        // Vulkan has no GLES resource names. Reuse the seven-word header
+        // for an optional repair rectangle without shifting the stream.
+        commands[0] = 0;
+        let clip = self.damage.clip(commands, complete, uploaded, || Some(unsafe { rattle_vk_age(ctx) } as usize));
+        if let Some([x, y, w, h]) = clip {
+            commands[..5].copy_from_slice(&[1, x as u32, y as u32, w as u32, h as u32]);
+            if w == 0 && !self.damage.capture { words = 7; }
+        }
+        unsafe { rattle_vk_submit(ctx, commands.as_ptr(), words as u32 * 4) == 1 }
     }
 
     pub fn present(&self) -> u64 { unsafe { rattle_vk_present(self.context) } }

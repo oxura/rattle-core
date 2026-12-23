@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+use crate::{Action, Action::*, App, Page};
+use crate::ledger::{CATEGORIES, DAYS, MERCHANTS, money};
+use ui::Screen;
+use ui::controls::{Button, Theme, Tile, solid};
+use ui::motion::{Animation, Easing, Motion, Transition};
+use ui::scene::{Align::*, Cell, Element, Element::*, Layer, Material, Style, Symbol, Weight};
+
+fn palette(ui: &mut Screen<Action>) -> Theme {
+    let mut t = ui.system_theme();
+    if ui.dark() {
+        t.canvas = 0xff0e1924; t.surface = 0xff1a2b3b; t.track = 0xff324859;
+        t.ink = 0xfff4f8ff; t.muted = 0xffb5c8d6; t.accent = 0xff7ae8c2; t.on_accent = 0xff092e29;
+    } else {
+        t.canvas = 0xfff1f4f6; t.surface = 0xffffffff; t.track = 0xffd3e2e8;
+        t.ink = 0xff102638; t.muted = 0xff4c6476; t.accent = 0xff006a58; t.on_accent = 0xffffffff;
+    }
+    t.radius = 18;
+    ui.set_theme(t);
+    t
+}
+
+fn pose(width: u32, height: u32, y: i16, opacity: u8) -> Motion {
+    Motion { x: 0, y, width, height, scale: 100, opacity }
+}
+
+fn back(ui: &mut Screen<Action>, t: Theme, title: &str) {
+    let row = [Cell(22, Icon(Symbol::Back, t.accent)), Cell(0, Text(Style::Action, Start, t.accent, title))];
+    ui.scene_action(1, Back, true, ui.scaled(52), &Row(6, &row));
+}
+
+fn amount(ui: &mut Screen<Action>, key: u32, title: &str, value: u32, primary: bool) {
+    let face = if primary { Material { from: 0xff142c41, to: 0xff204964, radius: 22, shadow: 0 } }
+        else { solid(0xffc0f5dd, 22) };
+    let fg = if primary { 0xffffffff } else { 0xff103c38 };
+    let hint = if primary { 0xffb2dfeb } else { 0xff2e6254 };
+    let label = money(value);
+    let balance = ui.adaptive_font(25, 36, Weight::Bold);
+    let cells = [Cell(ui.scaled(25), Text(Style::Body, Start, hint, title)),
+        Cell(0, Styled(balance, Start, fg, label.as_str()))];
+    let height = ui.scaled(76) + 34;
+    let w = ui.width();
+    let target = pose(w, height, 0, 255);
+    ui.shared_action(key, Send(!primary), height, target, Animation::spring(440, 40),
+        &Inset(0, 4, &Surface(face, &Inset(20, 12, &Column(1, &cells)))));
+}
+
+impl App {
+    fn chart(&self, ui: &mut Screen<Action>, t: Theme) {
+        let top = self.days.iter().copied().max().unwrap().max(1);
+        let fill = Space;
+        let bar = |i: usize| {
+            let h = (self.days[i] as u64 * 84 / top as u64).max(3) as u16;
+            let tint = if i == self.selected { t.accent } else { t.track };
+            Layer(8 + 40 * i as u16, 86 - h, 24, h, Surface(solid(tint, 7), &fill))
+        };
+        let bars = [bar(0), bar(1), bar(2), bar(3), bar(4), bar(5), bar(6)];
+        let day = |i| Cell(0, Text(Style::Note, Center, if self.selected == i { t.accent } else { t.muted }, DAYS[i]));
+        let labels = [day(0), day(1), day(2), day(3), day(4), day(5), day(6)];
+        let selected = money(self.days[self.selected]);
+        let heading = [Cell(0, Text(Style::Action, Start, t.ink, if self.ready { DAYS[self.selected] } else { "Spending" })),
+            Cell(ui.scaled(165), Text(Style::Action, End, t.accent, if self.ready { selected.as_str() } else { "Calculating" }))];
+        let items = [Cell(ui.scaled(27), Row(4, &heading)), Cell(90, Canvas(280, 90, &bars)),
+            Cell(ui.scaled(24), Row(0, &labels))];
+        ui.scene_action(5, Chart, false, ui.scaled(51) + 126,
+            &Inset(0, 4, &Surface(solid(t.surface, 20), &Inset(12, 12, &Column(2, &items)))));
+        let height = ui.scaled(32);
+        let w = ui.width();
+        let indicator = Text(Style::Note, Start, t.muted, "All expenses by weekday");
+        ui.enter_panel(6, height, pose(w, height, 10, 0), pose(w, height, 0, 255),
+            Animation::tween(210, Easing::EaseOut).stagger(2, 40), &indicator);
+    }
+    pub fn dashboard(&self, ui: &mut Screen<Action>) {
+        let t = palette(ui);
+        ui.themed_page(1, t);
+        ui.transition(Transition::SlideRight, Animation::tween(230, Easing::EaseOut));
+        let brand = [Cell(0, Styled(ui.adaptive_font(28, 38, Weight::Bold), Start, t.ink, "Forma")),
+            Cell(ui.scaled(98), Text(Style::Body, End, t.muted, "Overview"))];
+        ui.scroll_header(10, ui.scaled(64), ui.scaled(48), 30, &Surface(solid(t.canvas, 0), &Row(4, &brand)));
+        amount(ui, 2, "Checking", self.ledger.account.source, true);
+        amount(ui, 3, "Savings", self.ledger.account.target, false);
+        let activity = Text(Style::Action, Center, t.on_accent, "Activity");
+        let transfer = Text(Style::Action, Center, t.accent, "Transfer");
+        let a = Inset(4, 13, &activity);
+        let b = Inset(4, 13, &transfer);
+        ui.grid(116, 8, &[
+            Tile { key: 4, message: History, content: Surface(solid(t.accent, 16), &a) },
+            Tile { key: 7, message: Send(false), content: Surface(solid(t.surface, 16), &b) },
+        ]);
+        self.chart(ui, t);
+        ui.action_button(8, Refresh, t, Button::Secondary, if self.pending == 0 { "Recalculate" } else { "Calculating" });
+    }
+    fn history(&self, ui: &mut Screen<Action>, t: Theme) {
+        ui.themed_page(2, t);
+        ui.transition(Transition::SlideLeft, Animation::tween(230, Easing::EaseOut));
+        back(ui, t, "Overview");
+        let label = ui::Text::<32>::number("", self.matches.len() as u32, " purchases").unwrap();
+        let line = [Cell(0, Text(Style::Title, Start, t.ink, "Activity")),
+            Cell(ui.scaled(148), Text(Style::Note, End, t.muted, label.as_str()))];
+        let h = ui.scaled(48);
+        let w = ui.width();
+        ui.enter_panel(12, h, pose(w, h, 12, 0), pose(w, h, 0, 255), Animation::tween(180, Easing::EaseOut), &Row(2, &line));
+        let hint = if self.query.value.as_str().is_empty() { "Search merchants" } else { self.query.value.as_str() };
+        let editor = [Cell(0, Text(Style::Body, Start, t.ink, hint)), Cell(22, Icon(Symbol::Tune, t.accent))];
+        ui.scene_editor(13, Search, "Search merchants", &self.query.value, true, ui.scaled(28) + 30,
+            &Inset(0, 4, &Surface(solid(t.surface, 14), &Inset(14, 0, &Row(4, &editor)))));
+        let chip = |i, title| Tile { key: 20 + i as u32, message: Category(i),
+            content: Text(Style::Note, Center, if i == self.category { t.accent } else { t.muted }, title) };
+        if ui.width() >= ui.scaled(320) {
+            ui.tabs(20, t, self.category, &[(Category(0), "All"), (Category(1), "Food"),
+                (Category(2), "Transit"), (Category(3), "Home"), (Category(4), "Leisure")]);
+        } else {
+            ui.grid(84, 6, &[chip(0, "All"), chip(1, "Food"), chip(2, "Transit"), chip(3, "Home"), chip(4, "Leisure")]);
+        }
+        if self.matches.len() == 0 { ui.section(14, t, "No purchases", "Try another merchant or category.", 2); }
+        else { ui.virtual_list(self.matches.len(), ui.scaled(52) + 20); }
+    }
+    pub fn purchase(&self, i: usize, t: Theme, draw: impl FnOnce(&Element)) {
+        let value = money(self.ledger.cents(i));
+        let mut detail = ui::Text::<36>::number("#", i as u32 + 1, "  /  ").unwrap();
+        detail.push(CATEGORIES[i % 4]);
+        let text = [Cell(0, Text(Style::Action, Start, t.ink, MERCHANTS[i % 8])),
+            Cell(0, Text(Style::Note, Start, t.muted, detail.as_str()))];
+        let row = [Cell(0, Column(0, &text)), Cell(98, Text(Style::Action, End, t.ink, value.as_str()))];
+        draw(&Inset(0, 3, &Surface(solid(t.surface, 15), &Inset(15, 7, &Row(6, &row)))));
+    }
+    pub fn render(&self, ui: &mut Screen<Action>) {
+        if matches!(self.page, Page::Home) && !self.unsaved { return self.dashboard(ui); }
+        let t = palette(ui);
+        if self.unsaved {
+            ui.themed_page(5, t);
+            ui.section(1, t, "Not saved", "Storage failed. Your changes are still in memory. Retry before leaving.", 4);
+            ui.action_button(2, Retry, t, Button::Primary, "Retry saving");
+            return;
+        }
+        match self.page {
+            Page::Home => return self.dashboard(ui),
+            Page::Activity => return self.history(ui, t),
+            Page::Transfer(reverse) => {
+                ui.themed_page(3, t);
+                ui.transition(Transition::WipeUp, Animation::tween(240, Easing::EaseOut));
+                back(ui, t, "Overview");
+                let from = if reverse { "Savings" } else { "Checking" };
+                let to = if reverse { "To Checking" } else { "To Savings" };
+                let balance = if reverse { self.ledger.account.target } else { self.ledger.account.source };
+                let value = money(balance);
+                let lines = [Cell(0, Text(Style::Body, Start, t.muted, from)),
+                    Cell(0, Text(Style::Action, Start, t.ink, value.as_str()))];
+                let hero = [Cell(0, Column(0, &lines)), Cell(0, Text(Style::Action, End, t.accent, to))];
+                let h = ui.scaled(84);
+                ui.shared_panel(if reverse { 3 } else { 2 }, h, pose(ui.width(), h, 0, 255), Animation::spring(440, 40),
+                    &Surface(solid(t.surface, 18), &Inset(16, 14, &Row(4, &hero))));
+                ui.action_button(32, Swap, t, Button::Secondary, "Swap accounts");
+            }
+            Page::Purchase(i) => {
+                ui.themed_page(4, t);
+                ui.transition(Transition::SlideLeft, Animation::tween(200, Easing::EaseOut));
+                back(ui, t, "Activity");
+                let label = ui::Text::<32>::number("Purchase #", i as u32 + 1, "").unwrap();
+                ui.section(33, t, MERCHANTS[i % 8], label.as_str(), 1);
+            }
+        }
+        ui.number_field(30, Amount, t, "Amount in cents", &self.draft);
+        let button = if matches!(self.page, Page::Purchase(_)) { "Save purchase" } else { "Confirm transfer" };
+        ui.action_button(31, Confirm, t, Button::Primary, button);
+    }
+}
