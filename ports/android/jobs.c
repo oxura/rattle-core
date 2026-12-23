@@ -53,7 +53,7 @@ struct jobs {
     struct http_job http;
 #endif
 #ifdef RATTLE_HOT
-    model_fn entry;
+    const struct generation *model;
 #endif
     uint64_t generation;
     uint32_t running, pending, size, completed, length;
@@ -128,9 +128,7 @@ static void *worker(void *arg) {
         if (id & HTTP_JOB) q->http.cancelled = false;
 #endif
 #ifdef RATTLE_HOT
-        model_fn entry = q->entry;
-#else
-        uint64_t (*entry)(uint8_t *, uint64_t, uint32_t, uint32_t) = rattle_entry;
+        const struct generation *model = q->model;
 #endif
         pthread_mutex_unlock(&q->lock);
         uint32_t length;
@@ -152,7 +150,11 @@ static void *worker(void *arg) {
             length = 1;
 #endif
         } else {
-            uint64_t result = entry((uint8_t *)&q->task, WORK | ATTACH, id, n);
+#ifdef RATTLE_HOT
+            uint64_t result = reload_call(model, (uint8_t *)&q->task, WORK | ATTACH, id, n);
+#else
+            uint64_t result = rattle_entry((uint8_t *)&q->task, WORK | ATTACH, id, n);
+#endif
             length = result && result <= JOB_CAP + 1 ? (uint32_t)result - 1 : UINT32_MAX;
         }
         pthread_mutex_lock(&q->lock);
@@ -291,7 +293,7 @@ static uint32_t schedule(struct host *h, unsigned lane, uint32_t id, uint32_t n,
     q->size = n;
     if (id) {
 #ifdef RATTLE_HOT
-        q->entry = (id & (HTTP_JOB | DB_JOB | DEVICE_JOB)) ? NULL : reload_entry(h);
+        q->model = (id & (HTTP_JOB | DB_JOB | DEVICE_JOB)) ? NULL : (struct generation *)h->model;
 #endif
         if (n) memcpy(q->running ? q->queued : q->task.scratch, h->model, n);
     }
@@ -341,7 +343,7 @@ bool jobs_busy(struct host *h) {
         if (!q) continue;
         pthread_mutex_lock(&q->lock);
         bool busy = q->pending || q->running || q->completed || q->first;
-        if (!busy) q->entry = NULL;
+        if (!busy) q->model = NULL;
         pthread_mutex_unlock(&q->lock);
         if (busy) return true;
     }

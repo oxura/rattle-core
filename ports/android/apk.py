@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -267,7 +268,9 @@ def link_kit(work, obj, backend, hot, session, release):
                '-z', 'defs', '-z', 'now', '-z', 'relro', '-z', 'noexecstack', '-z', 'max-page-size=16384',
                '--soname=' + name, '--pack-dyn-relocs=android', '--wrap=write',
                KIT / entry, obj, host, '-o', lib]
-    if hot and not update:
+    if update:
+        command.append('--gc-sections')
+    elif hot:
         # The channel belongs to this install only, never to a shared SDK.
         (work / 'channel').write_bytes(hot.channel.encode('ascii') + b'\0')
         command.extend(['-b', 'binary', 'channel'])
@@ -298,12 +301,18 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
     else:
         objects_dir = OUT / 'objects' / variant if cached else None
     scripts = (Path(__file__), Path(incremental.__file__), Path(arm64.__file__))
-    cache_files = incremental.Objects(objects_dir, scripts)
+    open_cache = session.cache if session else incremental.Objects
+    cache_files = open_cache(objects_dir, scripts)
     ui = dev._label('//sdk/ui:ui')
     standalone = project if project.is_file() else None
     if standalone:
         app = dev.Target('', 'app')
-        units = list(arm64.sources(ROOT, str(ui), False, scalar=True))
+        if session and session.ui is not None:
+            units = list(session.ui)
+        else:
+            units = list(arm64.sources(ROOT, str(ui), False, scalar=True))
+            if session:
+                session.ui = tuple(units)
         if app_tree:
             standalone = project.parent
         units.append((app, '/app/main.rt' if app_tree else '/standalone.rt', [dev.CORE, dev.STD, ui]))
@@ -331,7 +340,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         # evict or race each other's frontend records.
         sdk_cache = None
         if cached:
-            sdk_cache = incremental.Objects(objects_dir / graph[-1][0].name, scripts)
+            sdk_cache = open_cache(objects_dir / graph[-1][0].name, scripts)
         compiler = session if model_only else None
         snapshot = None
         if compiler:
@@ -347,19 +356,10 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
             prefix = ui_prefix(folder, graph[:-2])
         command, bodies = arm64.prepare_link(ROOT, graph, mode, folder, source_file=source,
                                              sdk_cache=sdk_cache, session=compiler, combined=True, prefix=prefix)
-        paths = [dev.SDK / path.removeprefix('/sdk/') if path.startswith('/sdk/') else folder / path
-                 for path in bodies]
-        tools = [arm64.LINKER]
-        if backend:
-            tools.extend([backend, clang(abi), CLANG, NDK / 'llvm-nm', NDK / 'llvm-objcopy'])
-            if model_only:
-                tools.append(LD)
         obj = folder / ('model.o' if model_only else 'renderer.o' if split else 'app.o')
-        flags = [abi, mode, graph[-1][0].name, obj.name, *bodies]
-
         if compiler:
-            # F retains checked bodies in memory. Only I materializes the
-            # translator's app.rtb, which must exist *before* cache lookup.
+            # F always checks edits, but only I materializes the translator's
+            # app.rtb. Direct emission does not need the disk cache inputs.
             compiler.link(bool(backend), bool(hot))
             if not backend:
                 program = folder / 'program'
@@ -367,6 +367,14 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                     return compiler.remember(snapshot, program)
                 program.replace(obj)
                 return obj
+        paths = [dev.SDK / path.removeprefix('/sdk/') if path.startswith('/sdk/') else folder / path
+                 for path in bodies]
+        tools = [arm64.LINKER]
+        if backend:
+            tools.extend([backend, clang(abi), CLANG, NDK / 'llvm-nm', NDK / 'llvm-objcopy'])
+            if model_only:
+                tools.append(LD)
+        flags = [abi, mode, graph[-1][0].name, obj.name, *bodies]
 
         def fingerprint(path):
             if compiler and path.parent == dev.SDK / 'lib':
@@ -557,7 +565,11 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                 if llvm:
                     adapters.append(host_object(PORT / 'llvm.c'))
             obj = compile_units(model_graph, work, standalone, model_only=True)
-            return [shared('librattle-update.so', obj, *adapters, '-Wl,-Bsymbolic', model=obj)]
+            # A direct update has no constructors or TLS. Omit CRT finalizers
+            # and discard unreachable sections, including unused allocator
+            # statics. A live writable segment still prevents code reuse.
+            startup = ['-nostartfiles', '-Wl,--gc-sections'] if not llvm and not native_text else []
+            return [shared('librattle-update.so', obj, *adapters, *startup, '-Wl,-Bsymbolic', model=obj)]
 
         if session and session.host:
             code, objects = session.host
@@ -857,13 +869,29 @@ def create_debug_key():
         key.replace(OUT / key.name)
 
 
+def alignment_key(path):
+    # zipalign -c checks data offsets, not CRCs or payloads. Reuse its
+    # verdict only for an identical sequence of names, methods and offsets.
+    # The extra field in a *local* header can differ from the directory.
+    entries = []
+    with path.open('rb') as file, ZipFile(file) as archive:
+        for entry in archive.infolist():
+            file.seek(entry.header_offset)
+            header = file.read(30)
+            if header[:4] != b'PK\x03\x04' or len(header) != 30:
+                raise ValueError('invalid local APK header')
+            name, extra = struct.unpack_from('<HH', header, 26)
+            entries.append((entry.filename, entry.compress_type, entry.header_offset + 30 + name + extra))
+    return entries
+
+
 def package(work, libs, name, package_id, *, activity=False, llvm=False, native_text=False, abi=ARM,
             vulkan=False, images=(), release=False, signing=None, output=None, unsigned=None, debug_signer=None,
-            device_dex=None):
+            device_dex=None, session=None, prefix_key=None):
     if unsigned is None:
         unsigned = resources_apk(work, name, package_id, activity, native_text, vulkan, None, False)
     aligned = work / 'aligned.apk'
-    with ZipFile(unsigned, 'a') as archive:
+    def add_assets(archive):
         for notice in ('LICENSE', 'NOTICE'):
             archive.writestr(ZipInfo('assets/' + notice), (ROOT / notice).read_bytes(), ZIP_DEFLATED)
         if activity:
@@ -878,10 +906,18 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
         else:
             dex = runtime_dex(work, work / 'gen/org/oxura/rattle/R.java')
             archive.writestr(ZipInfo('classes.dex'), dex)
+
+    if prefix_key and (not session.archive or session.archive[0] != prefix_key):
+        with ZipFile(unsigned, 'a') as archive:
+            add_assets(archive)
+        session.archive = prefix_key, unsigned.read_bytes()
+    with ZipFile(unsigned, 'a') as archive:
+        if not prefix_key:
+            add_assets(archive)
         for lib in libs:
             archive.writestr(ZipInfo(f'lib/{abi}/{lib.name}'), lib.read_bytes())
     # The resident debug signer aligns libraries while writing the APK.
-    # Keep the independent zipalign verification below for every path.
+    # Check each distinct layout independently with the SDK's zipalign.
     if release or not debug_signer:
         run(ZIPALIGN, '-P', '16', '4', unsigned, aligned)
 
@@ -910,7 +946,11 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
         except subprocess.CalledProcessError as error:
             raise ValueError(f'apksigner failed (exit {error.returncode})') from None
         aligned = signed
-    run(ZIPALIGN, '-c', '-P', '16', '4', aligned)
+    layout = alignment_key(aligned) if session else None
+    if not session or layout != session.alignment:
+        run(ZIPALIGN, '-c', '-P', '16', '4', aligned)
+        if session:
+            session.alignment = layout
     if output is None:
         suffix = apk_suffix(abi, activity, llvm, native_text, vulkan)
         output = OUT / f'{name}{suffix}.apk'
@@ -976,10 +1016,16 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
                     raise ValueError('Android project capabilities require --native')
             sources = session.sources if session else app_files.Sources(stage / 'app')
             project = sources.capture(project.parent)
-        # Neither resources nor first-use key generation depend on the model.
-        with ThreadPoolExecutor(max_workers=2) as worker:
+        # Assets, DEX and native text bring additional mutable inputs. Only
+        # retain the resource/notice prefix for an ordinary watch session.
+        prefix_key = None
+        if session and not (hot or images or native_text or features) and (OUT / 'debug.p12').is_file():
+            prefix_key = (name, package_id, version, vulkan)
+        reuse = prefix_key and session.archive and session.archive[0] == prefix_key
+        context = nullcontext() if updating or reuse else ThreadPoolExecutor(max_workers=2)
+        with context as worker:
             key = dex = None
-            if not updating:
+            if worker:
                 if not DEVICE.keys().isdisjoint(features):
                     dex = worker.submit(runtime_dex, stage)
                 if not release and not (OUT / 'debug.p12').exists():
@@ -995,9 +1041,15 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
         if updating:
             hot.send(libs[0])
             return
+        if reuse:
+            unsigned = stage / 'unsigned.apk'
+            unsigned.write_bytes(session.archive[1])
+        else:
+            unsigned = resources.result()
         package(stage, libs, name, package_id, activity=activity, llvm=bool(llvm), native_text=native_text,
                 abi=abi, vulkan=vulkan, images=assets, release=release, signing=signing, output=output,
-                unsigned=resources.result(), debug_signer=debug_signer, device_dex=dex.result() if dex else None)
+                unsigned=unsigned, debug_signer=debug_signer, device_dex=dex.result() if dex else None,
+                session=session, prefix_key=prefix_key)
 
 
 if __name__ == '__main__':

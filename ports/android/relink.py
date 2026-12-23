@@ -36,6 +36,7 @@ class Layout:
         self.model = model
         self.ready = False
         self.ranges = []
+        self.constants = None
         inputs = dict(sections(model))
         # .rtcode and .rtconst are ordinary non-mergeable PROGBITS, unique
         # to the model. LLD relaxation and ICF are off on this path.
@@ -62,6 +63,8 @@ class Layout:
             if name not in output or output[name][2] != length:
                 return
             dst = output[name][1]
+            if name == b'.rtconst':
+                self.constants = src, dst, length
             start = 0
             if name == b'.rtcode':
                 for word in sorted(protected):
@@ -79,6 +82,15 @@ class Layout:
     def update(self, model, path):
         if len(model) != len(self.model):
             return False
+        # A literal-only edit leaves even the relocated words intact. Test
+        # the two surrounding spans before walking every relocation site.
+        if self.constants:
+            src, dst, length = self.constants
+            end = src + length
+            if model[:src] == self.model[:src] and model[end:] == self.model[end:]:
+                self.image[dst:dst+length] = model[src:end]
+                publish(path, self.image, self.note)
+                return True
         # Compare *all* remaining bytes: symbols, section sizes, relocation
         # addends, relocated words, mutable data and RELRO must match.
         pos = 0
@@ -90,6 +102,7 @@ class Layout:
             return False
         for src, dst, length in self.ranges:
             self.image[dst:dst+length] = model[src:src+length]
+        self.model = model
         publish(path, self.image, self.note)
         return True
 

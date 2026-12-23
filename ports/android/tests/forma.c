@@ -23,6 +23,17 @@ static int total(void) {
 
 static int exercise(void) {
     CHECK(send_event(OPEN, PHONE, 0) && label("Checking") && label("$2450.00"));
+    // A snapshot starts with the version, two table words, then the first
+    // row's id, bucket, u16 length and 250 little-endian amounts.
+    CHECK(send_event(SAVE, 0, 0) && frame > 522);
+    CHECK(session[20] == 244 && session[21] == 1 && (word(session + 22) & 65535) == 1519);
+    static _Alignas(16) uint8_t invalid[81920];
+    memcpy(invalid, session, frame);
+    invalid[20]--; // short row with the remainder of the snapshot still present
+    CHECK(!rattle_entry(invalid, 24, PHONE, frame));
+    memcpy(invalid, session, frame);
+    invalid[22] = invalid[23] = 0;
+    CHECK(!rattle_entry(invalid, 24, PHONE, frame));
     CHECK(!total() && label("$344380.00"));
     CHECK(press(5) && label("$267558.15"));
     CHECK(press(5) && label("$143518.49"));

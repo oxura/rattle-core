@@ -39,13 +39,13 @@ fn string(names: &mut Vec<u8>, name: &str) -> u32 {
 }
 
 // All our symbols are either undefined or based at the start of a section.
-fn symbol(table: &mut Vec<u8>, name: u32, info: u8, visibility: u8, section: u32, size: u64) -> u32 {
+fn symbol(table: &mut Vec<u8>, name: u32, info: u8, visibility: u8, section: u32, value: u64, size: u64) -> u32 {
     let index = (table.len() / 24) as u32;
     table.extend_from_slice(&name.to_le_bytes());
     table.push(info);
     table.push(visibility);
     table.extend_from_slice(&(section as u16).to_le_bytes());
-    table.extend_from_slice(&0u64.to_le_bytes());
+    table.extend_from_slice(&value.to_le_bytes());
     table.extend_from_slice(&size.to_le_bytes());
     index
 }
@@ -123,6 +123,10 @@ pub(super) struct Writer {
     // in place. All instruction positions below are relative to .text.
     image: Vec<u8>,
     split: bool,
+    // Only the hot model has a second entry taking an immutable literal
+    // base. Defer placement until all static-to-static edges are known.
+    hot: bool,
+    literals: Vec<(u64, EncodedData)>,
     labels: HashMap<ItemKey, Label>,
     pending: Option<ItemKey>,
     branches: Vec<(usize, ItemKey, bool)>,
@@ -141,12 +145,29 @@ impl Writer {
         let mut globals = Vec::new();
         let mut image = vec![0u8; HEADER];
         // Same frame, stack guard and BTI c as the scalar assembly entry.
-        let entry = [0xd503_245f, stp_pre(FP, LR, SP, -4), mov_sp(FP, SP), str_uoff(Width::B64, X28, SP, 2),
-            sub_imm12(LIMIT_REG, SP, 16), bl_rel(6),
-            ldr_uoff(Width::B64, X28, SP, 2), ldp_post(FP, LR, SP, 4), RET];
-        for word in entry { image.extend_from_slice(&word.to_le_bytes()); }
+        let hot = export == "rattle_startup";
+        let mut emit = |word: u32| image.extend_from_slice(&word.to_le_bytes());
+        if hot {
+            // Normal startup supplies the linked table. The alternate entry
+            // begins at the second BTI and receives a generation-local x4.
+            emit(0xd503_245f);
+            emit(0x9000_0000 | X4);
+            emit(add_imm(X4, X4, 0));
+        }
+        emit(0xd503_245f);
+        emit(stp_pre(FP, LR, SP, -4));
+        emit(mov_sp(FP, SP));
+        if hot {
+            emit(stp_off(BASE_REG, LIMIT_REG, SP, 2));
+            emit(mov_reg(BASE_REG, X4));
+        } else { emit(str_uoff(Width::B64, X28, SP, 2)); }
+        emit(sub_imm12(LIMIT_REG, SP, 16));
+        emit(bl_rel(6));
+        emit(if hot { ldp_off(BASE_REG, LIMIT_REG, SP, 2) } else { ldr_uoff(Width::B64, X28, SP, 2) });
+        emit(ldp_post(FP, LR, SP, 4));
+        emit(RET);
         let trap = image.len() - HEADER;
-        symbol(&mut globals, string(&mut names, export), 0x12, 2, TEXT, trap as u64);
+        symbol(&mut globals, string(&mut names, export), 0x12, 2, TEXT, 0, trap as u64);
         let mut labels = HashMap::new();
         for (id, reason) in [(RT_PANIC, 1), (RT_OVERFLOW, 4)] {
             labels.insert(ItemKey { kind: KIND_RUNTIME, id, extra: 0 },
@@ -156,7 +177,7 @@ impl Writer {
         // The split Android host owns its own .text and .rodata. Keep the
         // replaceable model sections separate all the way through LLD.
         let split = matches!(export, "rattle_model" | "rattle_startup");
-        Writer { image, split, labels, pending: None, branches: Vec::new(), text_relocs: Vec::new(),
+        Writer { image, split, hot, literals: Vec::new(), labels, pending: None, branches: Vec::new(), text_relocs: Vec::new(),
             statics: HashMap::new(), data: [Data::new(), Data::new(), Data::new(), Data::new()],
             bss_size: 0, names, globals, imports: HashMap::new() }
     }
@@ -194,7 +215,7 @@ impl Writer {
         let index = if let Some(&index) = self.imports.get(name) {
             index
         } else {
-            let index = symbol(&mut self.globals, string(&mut self.names, name), 0x10, 0, 0, 0);
+            let index = symbol(&mut self.globals, string(&mut self.names, name), 0x10, 0, 0, 0, 0);
             self.imports.insert(name.to_string(), index);
             index
         };
@@ -282,6 +303,16 @@ impl Writer {
         // dynamic loader has applied R_AARCH64_RELATIVE relocations.
         let section = if super::zero_fill(&data) { BSS } else if data.writable { DATA }
             else if data.relocs.is_empty() { RODATA } else { RELRO };
+        if self.hot && section == RODATA {
+            self.statics.insert(id, (RODATA, 0)); // reserve the ID before stack_trap
+            self.literals.push((id, data));
+            return;
+        }
+        self.place(id, data, section);
+    }
+
+    #[partial]
+    fn place(&mut self, id: u64, data: EncodedData, section: usize) {
         let dest = &mut self.data[section];
         dest.alignment = dest.alignment.max(data.align as usize);
         if section == BSS {
@@ -300,7 +331,55 @@ impl Writer {
     }
 
     #[partial]
+    fn bind_literals(&mut self) {
+        // Anything whose address escapes through a static initializer has
+        // to stay at its linked address, even if code also takes its address.
+        let mut anchored = HashMap::new();
+        for slot in [DATA, RELRO] {
+            for r in &self.data[slot].relocs { anchored.insert(r.target, ()); }
+        }
+        let mut pending = Vec::new();
+        core::mem::swap(&mut pending, &mut self.literals);
+        for (id, data) in pending {
+            let slot = if anchored.contains_key(&id) || data.align > 4096 { RELRO } else { RODATA };
+            self.place(id, data, slot);
+        }
+        let literals = &mut self.data[RODATA];
+        literals.alignment = literals.alignment.max(1);
+        if literals.bytes.is_empty() { literals.bytes.push(0); }
+        // Both materializations use two instructions. Keep the ordinary
+        // linked entry alone if any reference needs more than 24 bits.
+        let fits = self.text_relocs.iter().all(|r| {
+            if r.kind != ADR_PREL_PG_HI21 { return true; }
+            let Some(&(slot, base)) = self.statics.get(&r.target) else { return false; };
+            slot != RODATA || base.wrapping_add(r.addend) < 1 << 24
+        });
+        if fits {
+            // Skip BTI + ADRP + ADD; the remainder is shared with startup.
+            symbol(&mut self.globals, string(&mut self.names, "rattle_reload_data_v1"), 0x12, 0, TEXT, 12, 0);
+            self.text_relocs.retain(|r| {
+                if !matches!(r.kind, ADR_PREL_PG_HI21 | ADD_ABS_LO12_NC) { return true; }
+                let &(slot, base) = self.statics.get(&r.target).unwrap();
+                if slot != RODATA { return true; }
+                let at = HEADER + r.at;
+                let rd = (self.image[at] & 31) as u32;
+                let offset = base.wrapping_add(r.addend) as u32;
+                let op = if r.kind == ADR_PREL_PG_HI21 { add_imm12(rd, BASE_REG, offset >> 12) }
+                    else { add_imm(rd, rd, offset & 4095) };
+                patch(&mut self.image, at, op);
+                false
+            });
+        }
+        let mut base = 0;
+        while self.statics.contains_key(&base) { base += 1; }
+        self.statics.insert(base, (RODATA, 0));
+        self.text_relocs.push(Relocation { at: 4, kind: ADR_PREL_PG_HI21, target: base, addend: 0 });
+        self.text_relocs.push(Relocation { at: 8, kind: ADD_ABS_LO12_NC, target: base, addend: 0 });
+    }
+
+    #[partial]
     pub(super) fn finish(mut self, stats: &mut String) -> Result<Vec<u8>, String> {
+        if self.hot { self.bind_literals(); }
         let mut folded = 0usize;
         let mut direct_imports = 0usize;
         let mut path = Vec::new();
@@ -336,7 +415,7 @@ impl Writer {
             }
             patch(&mut self.image, HEADER + at, if link { bl_rel(delta) } else { b_rel(delta) });
         }
-        if direct_imports != 0 { self.text_relocs.sort_unstable_by_key(|r| r.at); }
+        if self.hot || direct_imports != 0 { self.text_relocs.sort_unstable_by_key(|r| r.at); }
         if self.split && !stats.is_empty() {
             stats.push_str(&format!("folded {folded}\ndirect_imports {direct_imports}\n"));
         }
@@ -367,11 +446,11 @@ impl Writer {
         let start = file.len();
         // The mandatory null symbol and the AAELF64 code marker occupy
         // slots 0 and 1. Each STT_SECTION then has its own section's index.
-        symbol(file, 0, 0, 0, 0, 0);
-        symbol(file, string(names, "$x"), 0, 0, TEXT, 0);
-        for i in 2..symtab { symbol(file, 0, 3, 0, i, 0); }
+        symbol(file, 0, 0, 0, 0, 0, 0);
+        symbol(file, string(names, "$x"), 0, 0, TEXT, 0, 0);
+        for i in 2..symtab { symbol(file, 0, 3, 0, i, 0, 0); }
         let marker = string(names, "$d");
-        for i in 2..symtab { symbol(file, marker, 0, 0, i, 0); }
+        for i in 2..symtab { symbol(file, marker, 0, 0, i, 0, 0); }
         let first_global = ((file.len() - start) / 24) as u32;
         file.extend_from_slice(&self.globals);
         section(&mut headers, string(names, ".symtab"), 2, 0, start, file.len() - start, symtab + 1, first_global, 8, 24);

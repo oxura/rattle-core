@@ -198,6 +198,15 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
             rival.unlink()
             if b'rattle: ' in rebuilt() or valid != debug.read_bytes():
                 raise AssertionError('module resolution did not recover')
+            config.write_text(settings.replace('2.1-beta', '2.2-beta'))
+            if b'rattle: ' in rebuilt() or valid == debug.read_bytes():
+                raise AssertionError('watch reused stale manifest resources')
+            manifest = subprocess.check_output([apk.TOOLS / 'aapt2', 'dump', 'badging', debug], text=True)
+            if "versionName='2.2-beta'" not in manifest:
+                raise AssertionError(manifest)
+            config.write_text(settings)
+            if b'rattle: ' in rebuilt() or valid != debug.read_bytes():
+                raise AssertionError('restored manifest did not reproduce the original APK')
         finally:
             watcher.send_signal(signal.SIGINT)
     incremental_debug = debug.read_bytes()

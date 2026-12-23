@@ -77,17 +77,12 @@ impl Ledger {
         self.expenses[i] = cents;
         true
     }
-    // Two amounts per word: 30,000 cents values fit a 64 KiB restore. SQLite
+    // Same wire format as two amounts per little-endian word. SQLite
     // compares pages, so editing one purchase rewrites only that row and tail.
-    fn pack(&self, at: usize, n: usize, out: &mut Writer) {
-        for pair in self.expenses[at..at+n].chunks_exact(2) {
-            out.word(pair[0] as u32 | (pair[1] as u32) << 16);
-        }
-    }
     pub fn write(&self, out: &mut Writer) {
         out.records((COUNT / PAGE) as u32, COUNT / PAGE);
-        for page in 0..COUNT / PAGE {
-            out.record(page as u32 + 1, 0, |row| self.pack(page * PAGE, PAGE, row));
+        for (page, amounts) in self.expenses.chunks_exact(PAGE).enumerate() {
+            out.record(page as u32 + 1, 0, |row| row.u16s(amounts));
         }
         out.word(self.account.source);
         out.word(self.account.target);
@@ -96,28 +91,28 @@ impl Ledger {
     pub fn read(input: &mut Reader) -> Option<Self> {
         if input.records()? != ((COUNT / PAGE) as u32, COUNT / PAGE) { return None; }
         let mut expenses = Vec::with_capacity(COUNT);
-        let mut expected = CHECKING as u64 + SAVINGS as u64;
-        let mut spent = 0u64;
-        for page in 0..COUNT / PAGE {
+        expenses.resize(COUNT, 0u16);
+        for (page, amounts) in expenses.chunks_exact_mut(PAGE).enumerate() {
             input.record(|id, bucket, row| {
                 if id != page as u32 + 1 || bucket != 0 { return None; }
-                for _ in 0..PAGE / 2 {
-                    let word = row.word()?;
-                    for amount in [word as u16, (word >> 16) as u16] {
-                        if amount == 0 { return None; }
-                        expected += seed(expenses.len()) as u64;
-                        spent += amount as u64;
-                        expenses.push(amount);
-                    }
-                }
-                Some(())
+                row.u16s(amounts)
             })?;
+        }
+        let mut expected = CHECKING as u64 + SAVINGS as u64;
+        let mut spent = 0u64;
+        for (i, &amount) in expenses.iter().enumerate() {
+            if amount == 0 { return None; }
+            expected += seed(i) as u64;
+            spent += amount as u64;
         }
         let account = Accounts { source: input.word()?, target: input.word()?, revision: input.word()? };
         if expected != spent + account.source as u64 + account.target as u64 { return None; }
         Some(Self { account, expenses })
     }
-    pub fn request(&self, half: usize, out: &mut Writer) { self.pack(half * HALF, HALF, out); }
+    pub fn request(&self, half: usize, out: &mut Writer) {
+        let at = half * HALF;
+        out.u16s(&self.expenses[at..at + HALF]);
+    }
 }
 
 // Each lane owns a bounded snapshot. Fold the exact edited amounts, not the

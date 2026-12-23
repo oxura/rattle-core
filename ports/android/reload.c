@@ -25,21 +25,29 @@ extern const char *rattle_channel(void);
 
 enum { SAVE = 4, CLOSE = 5, CONFIG = 6, RESTORE = 24, VIEWPORT = 18, ADOPT = 19 };
 
+typedef uint64_t (*model_fn)(uint8_t *, uint64_t, uint32_t, uint32_t);
+typedef uint64_t (*literal_fn)(uint8_t *, uint64_t, uint32_t, uint32_t, const uint8_t *);
+
 // Only the model owns these bytes. No typed value, callback, static pointer
 // or heap allocation can be carried across generations by the platform.
 struct generation {
     _Alignas(16) uint8_t bytes[81920];
     model_fn entry;
+    literal_fn invoke;
+    const uint8_t *literals;
+    void *image;
+    size_t length;
     void *library;
     int source;
 };
 
-model_fn reload_entry(struct host *h) {
-    return ((struct generation *)h->model)->entry;
+uint64_t reload_call(const struct generation *g, uint8_t *p, uint64_t op, uint32_t token, uint32_t value) {
+    if (g->literals) return g->invoke(p, op, token, value, g->literals);
+    return g->entry(p, op, token, value);
 }
 
 uint64_t rattle_model(uint8_t *p, uint64_t op, uint32_t token, uint32_t value) {
-    return ((struct generation *)p)->entry(p, op, token, value);
+    return reload_call((struct generation *)p, p, op, token, value);
 }
 
 // libndk_translation retains generated code even after dlclose. Reuse a
@@ -77,12 +85,14 @@ static bool immutable(int fd) {
             rw = p;
         }
     }
-    return ro && rw && rw->p_vaddr == ro->p_vaddr && rw->p_memsz == ro->p_memsz;
+    // Some linkers round RELRO up to the next page without adding the
+    // padding to PT_LOAD. Every writable byte must still be covered.
+    return ro && rw && rw->p_vaddr == ro->p_vaddr && rw->p_memsz <= ro->p_memsz;
 }
 
 static void remember(struct history *cache, struct generation *old) {
     struct stat info;
-    if (!cache || !old->library || fstat(old->source, &info) || info.st_size > HISTORY_BYTES ||
+    if (!cache || !old->library || old->image || fstat(old->source, &info) || info.st_size > HISTORY_BYTES ||
         !immutable(old->source)) return;
     for (unsigned i = 0; i < HISTORY && cache->slots[cache->next].library; ++i)
         cache->next = (cache->next + 1) % HISTORY;
@@ -95,20 +105,25 @@ static void remember(struct history *cache, struct generation *old) {
     cache->bytes += info.st_size;
     cache->next = (cache->next + 1) % HISTORY;
     old->library = NULL;
+    old->source = -1;
+}
+
+static void dispose_model(struct generation *gen) {
+    if (gen->library) dlclose(gen->library);
+    if (gen->source >= 0) close(gen->source);
+    if (gen->image) munmap(gen->image, gen->length);
+    free(gen);
 }
 
 static void release(struct generation *gen) {
-    gen->entry(gen->bytes, CLOSE, 0, 0);
-    if (gen->library) {
-        dlclose(gen->library);
-        close(gen->source);
-    }
-    free(gen);
+    rattle_model(gen->bytes, CLOSE, 0, 0);
+    dispose_model(gen);
 }
 
 int reload_start(struct host *h) {
     struct generation *initial = calloc(1, sizeof *initial);
     if (!initial) return -1;
+    initial->source = -1;
     initial->entry = rattle_startup;
     h->model = initial->bytes;
 #ifdef __aarch64__
@@ -138,11 +153,7 @@ void reload_stop(struct host *h, int fd) {
     }
     // The ordinary STOP event already closed the session.
     struct generation *gen = (struct generation *)h->model;
-    if (gen && gen->library) {
-        dlclose(gen->library);
-        close(gen->source);
-    }
-    free(gen);
+    if (gen) dispose_model(gen);
 }
 
 // Keep just the accepted module's read-only descriptor. In particular a
@@ -207,6 +218,79 @@ done:
     return error;
 }
 
+// A direct hot model can be called with a different read-only .rtconst
+// base. Inspect the *loaded* image, not offsets supplied by the delta.
+// Everything except that table and the 20-byte linker ID must match.
+static size_t literal_offset(const uint8_t *base, const uint8_t *image, size_t n) {
+    if (n < sizeof(Elf64_Ehdr)) return 0;
+    const Elf64_Ehdr *eh = (const void *)base;
+    if (eh->e_machine != EM_AARCH64 || eh->e_shentsize != sizeof(Elf64_Shdr) ||
+        eh->e_shstrndx >= eh->e_shnum || eh->e_shoff > n || eh->e_shoff % 8 ||
+        eh->e_shnum > (n - eh->e_shoff) / sizeof(Elf64_Shdr)) return 0;
+    const Elf64_Shdr *sections = (const void *)(base + eh->e_shoff);
+    const Elf64_Shdr *names = sections + eh->e_shstrndx;
+    if (names->sh_offset > n || names->sh_size > n - names->sh_offset) return 0;
+    size_t id = 0, start = 0, end = 0;
+    for (unsigned i = 0; i < eh->e_shnum; ++i) {
+        const Elf64_Shdr *s = sections + i;
+        if (s->sh_name >= names->sh_size) return 0;
+        const char *name = (const char *)base + names->sh_offset + s->sh_name;
+        size_t left = names->sh_size - s->sh_name;
+        if (s->sh_type == SHT_NOTE && s->sh_size == 36 && left >= sizeof ".note.gnu.build-id" &&
+            !memcmp(name, ".note.gnu.build-id", sizeof ".note.gnu.build-id")) {
+            if (s->sh_offset > n - 36 || memcmp(base + s->sh_offset + 12, "GNU", 4)) return 0;
+            id = s->sh_offset + 16;
+        } else if (left >= sizeof ".rtconst" && !memcmp(name, ".rtconst", sizeof ".rtconst")) {
+            start = s->sh_offset;
+            if (s->sh_type != SHT_PROGBITS || s->sh_flags != SHF_ALLOC || start > n ||
+                !s->sh_size || s->sh_size > n - start || !s->sh_addralign || start % s->sh_addralign) return 0;
+            end = start + s->sh_size;
+        }
+    }
+    if (!id || id + 20 > start || memcmp(base, image, id) ||
+        memcmp(base + id + 20, image + id + 20, start - id - 20) ||
+        memcmp(base + end, image + end, n - end)) return 0;
+    return start;
+}
+
+static bool reuse_code(struct generation *old, struct generation *next, size_t n) {
+    struct stat info;
+    if (!old->library || !old->invoke || n > 4u << 20 || fstat(old->source, &info) ||
+        info.st_size != (off_t)n || !immutable(old->source)) return false;
+    void *image = mmap(NULL, n, PROT_READ, MAP_PRIVATE, next->source, 0);
+    if (image == MAP_FAILED) return false;
+    void *base = mmap(NULL, n, PROT_READ, MAP_PRIVATE, old->source, 0);
+    size_t offset = 0;
+    if (base != MAP_FAILED) {
+        offset = literal_offset(base, image, n);
+        munmap(base, n);
+    }
+    if (!offset) { munmap(image, n); return false; }
+    next->entry = old->entry;
+    next->invoke = old->invoke;
+    next->image = image;
+    next->length = n;
+    next->literals = (const uint8_t *)image + offset;
+    // Borrow the handle through RESTORE/ADOPT. Only commit transfers it.
+    return true;
+}
+
+static void *load_module(struct host *h, const char *path, int source, long expected) {
+    void *handle = NULL;
+    if (h->history) {
+        for (unsigned i = 0; i < HISTORY; ++i) {
+            struct module *m = &h->history->slots[i];
+            if (!m->library || m->size != expected || !identical(m->source, source, expected)) continue;
+            handle = m->library;
+            m->library = NULL;
+            h->history->bytes -= m->size;
+            close(m->source);
+            break;
+        }
+    }
+    return handle ? handle : dlopen(path, RTLD_NOW | RTLD_LOCAL);
+}
+
 static const char *replace(struct host *h, char *path, long expected, uint32_t crc) {
     if (h->failed || h->editor.draft || jobs_busy(h)) return "busy";
     uint32_t viewport = rattle_entry((uint8_t *)h, VIEWPORT, 0, 0);
@@ -229,41 +313,27 @@ static const char *replace(struct host *h, char *path, long expected, uint32_t c
         close(source);
         return "ok";
     }
-    void *handle = NULL;
-    if (h->history) {
-        for (unsigned i = 0; i < HISTORY; ++i) {
-            struct module *m = &h->history->slots[i];
-            if (!m->library || m->size != expected || !identical(m->source, source, expected)) continue;
-            handle = m->library;
-            m->library = NULL;
-            h->history->bytes -= m->size;
-            close(m->source);
-            break;
-        }
-    }
-    if (!handle) handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!handle) {
-        close(source);
-        ERROR("Cannot open hot model: %s", dlerror());
-        return "load failed";
-    }
-    model_fn entry = (model_fn)dlsym(handle, "rattle_reload_v1");
-    struct generation *next = entry ? calloc(1, sizeof *next) : NULL;
-    if (!next) {
-        close(source);
-        dlclose(handle);
-        return "missing entry or insufficient memory";
-    }
-    next->entry = entry;
-    next->library = handle;
+    struct generation *next = calloc(1, sizeof *next);
+    if (!next) { close(source); return "insufficient memory"; }
     next->source = source;
+    if (!reuse_code(old, next, expected)) {
+        next->library = load_module(h, path, source, expected);
+        if (!next->library) {
+            ERROR("Cannot open hot model: %s", dlerror());
+            dispose_model(next);
+            return "load failed";
+        }
+        next->entry = (model_fn)dlsym(next->library, "rattle_reload_v1");
+        if (!next->entry) { dispose_model(next); return "missing entry"; }
+        next->invoke = (literal_fn)dlsym(next->library, "rattle_reload_data_v1");
+    }
     const char *error = "configuration changed";
-    if (old->entry(old->bytes, CONFIG, 0, 0) != entry(next->bytes, CONFIG, 0, 0)) goto reject;
-    uint64_t size = old->entry(old->bytes, SAVE, 0, 0);
+    if (rattle_model(old->bytes, CONFIG, 0, 0) != rattle_model(next->bytes, CONFIG, 0, 0)) goto reject;
+    uint64_t size = rattle_model(old->bytes, SAVE, 0, 0);
     error = "snapshot failed";
     if (size < 4 || size > 65536) goto reject;
     memcpy(next->bytes, old->bytes, size);
-    uint64_t frame = entry(next->bytes, RESTORE, viewport, size);
+    uint64_t frame = rattle_model(next->bytes, RESTORE, viewport, size);
     error = "incompatible snapshot or invalid view";
     if (!frame || frame > 65536) goto reject;
     // The looper is the sole owner. ADOPT parses into a detached page and
@@ -278,7 +348,12 @@ static const char *replace(struct host *h, char *path, long expected, uint32_t c
         h->model = old->bytes;
         goto reject;
     }
-    remember(h->history, old);
+    if (next->image) {
+        next->library = old->library;
+        old->library = NULL;
+    } else {
+        remember(h->history, old);
+    }
     release(old);
     return NULL;
 reject:
@@ -318,7 +393,8 @@ bool reload_receive(struct host *h, int fd) {
         if (reply >= 0 && !fstat(reply, &info) && S_ISFIFO(info.st_mode)) {
             const char *error = replace(h, path, expected, (uint32_t)crc);
             changed |= !error;
-            dprintf(reply, "%.16s %s\n", nonce, error ? error : "ok");
+            const struct generation *active = (const void *)h->model;
+            dprintf(reply, "%.16s %s\n", nonce, error ? error : active->image ? "ok data" : "ok");
         }
         if (reply >= 0) close(reply);
         unlink(path);

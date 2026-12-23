@@ -130,6 +130,16 @@ with TemporaryDirectory() as tmp:
             size, wire = map(int, re.search(r'update (\d+) bytes, wire (\d+) bytes', edit).groups())
             assert wire < size, edit
             print(f'Changed button: {wire}/{size} bytes over the wire')
+            if not args.llvm and 'reused loaded code' not in edit:
+                raise AssertionError(edit)
+            level, button = screen(True, True)
+            if level != dragged[0] or button == dragged[1]:
+                raise AssertionError('literal replacement lost state or kept the previous label')
+            # Rejection after a table swap must retain the updated literals,
+            # not the original ones from the still-loaded library.
+            change(original.replace('VERSION: u32 = 2', 'VERSION: u32 = 3'), 'incompatible snapshot')
+            if screen(True, True) != (level, button):
+                raise AssertionError('rejected update lost the active literal table')
             change(original)
             change(new.replace('VERSION: u32 = 2', 'VERSION: u32 = 3'), 'incompatible snapshot')
             change(new.replace('level <= 10000', 'level <= 1000'), 'incompatible snapshot')

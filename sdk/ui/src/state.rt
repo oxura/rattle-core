@@ -145,6 +145,14 @@ impl<'a> Writer<'a> {
         self.append(&value.to_le_bytes());
     }
 
+    /// Packed little-endian values without a length prefix.
+    pub fn u16s(&mut self, values: &[u16]) {
+        // Rattle's targets are little-endian. u16 has no padding and byte
+        // access needs no alignment, even in the middle of a database row.
+        let bytes = unsafe { core::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 2) };
+        self.append(bytes);
+    }
+
     pub(crate) fn append(&mut self, data: &[u8]) {
         if data.len() > self.bytes.len() - self.used { self.failed = true; return; }
         let end = self.used + data.len();
@@ -182,6 +190,19 @@ impl<'a> Reader<'a> {
         let c = self.byte()? as u32;
         let d = self.byte()? as u32;
         Some(a | (b << 8) | (c << 16) | (d << 24))
+    }
+
+    /// Read exactly one packed slice. On truncation neither side changes.
+    pub fn u16s(&mut self, values: &mut [u16]) -> Option<()> {
+        let len = values.len() * 2;
+        if len > self.rest.len() { return None; }
+        let (bytes, rest) = self.rest.split_at(len);
+        // All bit patterns are valid u16s. Copy into aligned storage;
+        // the source is a byte stream and may begin at an odd offset.
+        let dst = unsafe { core::slice::from_raw_parts_mut(values.as_mut_ptr() as *mut u8, len) };
+        dst.copy_from_slice(bytes);
+        self.rest = rest;
+        Some(())
     }
 
     pub fn text(&mut self) -> Option<&'a str> {

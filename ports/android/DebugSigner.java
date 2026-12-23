@@ -3,6 +3,9 @@
 import com.android.apksig.ApkSigner;
 import com.android.apksig.ApkVerifier;
 import com.android.apksig.KeyConfig;
+import com.android.apksig.util.DataSources;
+import com.android.apksig.util.DataSinks;
+import java.nio.ByteBuffer;
 import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.InputStreamReader;
@@ -38,14 +41,30 @@ class DebugSigner {
                 signer = load(current);
                 bytes = current;
             }
-            var output = dir.resolve("signed.apk").toFile();
+            var input = dir.resolve("unsigned.apk");
+            var output = dir.resolve("signed.apk");
             // Debug has one local key, no signing lineage and minSdk >= 26.
             // V2 covers every supported device; do not sign the same APK twice.
-            new ApkSigner.Builder(List.of(signer)).setV1SigningEnabled(false).setV3SigningEnabled(false)
-                .setInputApk(dir.resolve("unsigned.apk").toFile())
-                .setAlignmentPreserved(false).setLibraryPageAlignmentBytes(16384)
-                .setOutputApk(output).setV4SigningEnabled(false).build().sign();
-            var result = new ApkVerifier.Builder(output).build().verify();
+            var builder = new ApkSigner.Builder(List.of(signer))
+                .setV1SigningEnabled(false).setV3SigningEnabled(false).setV4SigningEnabled(false)
+                .setAlignmentPreserved(false).setLibraryPageAlignmentBytes(16384);
+            // Avoid per-entry file mappings for small debug archives. Keep
+            // asset-heavy projects on apksig's bounded file-backed path.
+            ApkVerifier.Result result;
+            if (Files.size(input) <= 4 << 20) {
+                var data = Files.readAllBytes(input);
+                var sink = DataSinks.newInMemoryDataSink(data.length + 65536);
+                builder.setInputApk(DataSources.asDataSource(ByteBuffer.wrap(data))).setOutputApk(sink).build().sign();
+                result = new ApkVerifier.Builder(sink).build().verify();
+                if (result.isVerified()) {
+                    try (var file = Files.newOutputStream(output)) {
+                        sink.feed(0, sink.size(), DataSinks.asDataSink(file));
+                    }
+                }
+            } else {
+                builder.setInputApk(input.toFile()).setOutputApk(output.toFile()).build().sign();
+                result = new ApkVerifier.Builder(output.toFile()).build().verify();
+            }
             if (!result.isVerified()) throw new IllegalStateException(result.getErrors().toString());
             System.out.println("verified");
         }

@@ -33,6 +33,10 @@ class Compiler:
         self.platform.mkdir()
         self.host = None
         self.layout = None
+        self.archive = None
+        self.alignment = None
+        self.ui = None
+        self.objects = {}
         self.entry = None
         self.target = None
         self.process = None
@@ -89,6 +93,11 @@ class Compiler:
 
     def entry_key(self):
         return tuple(incremental.digest(self.work / name) for name in ('app.rti', 'app.rtc'))
+
+    def cache(self, directory, scripts):
+        if directory not in self.objects:
+            self.objects[directory] = incremental.Objects(directory, scripts)
+        return self.objects[directory]
 
     def sdk_digest(self, path):
         stamp = incremental.identity(path)
@@ -290,7 +299,10 @@ done'''
         if not result:
             self.close()
             raise ValueError('hot reload outcome unknown: no device acknowledgement')
-        if result != 'ok':
+        if result == 'ok data':
+            if os.getenv('RATTLE_BUILD_STATS'):
+                print('reused loaded code', file=sys.stderr)
+        elif result != 'ok':
             raise ValueError('hot reload rejected: ' + result)
         self.accepted = image
 
@@ -415,12 +427,20 @@ def changes(images):
 def platform_key(translator):
     port = apk.PORT
     ui = apk.ROOT / 'sdk/ui'
-    paths = [*port.glob('*.c'), *port.glob('*.h'), *(port / 'src').rglob('*.rt'), *apk.BRIDGE,
+    paths = [port / 'apk.py', port / 'incremental.py', Path(apk.arm64.__file__),
+             port / 'NativeManifest.xml', apk.ROOT / 'LICENSE', apk.ROOT / 'NOTICE',
+             apk.ZIPALIGN, apk.AAPT2, apk.ANDROID, apk.APKSIGNER,
+             *(p for p in (port / 'res').rglob('*') if p.is_file()),
+             *port.glob('*.c'), *port.glob('*.h'), *(port / 'src').rglob('*.rt'), *apk.BRIDGE,
              ui / 'BUILD.bazel', *(ui / 'src').rglob('*.rt'), apk.arm64.LINKER,
              apk.arm64.OUT / 'listings.rt',
              *(apk.arm64.dev.SDK / 'lib').glob('*.rt?')]
     if apk.PACKAGED:
         paths.extend([apk.KIT_LD, apk.HOST_STAMP, *apk.host_files()])
+    else:
+        paths.append(apk.NDK_ROOT / 'sources/android/native_app_glue/NOTICE')
+        if (port / 'res/raw').is_dir() and apk.GLSLC.is_file():
+            paths.append(apk.GLSLC)
     if not apk.PACKAGED or apk.CLANG.exists():
         paths.extend([apk.CLANG, apk.LD])
     if translator:
