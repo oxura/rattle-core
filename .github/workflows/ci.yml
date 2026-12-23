@@ -77,6 +77,7 @@ jobs:
           ./ports/arm64/setup.sh --windows
           python3 -ISB ports/windows/link.py
           ./rattle doctor --install-android
+          python3 -B ports/android/tests/scenario.py
           python3 -B ports/android/tests/animation.py
           python3 -B ports/android/tests/render.py
           ./ports/android/apk.py --native --probe ports/android/tests/tempo.c examples/tempo/main.rt

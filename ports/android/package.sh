@@ -55,10 +55,10 @@ runtime=$(pack "$pkg" "$sdk/lib" notices | sha256sum)
 
 include 755 rattle build/arm64/arm64-link lsp/{dev.py,build/rattle-lsp,setup-proof.sh} \
     ports/android/setup-text.sh
-include 644 LICENSE NOTICE ports/android/VERSION examples/{reading,reading_test,studio,pulse,depot}.rt lsp/{proof_host.py,tools/inputs.sh} \
+include 644 LICENSE NOTICE ports/android/VERSION examples/{reading,reading_test,studio,pulse,depot}.rt lsp/{plan_client.py,proof_host.py,tools/inputs.sh} \
     ports/arm64/build.py build/arm64/listings.rt sdk/ui/BUILD.bazel \
     sdk/ui/src/{lib,controls,database,device,gesture,host,http,jobs,json,locale,motion,navigation,scene,screen,search,state,testing,view,widgets,plot}.rt
-include 644 ports/android/{apk.py,app_files.py,agent_device.py,incremental.py,relink.py,watch.py,DebugSigner.java,NativeManifest.xml} \
+include 644 ports/android/{apk.py,app_files.py,agent_device.py,replay.py,incremental.py,relink.py,watch.py,DebugSigner.java,NativeManifest.xml} \
     ports/android/{activity,bridge,database,device,editor,http,images,jobs,kit,llvm,masks,reload,text,vulkan}.c \
     ports/android/{activity,database,database_pages,device,editor,http,jobs,reload,vulkan}.h ports/android/src/{DeviceActivity,SceneAccess,EditTools}.java \
     ports/android/src/{access,display,egl,entry,frame,geometry,gles,gpu,heap,model,native,vulkan}.rt \

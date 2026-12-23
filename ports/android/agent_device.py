@@ -23,30 +23,35 @@ def receipt(serial, package):
     return Path('build') / f'run-{key}.json'
 
 
-def record(adb, package, build):
+def launch_inputs(adb, package, build):
     # Capture the device clock after stopping the old process, before launch:
     # initialization can fail before ActivityManager returns a PID.
     since = shell(adb, f'am force-stop {package} && date +%s.%N')
     digest, sources = build
-    data = dict(since=since, apk=digest, sources={Path(p).as_posix(): h.hex() for p, h in sources})
+    return dict(since=since, apk=digest, sources={Path(p).as_posix(): h.hex() for p, h in sources})
+
+
+def record(adb, package, build):
+    data = launch_inputs(adb, package, build)
     with tempfile.TemporaryDirectory(dir='build') as folder:
         tmp = Path(folder) / 'receipt'
         tmp.write_text(json.dumps(data), encoding='utf-8')
         tmp.replace(receipt(adb[-1], package))
 
 
-def errors(adb, package, server):
-    path = receipt(adb[-1], package)
-    if not path.is_file():
-        raise ValueError('launch this debug build with rattle run android first (not --hot)')
-    run = json.loads(path.read_bytes())
-    since = run.get('since') if isinstance(run, dict) else None
-    if not isinstance(since, str) or not re.fullmatch(r'\d+\.\d+', since):
-        raise ValueError('missing launch time')
+def installed(adb, package):
     match = re.fullmatch(r'package:(/[^\n]+/base\.apk)', shell(adb, f'pm path {package}'))
     if not match:
         raise ValueError('expected one installed debug APK')
     digest = shell(adb, 'sha256sum ' + shlex.quote(match[1])).split()[0]
+    return digest
+
+
+def faults(adb, package, run):
+    since = run.get('since') if isinstance(run, dict) else None
+    if not isinstance(since, str) or not re.fullmatch(r'\d+\.\d+', since):
+        raise ValueError('missing launch time')
+    digest = installed(adb, package)
     if digest != run.get('apk'):
         raise ValueError('installed APK changed; relaunch from this checkout')
     packages = shell(adb, f'pm list packages -U {package}')
@@ -58,16 +63,7 @@ def errors(adb, package, server):
     header = f'^[[:space:]]*[0-9.]+ +{uid[1]} +[0-9]+ +[0-9]+ F Rattle *:'
     log = shell(adb, f"set -o pipefail; logcat -d -v epoch,uid -T {since} 'Rattle:F' '*:S' | "
                      f"sed -n -E '/{header}/p'")
-    def check_sources():
-        with tempfile.TemporaryDirectory() as directory:
-            current = app_files.Sources(Path(directory) / 'app')
-            current.capture(Path.cwd())
-            sources = {Path(p).as_posix(): h.hex() for p, h in current.snapshot()}
-        if sources != run.get('sources') or json.loads(path.read_bytes()) != run:
-            raise ValueError('stale debug build; run again before locating errors')
-        return sources
-
-    sources = check_sources()
+    sources = run['sources']
     locations = []
     unresolved = 0
     for line in log.splitlines():
@@ -82,6 +78,28 @@ def errors(adb, package, server):
     # Only resolve the newest site. One compiler launch, even after a crash loop.
     report = dict(package=package, apk_sha256=digest, locations=locations[-8:], mapped=len(locations),
                   unmapped=unresolved, scope='retained Rattle fatal logs since debug launch')
+    return report
+
+
+def errors(adb, package, server):
+    path = receipt(adb[-1], package)
+    if not path.is_file():
+        raise ValueError('launch this debug build with rattle run android first (not --hot)')
+    run = json.loads(path.read_bytes())
+    if not isinstance(run, dict) or not isinstance(run.get('sources'), dict):
+        raise ValueError('invalid launch receipt')
+    def check_sources():
+        with tempfile.TemporaryDirectory() as directory:
+            current = app_files.Sources(Path(directory) / 'app')
+            current.capture(Path.cwd())
+            sources = {Path(p).as_posix(): h.hex() for p, h in current.snapshot()}
+        if sources != run.get('sources') or json.loads(path.read_bytes()) != run:
+            raise ValueError('stale debug build; run again before locating errors')
+        return sources
+
+    check_sources()
+    report = faults(adb, package, run)
+    locations = report['locations']
     if locations:
         params = dict(at=locations[-1]['at'], unit='app', limit=4)
         output = subprocess.check_output([*server, 'search', '--workspace', Path.cwd(), '--params', json.dumps(params)],
@@ -93,13 +111,17 @@ def errors(adb, package, server):
     return report
 
 
+class ScreenUnavailable(ValueError):
+    pass
+
+
 def foreground(adb, package):
     focus = shell(adb, 'dumpsys window | grep mCurrentFocus; :')
     if len(focus.splitlines()) != 1 or not re.search(r'\s' + re.escape(package) + r'/', focus):
-        raise ValueError('debug application is not in the foreground')
-    pid = shell(adb, f'pidof {package}')
+        raise ScreenUnavailable('debug application is not in the foreground')
+    pid = shell(adb, f'pidof {package}; :')
     if not pid.isdecimal():
-        raise ValueError('expected one foreground process')
+        raise ScreenUnavailable('expected one foreground process')
     return pid
 
 
@@ -110,7 +132,7 @@ def observe(adb, package):
     try:
         tree = ET.fromstring(xml)
     except ET.ParseError:
-        raise ValueError('no Android accessibility tree; retry on a stable screen') from None
+        raise ScreenUnavailable('no Android accessibility tree; retry on a stable screen') from None
     nodes = []
     for item in tree.iter('node'):
         if item.get('package') != package:
@@ -127,9 +149,23 @@ def observe(adb, package):
         nodes.append(dict(id=len(nodes), role=item.get('class', '').split('.')[-1], label=label,
                           bounds=list(map(int, bounds.groups())), flags=flags, enabled=item.get('enabled') == 'true'))
     if foreground(adb, package) != pid:
-        raise ValueError('foreground process changed during observation')
+        raise ScreenUnavailable('foreground process changed during observation')
     key = json.dumps([adb[-1], package, pid, xml]).encode()
     return dict(package=package, state=hashlib.sha256(key).hexdigest(), nodes=nodes)
+
+
+def send(adb, view, action, node_id=None):
+    if action == 'back':
+        command = 'input keyevent BACK'
+    else:
+        if not 0 <= node_id < len(view['nodes']):
+            raise ValueError('unknown UI node')
+        node = view['nodes'][node_id]
+        x, y, right, bottom = node['bounds']
+        if 'clickable' not in node['flags'] or not node['enabled'] or x >= right or y >= bottom:
+            raise ValueError('not an enabled tap target')
+        command = f'input tap {(x + right) // 2} {(y + bottom) // 2}'
+    shell(adb, command)
 
 
 def run(adb, package, args, server):
@@ -140,15 +176,5 @@ def run(adb, package, args, server):
         return view
     if args.state != view['state']:
         raise ValueError('stale UI state; observe the screen again')
-    if args.action == 'back':
-        command = 'input keyevent BACK'
-    else:
-        if not 0 <= args.node < len(view['nodes']):
-            raise ValueError('unknown UI node')
-        node = view['nodes'][args.node]
-        x, y, right, bottom = node['bounds']
-        if 'clickable' not in node['flags'] or not node['enabled'] or x >= right or y >= bottom:
-            raise ValueError('not an enabled tap target')
-        command = f'input tap {(x + right) // 2} {(y + bottom) // 2}'
-    shell(adb, command)
+    send(adb, view, args.action, getattr(args, 'node', None))
     return dict(package=package, input_sent=args.action, previous_state=args.state)

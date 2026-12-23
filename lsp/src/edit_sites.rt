@@ -117,6 +117,7 @@ impl<'a> Sites<'a> {
         let types = facts.inference.lock().unwrap();
         for &(span, ty) in &facts.expressions {
             match pick {
+                Pick::Step(arm) if span.start < arm.start || span.end > arm.end => continue,
                 Pick::At(at) if span != at => continue,
                 Pick::Token(seed, token) if address(seed, span) != token => continue,
                 _ => {}
@@ -130,10 +131,10 @@ impl<'a> Sites<'a> {
         drop(types);
         if typed.is_empty() { return Vec::new(); }
         match root {
-            Root::Initializer(value) => written_expressions(Node::Expr(value), 0, typed),
+            Root::Initializer(value) => written_expressions(Node::Expr(value), 0, typed, pick),
             Root::Function(text) => {
                 let Ok(body) = syntax::parse_body_text(text, &mut syntax::Scratch::new()) else { return Vec::new() };
-                written_expressions(Node::Block(body.block()), text.span().start() as usize, typed)
+                written_expressions(Node::Block(body.block()), text.span().start() as usize, typed, pick)
             }
         }
     }
@@ -141,6 +142,7 @@ impl<'a> Sites<'a> {
 
 enum Pick {
     All,
+    Step(Span),
     At(Span),
     Token(u64, u64),
 }
@@ -152,7 +154,7 @@ enum Node<'a> {
 
 // Follow expression slots, not arbitrary token spans: patterns, names of
 // methods, shorthand field labels and nested item statements are not sites.
-fn written_expressions(root: Node<'_>, origin: usize, mut typed: HashMap<Span, Option<Ty>>) -> Vec<(Span, Ty)> {
+fn written_expressions(root: Node<'_>, origin: usize, mut typed: HashMap<Span, Option<Ty>>, pick: Pick) -> Vec<(Span, Ty)> {
     use Node::{Block, Expr};
     let mut result = Vec::new();
     let mut pending = vec![root];
@@ -177,7 +179,7 @@ fn written_expressions(root: Node<'_>, origin: usize, mut typed: HashMap<Span, O
         let kind = value.kind();
         if matches!(kind, E::Macro { .. } | E::GhostMacro { .. }) { continue; }
         let span = Span::from(origin, value.span());
-        if let Some(Some(ty)) = typed.remove(&span) { result.push((span, ty)); }
+        if !matches!(pick, Pick::Step(_)) && let Some(Some(ty)) = typed.remove(&span) { result.push((span, ty)); }
         if typed.is_empty() { break; }
         match kind {
             E::Deref(x) | E::Try(x) | E::Await(x) | E::AsyncClosure(x) | E::Unary { operand: x, .. }
@@ -220,6 +222,19 @@ fn written_expressions(root: Node<'_>, origin: usize, mut typed: HashMap<Span, O
             E::Match { scrutinee, arms } => {
                 for i in (0..arms.len()).rev() {
                     let arm = arms.element(i);
+                    // A direct field update only. Never infer a step from a guard,
+                    // nested expression, arbitrary constant or another match arm.
+                    if let Pick::Step(scope) = pick {
+                        let pattern = Span::from(origin, arm.pattern().span());
+                        if pattern.start == scope.start {
+                            if let E::Assign { op: Some(syntax::ArithmeticOp::Add | syntax::ArithmeticOp::Sub), place, value } = arm.body().kind()
+                                && matches!(place.kind(), E::Field { .. }) && matches!(value.kind(), E::Literal(_)) {
+                                let literal = Span::from(origin, value.span());
+                                if let Some(Some(ty)) = typed.remove(&literal) { result.push((literal, ty)); }
+                            }
+                            return result;
+                        }
+                    }
                     pending.push(Expr(arm.body()));
                     if let Some(x) = arm.guard() { pending.push(Expr(x)); }
                 }
@@ -261,6 +276,23 @@ fn repair_body(project: &Project, e: &Entity) -> Option<Span> {
         return None;
     }
     Some(span)
+}
+
+// A repair client still has to check the observed transition, submit the
+// ordinary structural edit and replay the behavior. This is not a diagnosis.
+pub fn step(view: &View<'_>, catalog: &Catalog, index: usize, arm: Span) -> Option<String> {
+    let sites = Sites::new(view.project, &catalog.entities[index])?;
+    let targets = sites.expressions(Pick::Step(arm));
+    if targets.len() != 1 { return None; }
+    let (span, ty) = targets[0];
+    let text = sites.cx.doc.slice(span);
+    if text.is_empty() || !text.bytes().all(|c| c.is_ascii_digit()) { return None; }
+    let (_, facts) = sites.root?;
+    let types = facts.inference.lock().unwrap();
+    let name = typeck::name_of_type(sites.cx.analysis.defs.items(), &types.inner, sites.id, ty)?;
+    if !matches!(name.as_str(), "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize") { return None; }
+    Some(format!("{{\"via\":\"field_step\",\"type\":{},\"expected\":{},\"expression\":\"x{:016x}\"}}",
+        quote(name.as_str()), quote(text), address(seed(view, index), span)))
 }
 
 pub fn inspect(view: &View<'_>, catalog: &Catalog, index: usize) -> String {

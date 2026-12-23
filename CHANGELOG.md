@@ -2,6 +2,8 @@
 
 ## Unreleased — Android SDK 0.2.0-rc.7
 
+- [Replay an Android regression](docs/agents.md#replay-a-regression) against an isolated baseline and a checked structural edit. Both use fresh installations, without updating the working project or its installed app.
+
 - [Explore a project by task, UI label or runtime location](docs/agents.md#task-discovery). Inspect candidate tests and plan structural edits from the CLI. Observe a foreground Android debug app and send state-checked input with `rattle device`.
 
 - [Forma](examples/forma/) now stores individual records in SQLite with separate currency balances, category budgets and streamed Android document import/export. The original synthetic benchmark is isolated from the new ledger. [Transfer proofs](examples/forma/verify.py) cover the pure function only.

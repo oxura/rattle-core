@@ -76,7 +76,11 @@ impl View<'_> {
             slice.add(hit.reason.as_str());
             if let Some(span) = hit.fragment {
                 if span.end - span.start <= end - slice.text.len() {
-                    slice.add(format!("{{\"fragment\":{},\"start_byte\":{}}}", quote(doc.slice(span)), span.start).as_str());
+                    if slice.add(format!("{{\"fragment\":{},\"start_byte\":{}}}", quote(doc.slice(span)), span.start).as_str())
+                        && request.ui.is_some() && request.intent == "debug"
+                        && let Some(step) = crate::edit_sites::step(self, catalog, root, span) {
+                        slice.add(step.as_str());
+                    }
                 } else { slice.omitted += 1; }
             }
         }
@@ -92,7 +96,7 @@ impl View<'_> {
             } else { slice.omitted += 1; }
         }
         self.local_errors(&mut slice, e);
-        if request.intent == "debug" && detail.end < extent.end {
+        if request.intent == "debug" && !(focused && request.ui.is_some()) && detail.end < extent.end {
             if extent.end - detail.end <= end - slice.text.len() {
                 slice.add(format!("{{\"body\":{}}}", quote(doc.slice(crate::model::Span { start: detail.end, end: extent.end }))).as_str());
             } else { slice.omitted += 1; }

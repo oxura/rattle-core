@@ -108,11 +108,12 @@ def new(folder, template):
     print(f'Created {folder}. From that directory, run `rattle run android` or `rattle build apk --release`.')
 
 
-def project():
+def project(manifest=None):
     if not Path('rattle.toml').is_file() or not Path('main.rt').is_file():
         raise ValueError('run from a Rattle project containing rattle.toml and main.rt')
-    with open('rattle.toml', 'rb') as file:
-        config = tomllib.load(file)
+    if manifest is None:
+        manifest = Path('rattle.toml').read_bytes()
+    config = tomllib.loads(manifest.decode('utf-8'))
     if config.keys() - apk.CAPABILITIES != {'name', 'package', 'version_code', 'version_name'}:
         raise ValueError('rattle.toml expects name, package, version_code, version_name and optional '
                          + ', '.join(sorted(apk.CAPABILITIES)))
@@ -327,6 +328,9 @@ def main():
             command.add_argument('--state', required=True, help='current state token from device state')
         if action == 'tap':
             command.add_argument('--node', type=int, required=True, help='clickable node ID in that state')
+    replay = actions.add_parser('replay', help='run a UI regression scenario on fresh, temporary debug packages')
+    replay.add_argument('--serial', required=True, help='authorized disposable test device')
+    replay.add_argument('--params', required=True, help='scenario as JSON, or - for stdin')
     build = commands.add_parser('build', allow_abbrev=False, help='package an APK in build/')
     build.add_argument('format', choices=['apk'])
     build.add_argument('--abi', choices=[apk.ARM] if apk.WINDOWS else apk.TRIPLES, default=apk.ARM)
@@ -360,12 +364,30 @@ def main():
             test_app()
         elif args.command == 'device':
             import agent_device
-            _, package, _, features = project()
+            manifest = Path('rattle.toml').read_bytes() if args.action == 'replay' else None
+            config = project(manifest)
+            _, package, _, features = config
             if not args.serial.strip():
                 parser.error('provide an explicit device serial')
             if args.action != 'errors' and 'accessibility' not in features:
                 parser.error('device control requires accessibility = true in rattle.toml')
-            response = agent_device.run(adb_command(args.serial), package + '.debug', args, server)
+            if args.action == 'replay':
+                import replay as scenarios
+                params = scenarios.request(args.params)
+                # Reserve stdout for one JSON response. A Python stream redirect
+                # alone misses inherited output from keytool and native builds.
+                out = sys.stdout.fileno()
+                reply = os.dup(out)
+                try:
+                    os.dup2(sys.stderr.fileno(), out)
+                    adb, abi = device(args.serial, False, None)
+                    response = scenarios.run(adb, abi, config, manifest, params, server)
+                finally:
+                    sys.stdout.flush()
+                    os.dup2(reply, out)
+                    os.close(reply)
+            else:
+                response = agent_device.run(adb_command(args.serial), package + '.debug', args, server)
             print(json.dumps(response, ensure_ascii=False, separators=(',', ':')))
         elif args.command in ('lsp', 'check', 'search', 'inspect', 'context', 'impact', *operations):
             if args.command == 'lsp':

@@ -95,6 +95,33 @@ rattle context --at "$LOCATION" --snapshot "$SNAPSHOT" --intent debug
 
 `state` reads Android's accessibility tree for the foreground `.debug` package, skipping password nodes. Node numbers are local to a state. `tap` and `back` re-read and compare device, package, process and tree; the check and input are not atomic. `input_sent` does not confirm an effect. `errors` handles retained Rattle fatal locations after an ordinary debug launch on that device, not Hot Reload or arbitrary native crashes. It checks the installed APK digest and captured source set against a local run receipt in `build/`. The last eight mapped locations are returned. For the latest one, review `latest_candidates`, then use its `at` as `LOCATION` and the returned `snapshot` as `SNAPSHOT` above. Logs can rotate; absence is not proof of success. Receipts and device logs are local debugging aids, not signed attestations.
 
+### Replay a regression
+
+`rattle device replay` is a local **client**, not a write-capable MCP tool. Use a dedicated device and a Linux build host with the NDK installed. Windows lacks the isolated edit supervisor. It installs and runs real application code. Fresh package IDs isolate app storage, not network traffic or system side effects. Use only trusted apps and non-sensitive test data. Run from an Android app with `accessibility = true` and a clean compiler check. The default build uses GLES and no external image directory.
+
+For a repeatable example on an English test device, create a disposable `rattle new reader` project. Add `accessibility = true` to `rattle.toml` and change the reading increment in `main.rt` from `5` to `4`, leaving the button and `test.rt` unchanged. Then run:
+
+```sh
+rattle device replay --serial "$SERIAL" --params - <<'JSON'
+{"steps":[
+  {"expect":"0 min, Goal: 30 minutes"},
+  {"tap":"Log 5 minutes"},
+  {"expect":"5 min, Goal: 30 minutes"},
+  {"tap":"Log 5 minutes"},
+  {"expect":"10 min, Goal: 30 minutes"}
+],"infer":true}
+JSON
+```
+
+Use 1–32 steps, each an exact accessibility label (`expect`, `tap`) or `{"back":true}`. End with an expectation. A tap must identify one enabled clickable node. The first mismatch stops that run; `step` is zero-based. A retained Rattle panic takes precedence over a label mismatch. A missing foreground without a confirmed failure is not a successful reproduction.
+
+- **Observe:** omit `infer`. Inspect `baseline`, `context`, `snapshot` and `reproduction`. A UI route is a candidate, not a stack trace. `passed` means the baseline already met the checks. `reproduced` means a scenario step failed, not necessarily that the application is wrong.
+- **Propose:** use `inspect --sites` and the normal `edit` request below. Reissue the **same** `steps` with `reproduction` from the first run and `edit` set to the request object, not a receipt. The client reruns the baseline and rejects changed observations or inputs. An API change, test change or relaxed contract is not an acceptable fix. A live device may produce different state between runs; investigate the difference instead of overriding it.
+- **Optional inference:** `infer: true` tries one narrow hypothesis, not arbitrary code generation. After `expect → tap → expect`, one numeric field in an otherwise identical label must have changed by the magnitude of a unique, directly written integer field increment or decrement in the matched handler. The compiler supplies the typed expression ID in `context --ui LABEL --intent debug`. No inference from guards, ambiguous labels, missing types or truncated evidence. For other defects, the calling agent supplies the structural change.
+- **Check:** the client validates the plan, stages only the verified bytes in a temporary source copy, builds a second APK and replays all original steps from a clean install. Linux runs the unmodified `test.rt` when present. `absent` is not test coverage. `blocked` and `candidate_failed` are not fixes. Only `candidate_passed` reports a successful replay. Submit `proposal` (including `plan_id`) to `rattle edit --params -` to recover the full receipt. No result writes the checkout or proves correctness of the APK.
+
+The JSON result is authoritative; a completed run may still report a failed candidate. Device or compiler errors exit nonzero. Retain the reproduction ID and original assertions together. Installation, observation and input are not atomic; don't operate the device concurrently. An interrupted ADB connection can leave a temporary `org.oxura.rattle.replay.*` app on the test device.
+
 ### Declaration lookup
 
 **`search`** matches `query` against names and paths, ignoring ASCII case. Exact matches come first, then substrings and finally all space-separated terms in any order in a qualified path. Each result includes the declaration name’s zero-based UTF-16 `range` as well as its byte offsets. Combine these filters:
