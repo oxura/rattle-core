@@ -14,7 +14,7 @@
 #include <unistd.h>
 
 enum { PHOTO_NAME = 43, PHOTO_LIMIT = 8 << 20 };
-enum { CAMERA = 1, GALLERY, NOTIFY, LOCATION, MAP, COARSE, FINE, NOTIFICATIONS, OVERSIZE, REMOVE };
+enum { CAMERA = 1, GALLERY, NOTIFY, LOCATION, MAP, COARSE, FINE, NOTIFICATIONS, OVERSIZE, REMOVE, HAPTIC };
 enum { INVALID = 1, UNAVAILABLE = 4, TOO_LARGE = 5, DISABLED = 7, PHOTO = 10, APPROXIMATE, PRECISE };
 
 struct device {
@@ -158,7 +158,7 @@ static uint32_t word(const uint8_t *p) {
 // Validate before posting to Android. A negative operation reports an error
 // through the same asynchronous path and still retires the previous request.
 static int operation(const uint8_t *p, uint32_t n) {
-    static const uint8_t requires[] = { 0, 1, 2, 4, 8, 16, 8, 8, 4, 4, 1 | 2 };
+    static const uint8_t requires[] = { 0, 1, 2, 4, 8, 16, 8, 8, 4, 4, 1 | 2, 64 };
     if (!n || n > JOB_CAP || !*p || *p >= sizeof requires) return -INVALID;
     if (!(RATTLE_DEVICE & requires[*p])) return -DISABLED;
     switch (*p) {

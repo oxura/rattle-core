@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Interactive, bounded charts. The selected sample is an ordinary Slide
+//! value, so keyboard, TalkBack and touch all use the same state transition.
+use crate::Screen;
+use crate::scene::{Brush, Element, Segment, Segment::*, Vector};
+
+#[derive(Clone, Copy)]
+pub struct Transform {
+    pub xx: f32, pub xy: f32, pub dx: f32,
+    pub yx: f32, pub yy: f32, pub dy: f32,
+}
+
+impl Transform {
+    /// Transform a path or its clip in place. Conversion saturates at i16.
+    pub fn apply(self, path: &mut [Segment]) {
+        let point = |x: &mut i16, y: &mut i16| {
+            let (a, b) = (*x as f32, *y as f32);
+            *x = (self.xx*a + self.xy*b + self.dx) as i16;
+            *y = (self.yx*a + self.yy*b + self.dy) as i16;
+        };
+        for s in path {
+            match s {
+                Move(x,y) | Line(x,y) => point(x,y),
+                Quad(a,b,x,y) => { point(a,b); point(x,y); }
+                Cubic(a,b,c,d,x,y) => { point(a,b); point(c,d); point(x,y); }
+                Close => {}
+            }
+        }
+    }
+}
+
+pub fn compatible(a: &[Segment], b: &[Segment]) -> bool {
+    a.len() == b.len() && matches!(a.first(), Some(Move(..))) &&
+        a.iter().zip(b.iter()).all(|pair| matches!(pair,
+            (Move(..), Move(..)) | (Line(..), Line(..)) | (Quad(..), Quad(..)) |
+            (Cubic(..), Cubic(..)) | (Close, Close)))
+}
+
+/// Clockwise from twelve o'clock, in 65536ths of a turn. A polynomial on
+/// [-pi/2, pi/2] keeps both app targets independent of a platform math ABI.
+fn point(phase: u32, radius: i16) -> (i16, i16) {
+    let sin = |n: u32| {
+        let half = (n & 32767) as i32;
+        let x = half.min(32768 - half) as f32 * (3.14159265 / 32768.0);
+        let s = x * x;
+        let v = x * (1.0 - s*(0.16666667 - s*(0.008333333 - s*(0.000198413 - s*0.000002756))));
+        let d = (v * radius as f32 + 0.5) as i16;
+        if n & 32768 == 0 { d } else { -d }
+    };
+    (sin(phase), -sin(phase + 16384))
+}
+
+impl<'a, M: Copy> Screen<'a, M> {
+    /// Animate a compatible path from 0 to 10000 (or back). An empty source
+    /// traces one stroked contour by arc length. Clip and brush do not morph.
+    pub fn contour(&mut self, key: u32, height: u32, art: &Vector, from: &[Segment], value: u16, ms: u16) {
+        assert!(value <= 10000);
+        let morph = !from.is_empty();
+        if morph { assert!(compatible(art.path, from)); }
+        else { assert!(art.stroke > 0 && !art.path.iter().skip(1).any(|s| matches!(s, Move(..)))); }
+        self.panel(key, height, &Element::Space);
+        let size = self.width() | (height << 16);
+        let out = self.part(75, 0, size);
+        out.word(value as u32 | (morph as u32) << 15 | (ms as u32) << 16);
+        art.write(out);
+        if morph { Vector { path: from, ..*art }.write(out); }
+    }
+
+    /// Up to 128 equally spaced, nonnegative samples. Supply a fill brush for
+    /// an area chart. Announce the selected sample and units in `label`.
+    pub fn series(&mut self, key: u32, msg: M, label: &str, samples: &[u32], selected: usize,
+                  height: u32, color: u32, fill: Option<Brush>) {
+        let n = samples.len();
+        assert!((2..=128).contains(&n) && selected < n && !label.is_empty());
+        assert!((48..=4096).contains(&height));
+        let w = self.width().clamp(48, 4096) as i16;
+        let h = height as i16;
+        let max = (*samples.iter().max().unwrap()).max(1) as u64;
+        let rtl = self.rtl();
+        let mut line = [Close; 131];
+        let (mut cx, mut cy) = (0, 0);
+        for (i, &sample) in samples.iter().enumerate() {
+            let x = 14 + ((w - 28) as usize * i / (n-1)) as i16;
+            let x = if rtl { w-x } else { x };
+            let y = h - 10 - (sample as u64 * (h - 20) as u64 / max) as i16;
+            if i == selected { cx = x; cy = y; }
+            line[i] = if i == 0 { Move(x,y) } else { Line(x,y) };
+        }
+        self.range(key, msg, label, selected as u32, n as u32 - 1);
+        self.contents(height, &Element::Space);
+        let size = self.width() | height << 16;
+        let mut paint = |path: &[Segment], brush: Brush, stroke: u16| {
+            Vector { path, mask: &[], brush, width: w as u16, height: h as u16, stroke, blur: 0 }
+                .write(self.part(55, 0, size));
+        };
+        if let Some(brush) = fill {
+            line[n] = Line(if rtl { 14 } else { w-14 }, h-4);
+            line[n+1] = Line(if rtl { w-14 } else { 14 }, h-4);
+            paint(&line[..n+3], brush, 0);
+        }
+        paint(&line[..n], Brush::Solid(color), 3);
+        paint(&[Move(cx,cy), Line(cx,cy+1)], Brush::Solid(color), 12);
+        paint(&[Move(cx,cy), Line(cx,cy+1)], Brush::Solid(0xffffffff), 5);
+    }
+
+    /// A proportional, selectable ring with 2..=32 positive slices. Sector
+    /// end rays are sent with the binding, not recomputed from screen pixels.
+    pub fn ring(&mut self, key: u32, msg: M, label: &str, slices: &[(u32, u32)], selected: usize, dp: u32) {
+        let n = slices.len();
+        assert!((2..=32).contains(&n) && selected < n && !label.is_empty());
+        let side = dp.clamp(48, self.width().max(48));
+        let mut ends = [0u32; 32];
+        let mut total = 0u64;
+        for &(v, _) in slices { assert!(v != 0); total += v as u64; }
+        let mut sum = 0;
+        for (i, &(v, _)) in slices.iter().enumerate() {
+            sum += v as u64;
+            ends[i] = (sum * 65536 / total) as u32;
+        }
+        self.range(key, msg, "", selected as u32, n as u32 - 1);
+        let mut rays = [(0i16, 0i16); 32];
+        for i in 0..n { rays[i] = point(ends[i], 32767); }
+        self.ring_data(&rays[..n], label);
+        self.contents(side, &Element::Space);
+        let left = self.width().saturating_sub(side) / 2;
+        let mut arc = [Close; 132];
+        let mut start = 0;
+        for (i, &(_, color)) in slices.iter().enumerate() {
+            let span = ends[i] - start;
+            let steps = (span + 1023) / 1024;
+            let radius = if i == selected { 500 } else { 447 };
+            for j in 0..=steps {
+                let theta = start + span*j / steps.max(1);
+                let (x, y) = point(theta, radius);
+                arc[j as usize] = if j == 0 { Move(x+512,y+512) } else { Line(x+512,y+512) };
+                let (a, b) = point(theta, 298);
+                arc[(2*steps+1-j) as usize] = Line(a+512,b+512);
+            }
+            let last = (steps*2 + 2) as usize;
+            arc[last] = Close;
+            Vector { width: 1024, height: 1024, path: &arc[..last+1], mask: &[], brush: Brush::Solid(color),
+                     stroke: 0, blur: 0 }.write(self.part(55, left, side | side << 16));
+            start = ends[i];
+        }
+    }
+
+}

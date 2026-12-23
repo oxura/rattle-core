@@ -110,11 +110,42 @@ pub struct Panel {
     pub blur: u16,
     outline: Option<(u16, Brush)>,
     shadow: Option<Shadow>,
+    inner: Option<Shadow>,
+    bottom: Option<(u32, u32)>,
+    continuous: bool,
 }
 
 impl Panel {
     pub fn new(radius: u16, fill: Brush) -> Self {
-        Self { radius, fill, blur: 0, outline: None, shadow: None }
+        Self { radius, fill, blur: 0, outline: None, shadow: None,
+               inner: None, bottom: None, continuous: false }
+    }
+
+    /// A two-by-two color mesh. Arguments follow reading order in physical
+    /// space: top left, top right, bottom left, bottom right.
+    pub fn mesh(radius: u16, a: u32, b: u32, c: u32, d: u32) -> Self {
+        Self { bottom: Some((c, d)), ..Self::new(radius, Brush::Linear(a, b)) }
+    }
+
+    pub fn background(mut self, color: u32) -> Self {
+        self.fill = Brush::Solid(color);
+        self.bottom = None;
+        self
+    }
+
+    /// A fourth-order superellipse joins each straight edge at zero curvature.
+    pub fn continuous(mut self) -> Self { self.continuous = true; self }
+
+    pub fn inner_shadow(mut self, s: Shadow) -> Self { self.inner = Some(s); self }
+
+    fn cast<M: Copy>(&self, ui: &mut Screen<M>, xy: u32, size: u32, s: Shadow, inner: bool) {
+        if s.color >> 24 == 0 || s.x == 0 && s.y == 0 && s.softness == 0 && s.spread <= 0 { return; }
+        let out = ui.part(61, xy, size);
+        out.word(s.color);
+        out.word(self.radius as u32 | (s.softness as u32) << 16);
+        out.word(s.x as u16 as u32 | (s.y as u16 as u32) << 16);
+        out.word(s.spread as u16 as u32 | (inner as u32) << 16);
+        if self.continuous { out.byte(1); }
     }
 
     /// Corner and blur radii in dp. Pass transparent ARGB for untinted blur.
@@ -138,20 +169,22 @@ impl Panel {
         let size = rect.w | rect.h << 16;
         let radius = self.radius as u32;
         let (width, brush) = if foreground {
+            if let Some(s) = self.inner { self.cast(ui, xy, size, s, true); }
             let Some((width, brush)) = self.outline else { return; };
             if width == 0 { return; }
             (width, brush)
         } else {
             if self.blur != 0 {
-                ui.part(59, xy, size).word(radius | (self.blur as u32) << 16);
+                let out = ui.part(59, xy, size);
+                out.word(radius | (self.blur as u32) << 16);
+                if self.continuous { out.byte(1); }
             }
-            if let Some(s) = self.shadow && s.color >> 24 != 0
-                && (s.x != 0 || s.y != 0 || s.softness > 0 || s.spread > 0) {
-                let out = ui.part(61, xy, size);
-                out.word(s.color);
-                out.word(radius | (s.softness as u32) << 16);
-                out.word(s.x as u16 as u32 | (s.y as u16 as u32) << 16);
-                out.word(s.spread as u16 as u32);
+            if let Some(s) = self.shadow { self.cast(ui, xy, size, s, false); }
+            if let Some((c, d)) = self.bottom && let Brush::Linear(a, b) = self.fill {
+                let out = ui.part(74, xy, size);
+                out.word(a); out.word(b); out.word(c); out.word(d);
+                out.word(radius | (self.continuous as u32) << 16);
+                return;
             }
             (0, self.fill)
         };
@@ -159,6 +192,7 @@ impl Panel {
         let out = ui.part(60, xy, size);
         brush.write(out);
         out.word(radius | (width as u32) << 16);
+        if self.continuous { out.byte(1); }
     }
 }
 
@@ -180,7 +214,7 @@ pub struct Vector<'a> {
 }
 
 impl<'a> Vector<'a> {
-    fn write(&self, out: &mut crate::Writer) {
+    pub(crate) fn write(&self, out: &mut crate::Writer) {
         assert!(self.width != 0 && self.height != 0 && self.path.len() + self.mask.len() <= 1024);
         assert!(matches!(self.path.first(), Some(Segment::Move(..))));
         assert!(self.mask.is_empty() || matches!(self.mask.first(), Some(Segment::Move(..))));
@@ -747,11 +781,27 @@ impl<'a, M: Copy> Screen<'a, M> {
     /// Native single-column list. Each (first index, height in dp) starts
     /// a new run, until the next boundary. Only visible items are drawn.
     pub fn variable_list(&mut self, count: usize, height: u32, changes: &[(usize, u32)]) {
+        self.variable_rows(count, 1, height, changes);
+    }
+
+    /// Changes are indexed by visual row, not by item. The last row may be
+    /// incomplete. Use grid_columns when deriving run boundaries from data.
+    pub fn variable_grid(&mut self, count: usize, min_width: u32, height: u32, changes: &[(usize, u32)]) {
+        self.variable_rows(count, self.grid_columns(min_width), height, changes);
+    }
+
+    pub fn grid_columns(&self, min_width: u32) -> u32 {
+        assert!((48..=65535).contains(&min_width));
+        (self.width() / self.scaled(min_width).max(48)).clamp(1, 8)
+    }
+
+    fn variable_rows(&mut self, count: usize, columns: u32, height: u32, changes: &[(usize, u32)]) {
         assert!(count <= 0x00ff_ffff && (48..=65535).contains(&height));
-        let out = self.part(68, count as u32, height);
+        let rows = (count + columns as usize - 1) / columns as usize;
+        let out = self.part(68, count as u32, height | ((columns - 1) << 16));
         let mut previous = 0;
         for &(index, next) in changes {
-            assert!(index > previous && index < count && (48..=65535).contains(&next));
+            assert!(index > previous && index < rows && (48..=65535).contains(&next));
             out.word(index as u32);
             out.word(next);
             previous = index;
@@ -762,8 +812,7 @@ impl<'a, M: Copy> Screen<'a, M> {
     /// The last row keeps its column widths. Large text reduces the column count.
     pub fn virtual_grid(&mut self, count: usize, min_width: u32, height: u32) {
         assert!(count <= 0x00ff_ffff && (48..=65535).contains(&height));
-        assert!((48..=65535).contains(&min_width));
-        let columns = (self.width() / self.scaled(min_width).max(48)).clamp(1, 8);
+        let columns = self.grid_columns(min_width);
         self.widget(65, count as u32, height | ((columns - 1) << 16), "");
     }
 

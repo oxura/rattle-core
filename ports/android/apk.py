@@ -48,8 +48,8 @@ KIT = ROOT / 'sdk/android/host'
 PACKAGED = KIT.parent.is_dir()
 HOST_STAMP = KIT.parent / 'host.sha256'
 TEXT_ROOT = OUT
-DEVICE = {'camera': 1, 'gallery': 2, 'notifications': 4, 'location': 8, 'maps': 16, 'accessibility': 32}
-BRIDGE = [PORT / 'src/DeviceActivity.java', PORT / 'src/SceneAccess.java']
+DEVICE = {'camera': 1, 'gallery': 2, 'notifications': 4, 'location': 8, 'maps': 16, 'accessibility': 32, 'haptics': 64, 'rich_text': 128}
+BRIDGE = [PORT / 'src/DeviceActivity.java', PORT / 'src/SceneAccess.java', PORT / 'src/EditTools.java']
 CAPABILITIES = frozenset(('sqlite', 'internet', 'cleartext', *DEVICE))
 sys.path.insert(0, str(ROOT / 'ports/arm64'))
 import build as arm64

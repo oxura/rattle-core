@@ -28,6 +28,7 @@ with TemporaryDirectory() as folder:
     exe = work / 'animation'
     apk.run(apk.clang(apk.ARM), '-std=gnu23', '-O2', '-Wall', '-Wextra', '-Werror', '-static', '-DNATIVE_ACTIVITY',
             '-I', apk.NDK_ROOT / 'sources/android/native_app_glue', TESTS / 'animation.c', work / 'program',
+            '-Wl,--wrap=rattle_alloc,--wrap=rattle_realloc',
             apk.PORT / 'bridge.c', '-o', exe)
     subprocess.run(dev.SANDBOX + ['--ro-bind', shutil.which('qemu-aarch64-static'), '/qemu',
                                  '--ro-bind', exe, '/animation', '/qemu', '-cpu', 'cortex-a53', '/animation'],

@@ -10,8 +10,13 @@ fn describe(bytes: &mut Vec<u8>, page: &Page, row: &Row) -> Option<()> {
     let mut parts = page.parts(row);
     if matches!(row.kind, 42 | 49 | 69) {
         let (_, _, _, meta) = record(&mut parts)?;
-        if row.kind == 42 { bytes.extend_from_slice(meta.get(8..)?); }
-        else if row.kind == 69 { bytes.extend_from_slice(meta); }
+        if row.kind == 42 {
+            let offset = if meta.get(8) == Some(&255) { 10 + *meta.get(9)? as usize * 4 } else { 8 };
+            bytes.extend_from_slice(meta.get(offset..)?);
+        }
+        else if row.kind == 69 {
+            if !meta.is_empty() { bytes.extend_from_slice(meta); return Some(()); }
+        }
         else {
             let n = word(meta.get(4..8)?) as usize;
             bytes.extend_from_slice(meta.get(8..8+n)?);
@@ -19,7 +24,7 @@ fn describe(bytes: &mut Vec<u8>, page: &Page, row: &Row) -> Option<()> {
             let text = meta.get(8+n..end)?;
             if !text.is_empty() { bytes.extend_from_slice(b", "); bytes.extend_from_slice(text); }
         }
-        return Some(());
+        if row.kind != 69 { return Some(()); }
     }
     let start = bytes.len();
     while !parts.is_empty() {
@@ -54,10 +59,11 @@ pub fn snapshot(bytes: &mut Vec<u8>, h: &Host, p: &Page, pull: i32, focus: u32) 
     }
     for row in &p.rows {
         let bar = row.kind == 45;
-        let y = if bar { bottom } else { origin + row.top - p.scroll };
+        let (start, end) = p.bounds(row, h);
+        let y = if bar { bottom } else { origin + start - p.scroll };
         let lo = if row.header { heading.max(top) } else { y.max(content_top) };
         let hi = if row.header { covered.min(bottom) } else {
-            (y + row.bottom - row.top).min(if bar { h.height } else { bottom })
+            (y + end - start).min(if bar { h.height } else { bottom })
         };
         if hi <= lo { continue; }
         let column = p.column(row);

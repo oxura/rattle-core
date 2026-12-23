@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Observe packed scene instances and compositor commands at the Vulkan FFI.
 #include <assert.h>
+#include <time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +42,17 @@ bool rattle_edit(struct host *host, uint32_t token, const uint8_t *title, uint32
     editor_token = token;
     return true;
 }
+static unsigned allocations, progress;
+extern void *__real_rattle_alloc(size_t, size_t);
+extern void *__real_rattle_realloc(void *, size_t, size_t, size_t);
+void *__wrap_rattle_alloc(size_t size, size_t align) {
+    ++allocations;
+    return __real_rattle_alloc(size, align);
+}
+void *__wrap_rattle_realloc(void *ptr, size_t old, size_t size, size_t align) {
+    ++allocations;
+    return __real_rattle_realloc(ptr, old, size, align);
+}
 static unsigned masks, photos;
 static bool ready;
 void *rattle_images(struct host *host) { assert(host == &h); return host; }
@@ -50,7 +62,12 @@ uint64_t rattle_photo(void *p, uint64_t, const uint8_t *name, unsigned n) {
     assert(p == &h && n == 4 && !memcmp(name, "lake", n));
     return ready ? 1 : 0;
 }
-uint64_t rattle_mask(struct host *host, const uint8_t *s, unsigned n, unsigned, int width) {
+uint64_t rattle_mask(struct host *host, const uint8_t *s, unsigned n, unsigned style, int width) {
+    if (style & (1u << 31)) {
+        assert((style & (1u << 30)) && n == 53);
+        progress = (style >> 14) & 16383;
+        return ((uint64_t)(style & 16383) << 16) | (unsigned)width;
+    }
     assert(host == &h && n == 8 && !memcmp(s, "Shipping", 8));
     ++masks;
     unsigned w = h.font == 100 ? 60 : 75;
@@ -144,11 +161,17 @@ static void press(void) {
     assert(event(12, 50, 52) == 3);
 }
 static void page(unsigned id) { assert(event(16, id, 0) == 3); }
-static void tick(unsigned ms, bool running) {
+static void tick_at(unsigned ms, bool running, unsigned line) {
     h.now += ms;
     frame = (struct sample){0};
-    assert(event(6, 0, 0) == (running ? 3 : 1));
+    uint64_t result = event(6, 0, 0);
+    if (result != (running ? 3 : 1)) {
+        fprintf(stderr, "Frame at line %u: expected %s, got %llu\n", line, running ? "motion" : "idle",
+                (unsigned long long)result);
+        abort();
+    }
 }
+#define tick(ms, running) tick_at(ms, running, __LINE__)
 static void at(float x) {
     assert(frame.alpha && frame.x > x - 0.1f && frame.x < x + 0.1f);
 }
@@ -351,6 +374,51 @@ static void scheduling(void) {
     ready = true;
     tick(35, false); // the worker notification supplies this frame
     assert(photos == 1);
+}
+
+static void components(void) {
+    h.animate = 1;
+    h.font = 100;
+    page(37); tick(0, false);
+    page(38); tick(100, true);
+    assert(frame.top == 62 && frame.height == 110);
+    assert(snapshot()[10] == 52); // B is first in layout but still moving from 92 to 12
+    assert(event(10, 100, 150) == 3 && event(12, 100, 150) == 3);
+    assert(snapshot()[1] == 101); // overlapping rows: last painted wins
+    page(37); tick(0, false);
+    page(38); tick(50, true);
+    float interrupted = frame.top;
+    page(37); tick(0, true);
+    assert(frame.top == interrupted);
+    h.animate = 0;
+    tick(0, false);
+    assert(frame.top == 12 && frame.height == 80);
+    page(39); tick(0, false);
+    assert(event(10, 490, 227) == 3 && event(12, 490, 227) == 3);
+    tick(0, false); assert(frame.route == 103);
+    page(39); tick(0, false);
+    assert(event(9, 123, 0) == 3 && event(9, 66, 0) == 3);
+    tick(0, false); assert(frame.route == 50100);
+    page(40); tick(0, false);
+    assert(snapshot()[3] == 4);
+    assert(event(10, 150, 620) && event(12, 150, 477));
+    tick(0, false);
+    const uint32_t *nodes = snapshot();
+    assert(nodes[3] == 4 && nodes[10] == 720 - 260 + 48);
+    assert(event(21, 0, 65539) == 3 && snapshot()[3] != 4);
+    h.animate = 1;
+    page(42); tick(100, true); assert(snapshot()[1] == 42 && progress == 5000);
+    tick(100, false); assert(progress == 10000);
+    page(43); tick(60, true); tick(1200, false); // placeholders must go idle
+    page(38); tick(0, false); // the first mount has no previous positions
+    for (unsigned i = 0; i < 8; ++i) { page(37 + (i & 1)); tick(100, true); tick(100, false); }
+    const unsigned warm = allocations;
+    const clock_t start = clock();
+    for (unsigned i = 0; i < 500; ++i) { page(37 + (i & 1)); tick(100, true); tick(100, false); }
+    const double us = (clock() - start) * 1e6 / CLOCKS_PER_SEC / 500;
+    printf("View: 500 two-action reorders + 1000 frames, %u Rattle allocations, %.2f us CPU/reorder under QEMU\n",
+           allocations - warm, us);
+    assert(allocations == warm);
 }
 
 int main(void) {
@@ -562,6 +630,7 @@ int main(void) {
     assert(event(15, editor_token, UINT32_MAX) == 1);
     interaction();
     scheduling();
+    components();
     assert(event(8, 0, 0) == 1);
     free(h.engine);
     free(h.model);

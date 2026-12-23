@@ -13,7 +13,7 @@ struct draft {
     uint32_t token, title_n, value_n, limit;
     int x, y, width, height, padding, action_width, action_height, font;
     int tap_x, tap_y, start, end, input;
-    bool search, multiline, dark, rtl;
+    bool search, multiline, rich, motion, dark, rtl;
     uint8_t bytes[];
 };
 
@@ -55,6 +55,8 @@ bool rattle_edit(struct host *h, uint32_t token, const uint8_t *title, uint32_t 
     // Raw hints do not install a KeyListener that could silently rewrite
     // an invalid paste into a different, valid value.
     int input = 0;
+    bool rich = mode == 16;
+    if (rich) mode = 2;
     switch (mode) {
         case 0: case 1: case 2: break;
         case 3: input = 2; break;      // number
@@ -80,7 +82,8 @@ bool rattle_edit(struct host *h, uint32_t token, const uint8_t *title, uint32_t 
         .action_width = button, .action_height = stacked ? target : 0,
         .font = (14 * h->font + 50) / 100, .search = mode == 1, .multiline = mode == 2,
         .tap_x = bounds[4], .tap_y = bounds[5], .start = bounds[6], .end = bounds[7],
-        .input = input, .dark = h->dark, .rtl = bounds[8] != 0
+        .input = input, .dark = h->dark, .rtl = bounds[8] != 0,
+        .rich = rich, .motion = h->animate != 0
     };
     if (title_n) memcpy(d->bytes, title, title_n);
     if (value_n) memcpy(d->bytes + title_n, value, value_n);
@@ -209,6 +212,13 @@ static void show(struct host *h, JNIEnv *e) {
         CHECK(VOID(content, add, row, layout));
     }
 
+    int extra = d->action_height;
+#ifdef RATTLE_DEVICE
+    if (d->rich && (RATTLE_DEVICE & 128)) extra += d->action_height;
+    jclass type = (*e)->GetObjectClass(e, activity);
+    CHECK(VOID(activity, METHOD(type, "enhanceEditor", "(Landroid/widget/EditText;Landroid/widget/LinearLayout;IZZ)V"),
+               field, content, d->action_height, d->rich && (RATTLE_DEVICE & 128), d->motion));
+#endif
     // RadioGroup supplies the OS checked-change listener. Borderless actions
     // latch a choice for touch, keyboard and accessibility clicks alike.
     for (int id = CANCEL; id <= SUBMIT; ++id) {
@@ -247,7 +257,7 @@ static void show(struct host *h, JNIEnv *e) {
     CHECK(VOID(host, METHOD(window, "setWindowAnimations", "(I)V"), 0));
     CHECK(VOID(host, METHOD(window, "setSoftInputMode", "(I)V"), 0x15)); // RESIZE | ALWAYS_VISIBLE
     CHECK(VOID(host, METHOD(window, "setGravity", "(I)V"), 0x33)); // TOP | LEFT
-    CHECK(VOID(host, METHOD(window, "setLayout", "(II)V"), d->width, d->height + d->action_height));
+    CHECK(VOID(host, METHOD(window, "setLayout", "(II)V"), d->width, d->height + extra));
     CHECK(layout = OBJ(host, METHOD(window, "getAttributes", "()Landroid/view/WindowManager$LayoutParams;")));
     CHECK((*e)->SetIntField(e, layout, (*e)->GetFieldID(e, attributes, "x", "I"), d->x));
     CHECK((*e)->SetIntField(e, layout, (*e)->GetFieldID(e, attributes, "y", "I"), d->y));

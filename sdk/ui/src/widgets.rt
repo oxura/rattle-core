@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Native widgets. All mutable state, including the selected date, stays in
+//! the application. The host never retains a callback or pointer to a model.
+use crate::{Gesture, GesturePhase, Screen, Text as Buffer};
+use crate::controls::{Button, Overlay, Theme, solid};
+use crate::motion::{Animation, Motion};
+use crate::scene::{Align::*, Brush, Cell, Element, Element::*, Panel as Paint, Style, Symbol};
+use crate::screen::PRESS;
+use crate::view::Label;
+
+const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"];
+const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+fn days(year: u32, month: u32) -> u32 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
+pub fn valid_date(date: u32) -> bool {
+    let y = date / 10000;
+    let m = date / 100 % 100;
+    (1..=9999).contains(&y) && (1..=12).contains(&m) && (1..=days(y,m)).contains(&(date % 100))
+}
+
+/// Gregorian month step. Clamp to the last valid day, never roll into March.
+pub fn month_step(date: u32, next: bool) -> u32 {
+    assert!(valid_date(date));
+    let index = (date / 10000 - 1) * 12 + date / 100 % 100 - 1;
+    let target = if next { (index + 1).min(119987) } else { index.saturating_sub(1) };
+    let (y,m) = (target / 12 + 1, target % 12 + 1);
+    y*10000 + m*100 + (date % 100).min(days(y,m))
+}
+
+pub fn clock(minutes: u32) -> Buffer<5> {
+    assert!(minutes < 1440);
+    let mut text = Buffer::number(if minutes < 600 { "0" } else { "" }, minutes / 60, ":").unwrap();
+    let m = minutes % 60;
+    text.push(Buffer::<2>::number(if m < 10 { "0" } else { "" }, m, "").unwrap().as_str());
+    text
+}
+
+impl<'a, M: Copy> Screen<'a, M> {
+    /// Visible heights from shortest to tallest, then the full content height.
+    pub fn sheet_stops(&mut self, id: u32, t: Theme, stops: &[u32]) {
+        assert!(!stops.is_empty() && (48..=65535).contains(&stops[0]));
+        self.overlay(id, t, Overlay::Sheet);
+        let out = self.part(66, stops[0], 0);
+        for i in 1..stops.len() {
+            assert!(stops[i] > stops[i-1] && stops[i] <= 65535);
+            out.word(stops[i]);
+        }
+    }
+
+    pub fn context_menu(&mut self, id: u32, key: u32, t: Theme, title: &str, choices: &[(M, &str)], cancel: M) {
+        self.overlay(id, t, Overlay::Dialog);
+        self.panel(key, self.scaled(40), &Label::new(title, t.ink).size(18).bold().align(Center).build());
+        for (i, &(msg, name)) in choices.iter().enumerate() {
+            self.action_button(key+1+i as u32, msg, t, Button::Secondary, name);
+        }
+        self.action_button(key+1+choices.len() as u32, cancel, t, Button::Cancel, "Cancel");
+    }
+
+    /// Last row on the page. One focusable target per destination.
+    pub fn floating_navigation(&mut self, key: u32, t: Theme, selected: usize, choices: &[(M, &str)]) {
+        let n = choices.len() as u32;
+        assert!(selected < choices.len() && self.width() >= n*48);
+        let height = self.scaled(24).max(32) + 40;
+        self.widget(76, t.surface, 0, "");
+        for (i, &(msg, label)) in choices.iter().enumerate() {
+            let active = i == selected;
+            let color = if active { t.on_accent } else { t.ink };
+            let text = Label::new(label, color).size(14).bold().align(Center).build();
+            let fill = if active { t.accent } else { 0 };
+            self.control(if active { 173 } else { 45 }, key+i as u32, "", PRESS, msg);
+            self.cell(i as u32, n, height, &Inset(5, 13, &Surface(solid(fill, 128), &text)));
+        }
+    }
+
+    pub fn expandable(&mut self, key: u32, msg: M, t: Theme, label: &str, expanded: bool, body: &Element) {
+        let open = if expanded { "Hide" } else { "Show" };
+        let fields = [Label::new(label,t.ink).bold().cell(0),
+            Label::new(open,t.accent).size(14).align(End).cell(self.scaled(48))];
+        let title = Row(6, &fields);
+        let lines = [Cell(self.scaled(26), title), Cell(0, Inset(0, 5, body))];
+        let card = Inset(0, 5, &Surface(solid(t.surface,t.radius), &Inset(16, 12,
+            &Column(0, &lines[..if expanded { 2 } else { 1 }]))));
+        self.reflow(Animation::spring(520, 45));
+        self.control(if expanded { 197 } else { 69 }, key, if expanded { "" } else { label }, PRESS, msg);
+        self.contents(self.measure(self.width(), &card).max(48), &card);
+    }
+
+    /// One press action also offers the non-drag alternative. Use Horizontal
+    /// capture, commit with Gesture::swipe_action on release, discard on cancel.
+    pub fn dismissible(&mut self, key: u32, msg: M, sample: Option<Gesture>, height: u32, body: &Element) {
+        let width = self.width();
+        let mut opacity = 255;
+        if let Some(g) = sample && matches!(g.phase, GesturePhase::Drag) {
+            let distance = if g.dx < 0.0 { -g.dx } else { g.dx } as u32;
+            opacity = 255 - (distance.min(width)*180 / width) as u8;
+        }
+        let pose = Motion { x: 0, y: 0, width, height, scale: 100, opacity };
+        self.gesture_panel(key, msg, height, pose, Animation::spring(560, 43), sample, body);
+    }
+
+    /// Bounded entrance rather than a perpetual idle animation.
+    pub fn skeleton(&mut self, key: u32, t: Theme, lines: u32) {
+        for i in 0..lines {
+            let width = self.width() * if i+1 == lines { 58 } else { 94 } / 100;
+            let pose = Motion { x: 0, y: 0, width, height: 28, scale: 100, opacity: 255 };
+            self.enter_panel(key+i, 28, Motion { opacity: 0, y: 6, ..pose }, pose,
+                Animation::spring(490, 44).stagger(i, 42),
+                &Inset(0, 6, &Panel(&Paint::new(8, Brush::Linear(t.track, t.surface)), &Space)));
+        }
+    }
+
+    /// Native selection, undo and composition; commit inline markup as UTF-8.
+    /// Set rich_text = true in the Android project to enable the style bar.
+    pub fn rich_editor<const N: usize>(&mut self, key: u32, msg: M, t: Theme, title: &str, value: &Buffer<N>) {
+        assert!(N > 0 && N <= 16384 && !title.is_empty() && title.len() <= 1024);
+        let fields = [Label::new(title, t.accent).size(14).bold().cell(self.scaled(22)),
+            Label::new(value.as_str(), t.ink).lines(3).cell(0)];
+        self.editor_data(key, msg, title, value.as_str(), N as u32, 16);
+        self.contents(self.scaled(94)+42, &Inset(0, 5, &Surface(solid(t.surface,t.radius),
+            &Inset(16, 12, &Column(6, &fields)))));
+    }
+
+    /// Three controls: the displayed local time, then hour and minute ranges.
+    pub fn time_picker(&mut self, key: u32, hour: M, minute: M, t: Theme, minutes: u32) {
+        self.panel(key, self.scaled(50), &Label::new(clock(minutes).as_str(), t.ink).size(30).bold().align(Center).build());
+        for (i, (label, msg, value, max)) in [("Hour",hour,minutes/60,23), ("Minute",minute,minutes%60,59)].iter().enumerate() {
+            let k = key+1+i as u32*2;
+            self.panel(k, self.scaled(20), &Element::Text(Style::Note, Start, t.muted, label));
+            self.slider(k+1, *msg, t, label, *value, *max);
+        }
+    }
+
+    /// Monday-first, integer YYYYMMDD. Reserve 52 consecutive stable keys.
+    /// Below seven comfortable targets, use a wrapped list with weekday names.
+    pub fn calendar(&mut self, key: u32, t: Theme, date: u32, pick: impl Fn(u32) -> M) {
+        assert!(valid_date(date));
+        let y = date/10000;
+        let m = date/100%100;
+        let d = date%100;
+        let mut header = Buffer::<20>::new(MONTHS[(m-1) as usize]).unwrap();
+        header.push(Buffer::<6>::number(" ", y, "").unwrap().as_str());
+        self.panel(key, self.scaled(40), &Label::new(header.as_str(), t.ink).size(20).bold().align(Center).build());
+        let height = self.scaled(26).max(48);
+        for (i, &(title, icon)) in [("Previous",Symbol::Back), ("Next",Symbol::Next)].iter().enumerate() {
+            let fields = [Cell(28, Icon(icon,t.accent)), Label::new(title,t.accent).size(14).cell(0)];
+            self.control(33, key+1+i as u32, "", PRESS, pick(month_step(date, i==1)));
+            self.cell(i as u32, 2, height, &Inset(4, 0, &Row(4, &fields)));
+        }
+        let mut offset = (y-1)*365 + (y-1)/4 - (y-1)/100 + (y-1)/400;
+        for i in 1..m { offset += days(y,i); }
+        offset %= 7;
+        let wide = self.width() >= 7*self.scaled(32).max(48);
+        let n = if wide { 7 } else { (self.width() / self.scaled(76).max(76)).clamp(1,4) };
+        if wide {
+            for i in 0..7 {
+                self.widget(23, key+3+i, 0, "");
+                self.cell(i, n, self.scaled(28), &Label::new(DAYS[i as usize],t.muted).size(12).align(Center).build());
+            }
+        }
+        let before = if wide { offset } else { 0 };
+        let last = days(y,m) + before;
+        for i in 0..(last+n-1)/n*n {
+            if i < before || i >= last {
+                self.widget(23, key+10+i, 0, "");
+                self.cell(i%n, n, height, &Space);
+                continue;
+            }
+            let day = i-before+1;
+            let mut label = Buffer::<8>::empty();
+            if !wide { label.push(DAYS[((offset+day-1)%7) as usize]); label.push(" "); }
+            label.push(Buffer::<2>::number("",day,"").unwrap().as_str());
+            let active = day == d;
+            let text = Label::new(label.as_str(), if active { t.on_accent } else { t.ink }).size(14).align(Center).build();
+            self.control(if active { 172 } else { 44 }, key+10+i, "", PRESS, pick(date-d+day));
+            self.cell(i%n, n, height, &Inset(3,3, &Surface(solid(if active { t.accent } else { 0 },24), &text)));
+        }
+    }
+}

@@ -152,6 +152,12 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.scene_action(key, message, false, slot_height, root);
     }
 
+    /// Animate the next full-width row from its previous position and size.
+    /// Movement is tracked by key, not by position in the frame.
+    pub fn reflow(&mut self, animation: Animation) {
+        self.widget(73, animation.spec(), animation.parameters, "");
+    }
+
     fn pose(&mut self, target: Motion, animation: Animation) {
         let xy = target.x as u16 as u32 | ((target.y as u16 as u32) << 16);
         let size = target.width.min(65535) | (target.height.min(65535) << 16);

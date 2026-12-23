@@ -77,7 +77,8 @@ final class SceneAccess extends View implements AccessibilityManager.Accessibili
             value = data.getInt();
             max = data.getInt();
             int len = data.getInt();
-            label = new String(data.array(), data.position(), len, StandardCharsets.UTF_8);
+            String source = new String(data.array(), data.position(), len, StandardCharsets.UTF_8);
+            label = kind == 49 && value == 16 ? EditTools.preview(source).toString() : source;
             data.position(data.position() + len);
         }
         String role() {

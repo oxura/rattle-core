@@ -56,7 +56,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Opt-in Android callbacks. No application classes, views or model state. */
 public final class DeviceActivity extends NativeActivity {
     private static final int CAMERA = 1, GALLERY = 2, NOTIFY = 3, LOCATION = 4, MAP = 5,
-            COARSE = 6, FINE = 7, NOTIFICATIONS = 8, REMOVE = 10;
+            COARSE = 6, FINE = 7, NOTIFICATIONS = 8, REMOVE = 10, HAPTIC = 11;
     private static final int DONE = 0, INVALID = 1, DENIED = 2, CANCELLED = 3, UNAVAILABLE = 4,
             TOO_LARGE = 5, STORAGE = 6, APPROXIMATE = 8, GRANTED = 9, PHOTO = 10, ROUGH = 11, PRECISE = 12;
     private static final int LIMIT = 8 << 20;
@@ -107,6 +107,14 @@ public final class DeviceActivity extends NativeActivity {
             access = new SceneAccess(this, channel);
             addContentView(access, new android.view.ViewGroup.LayoutParams(-1, -1));
         });
+    }
+
+    // JNI on the renderer thread: immutable input, no View or Activity state.
+    private static CharSequence previewNote(String text) { return EditTools.preview(text); }
+
+    private void enhanceEditor(android.widget.EditText field, android.widget.LinearLayout root,
+                               int height, boolean rich, boolean motion) {
+        EditTools.install(field, root, height, rich, motion);
     }
 
     private void publishAccess(int a, int b, byte[] scene) {
@@ -197,6 +205,10 @@ public final class DeviceActivity extends NativeActivity {
             switch (op) {
                 case COARSE: case FINE: case NOTIFICATIONS: permission(true); break;
                 case LOCATION: locate(); break;
+                case HAPTIC:
+                    finish(getWindow().getDecorView().performHapticFeedback(
+                            android.view.HapticFeedbackConstants.CLOCK_TICK) ? DONE : UNAVAILABLE);
+                    break;
                 case NOTIFY:
                     finish(postNotification(new String(a, StandardCharsets.UTF_8), new String(b, StandardCharsets.UTF_8)));
                     break;

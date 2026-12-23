@@ -14,10 +14,18 @@ flat in vec2 extent;
 flat in vec4 firstColor;
 flat in vec4 lastColor;
 flat in vec4 effect;
+flat in vec4 lowerLeft;
+flat in vec4 lowerRight;
+flat in float continuous;
 out vec4 outColor;
 float distanceToPanel(vec2 p) {
     vec2 q = abs(p) - extent;
-    return (min(q.x, q.y) <= 0.0 ? max(q.x, q.y) : length(q)) - effect.x;
+    if (min(q.x, q.y) <= 0.0) return max(q.x, q.y) - effect.x;
+    if (continuous > 0.5) {
+        vec2 square = q * q;
+        return sqrt(sqrt(dot(square, square))) - effect.x;
+    }
+    return length(q) - effect.x;
 }
 float coverage(float d) { return 1.0 - smoothstep(-0.65, 0.65, d); }
 
@@ -29,7 +37,16 @@ vec4 brush(float mode, vec2 uv) {
 
 void main() {
     vec4 color = firstColor;
-    if (effect.w == 6.0) {
+    if (effect.w == 8.0) {
+        vec2 t = smoothstep(vec2(0.0), vec2(1.0), texel);
+        outColor = mix(mix(firstColor, lastColor, t.x), mix(lowerLeft, lowerRight, t.x), t.y)
+                 * coverage(distanceToPanel(local));
+        return;
+    } else if (effect.w == 7.0) {
+        float cutout = distanceToPanel(local - texel) + effect.z;
+        outColor = color * (coverage(distanceToPanel(local)) * smoothstep(0.0, 1.0, 0.5 + cutout * effect.y));
+        return;
+    } else if (effect.w == 6.0) {
         // Cut out the unshifted panel: translucent glass must not reveal
         // its own shadow. Spread dilates or erodes the rounded silhouette.
         float panel = distanceToPanel(local);

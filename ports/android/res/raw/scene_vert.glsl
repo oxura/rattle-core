@@ -33,12 +33,21 @@ flat out vec2 extent;
 flat out vec4 firstColor;
 flat out vec4 lastColor;
 flat out vec4 effect;
+flat out vec4 lowerLeft;
+flat out vec4 lowerRight;
+flat out float continuous;
+
+vec4 stopColor(vec2 pair) {
+    vec4 c = vec4(mod(pair.y, 256.0), floor(pair.x / 256.0), mod(pair.x, 256.0), floor(pair.y / 256.0)) / 255.0;
+    return vec4(c.rgb * c.a, c.a);
+}
 void main() {
     vec2 corner = vec2(VERTEX_ID & 1, VERTEX_ID >> 1);
     // Masks use real atlas dimensions. Zero dimensions leave the first
     // short free for a panel brush; 65535 marks a signed shadow payload.
     vec4 data = vec4(uv);
-    float mode = data.w == 65535.0 ? 6.0 : data.z == 0.0 ? data.x : 0.0;
+    float mode = data.w >= 65533.0 ? 65541.0 - data.w : data.z == 0.0 ? data.x : 0.0;
+    continuous = params.x < 0.0 ? 1.0 : 0.0;
     float spread = data.z - 32768.0;
     vec2 offset = mode == 6.0 ? data.xy - 32768.0 : vec2(0.0);
     float falloff = max(0.65, params.y * 2.5);
@@ -56,7 +65,7 @@ void main() {
     gl_Position.y = -gl_Position.y;
 #endif
     vec2 halfSize = 0.5 * rect.zw;
-    float radius = data.z > 0.0 && mode == 0.0 ? params.x : min(params.x, min(halfSize.x, halfSize.y));
+    float radius = data.z > 0.0 && mode == 0.0 ? params.x : min(abs(params.x), min(halfSize.x, halfSize.y));
     // Center once per vertex. The fragment shader needs only abs(p) and
     // the straight section of each side to evaluate the rounded distance.
     local -= halfSize;
@@ -76,8 +85,12 @@ void main() {
 #ifdef VULKAN
         texel.y = span - texel.y;
 #endif
-    } else if (mode == 6.0) {
-        texel = offset;
+    } else if (mode == 8.0) {
+        lowerLeft = stopColor(data.xy);
+        lowerRight = stopColor(vec2(data.z, params.y));
+        texel = corner;
+    } else if (mode == 6.0 || mode == 7.0) {
+        texel = data.xy - 32768.0;
         effect.yz = vec2(0.5 / falloff, spread);
     } else if (params.y < 0.0) {
         // Center crop is affine; compute it at four vertices, not per pixel.

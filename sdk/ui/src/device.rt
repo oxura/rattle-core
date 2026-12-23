@@ -26,6 +26,10 @@ pub fn permission(out: &mut Writer, permission: Permission) {
 pub fn camera(out: &mut Writer) { out.byte(1); }
 pub fn gallery(out: &mut Writer) { out.byte(2); }
 
+/// One selection tick. Requires haptics = true, not the VIBRATE permission.
+/// Android can decline it, including when touch feedback is disabled.
+pub fn haptic(out: &mut Writer) { out.byte(11); }
+
 /// Post or replace the app's local notification. No implicit permission prompt.
 /// The title is 1..=256 UTF-8 bytes and the body can contain up to 2048 bytes.
 pub fn notify(out: &mut Writer, title: &str, body: &str) {

@@ -72,7 +72,7 @@ impl Host {
 
 struct Runtime {
     display: Display,
-    nodes: Vec<u8>, access_stamp: Option<(u64, i32, i32, u32, i32)>,
+    nodes: Vec<u8>, access_stamp: Option<(u64, i32, i32, u32, i32, bool)>,
     page: Page, modal: Option<Page>,
     viewport: u32, initial: i64, persistent: bool, active: bool,
     handle: Option<i32>, pull: i32, stop: i32, entering: Option<Travel>,
@@ -81,7 +81,7 @@ struct Runtime {
     start_x: i32, drag: i32, turn: i32, rebound: Option<Travel>, remainder: i32,
     preview: Option<Page>, preview_direction: i32,
     editor: Option<u32>,
-    pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<(i32, u32)>, outside: bool,
+    pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<(i32, i32)>, outside: bool,
     velocity: i32, last: u32, // 1/64 px/s, monotonic milliseconds
 }
 
@@ -215,16 +215,16 @@ impl Runtime {
                 let old_layer = self.modal.as_ref().map(|p| p.id);
                 if matches!(data.first(), Some(46 | 47)) {
                     if self.page.step != 0 { return None; }
-                    let entering = self.modal.is_none() && !opening && h.animate != 0;
+                    let entering = self.modal.is_none() && !opening;
                     let mut modal = self.modal.take().unwrap_or_else(Page::new);
                     let header = frame::header(&mut data)?;
                     modal.read(&mut data, h, Some(header))?;
-                    if entering && modal.layer == 46 {
+                    if entering && modal.layer == 46 && h.animate != 0 {
                         self.stop = modal.collapsed(h);
                         self.pull = modal.view(h);
                         self.entering = Some(Travel::new(h.now, self.pull - self.stop, Animation::NAVIGATION));
                     } else {
-                        self.stop = self.stop.min(modal.collapsed(h));
+                        self.stop = if entering { modal.collapsed(h) } else { modal.nearest_stop(h, self.stop) };
                         self.pull = self.stop;
                         self.entering = None;
                     }
@@ -405,11 +405,34 @@ impl Runtime {
         let pos = (x - edge).clamp(0, width as i32) as u32;
         (pos * max + width/2) / width
     }
-    fn slider(&mut self, h: &Host, x: i32) -> Option<()> {
-        let i = self.top().rows.iter().position(|r| r.key == self.pressed && r.kind == 42)?;
-        let max = self.top().rows[i].max;
-        self.slide = Some((x, max));
-        self.action(h, i, self.slider_value(h, x, max))
+    fn slider(&mut self, h: &Host, x: i32, y: i32) -> Option<()> {
+        let p = self.top();
+        let i = p.rows.iter().position(|r| r.key == self.pressed && r.kind == 42)?;
+        let row = &p.rows[i];
+        let (_, _, _, data) = frame::record(&mut p.parts(row))?;
+        let value = if data.get(8) == Some(&255) {
+            let dx = x - h.width/2;
+            let dy = y - (p.origin(h) + row.top - p.scroll + (row.bottom - row.top)/2);
+            let diameter = (row.bottom - row.top) as i64;
+            let d = dx as i64 * dx as i64 + dy as i64 * dy as i64;
+            if d * 12 < diameter * diameter || d * 4 > diameter * diameter { return Some(()); }
+            // Clockwise ray ordering from the top, with no atan2 or
+            // trigonometric approximation in the input loop.
+            let half = |a: i32, b: i32| a < 0 || a == 0 && b > 0;
+            let mut selected = row.max;
+            for j in 0..row.max {
+                let at = 10 + j as usize * 4;
+                let ray = frame::word(data.get(at..at+4)?);
+                let a = ray as i16 as i32;
+                let b = (ray >> 16) as i16 as i32;
+                if half(dx,dy) < half(a,b) || half(dx,dy) == half(a,b) && dx*b > dy*a {
+                    selected = j;
+                    break;
+                }
+            }
+            selected
+        } else { self.slider_value(h, x, row.max) };
+        self.action(h, i, value)
     }
     fn scroll(&mut self, h: &Host, distance: i32) {
         let page = self.top_mut();
@@ -478,9 +501,8 @@ impl Runtime {
                 let row = &page.rows[i];
                 let kind = row.kind;
                 let token = row.token;
-                let max = row.max;
                 self.pressed = row.key;
-                if kind == 42 { self.slide = Some((x, max)); return Some(FRAME); }
+                if kind == 42 { self.slide = Some((x, y)); return Some(FRAME); }
                 if kind == 33 {
                     h.sample(x, y);
                     let density = h.dpi | (((self.top().scroll != 0) as u32) << 31);
@@ -505,7 +527,7 @@ impl Runtime {
                 let pull = self.pull;
                 // A tap on the preview expands without submitting a hidden field.
                 let tap = self.stop > 0 && (pull - self.stop).abs() < h.px(8);
-                self.stop = if !tap && pull > collapsed / 2 { collapsed } else { 0 };
+                self.stop = if tap { 0 } else { self.top().nearest_stop(h, pull) };
                 self.cancel(h)?;
                 if pull != self.stop && h.animate != 0 {
                     self.pull = pull;
@@ -514,16 +536,13 @@ impl Runtime {
             }
             return Some(FRAME);
         }
-        if let Some((previous, max)) = self.slide {
+        if let Some(previous) = self.slide {
             if op == 12 {
-                self.slider(h, x)?;
+                self.slider(h, x, y)?;
                 self.cancel(h)?;
             } else {
-                // Compare against the last queued sample, not the displayed
-                // value: a reversal before vsync must cancel the pending step.
-                if x == previous { return Some(OK); }
-                self.slide = Some((x, max));
-                if self.slider_value(h, previous, max) == self.slider_value(h, x, max) { return Some(OK); }
+                if previous == (x, y) { return Some(OK); }
+                self.slide = Some((x, y));
             }
             return Some(FRAME);
         }
@@ -683,7 +702,7 @@ impl Runtime {
             if self.handle.is_none() { self.pull = self.stop; }
         }
         if self.pointer < 0 && self.capture.is_some() { self.gesture(h, if h.animate == 0 { CANCEL } else { GLIDE })?; }
-        if let Some((x, _)) = self.slide { self.slider(h, x)?; }
+        if let Some((x, y)) = self.slide { self.slider(h, x, y)?; }
         if self.velocity != 0 {
             let elapsed = (h.now.wrapping_sub(self.last) as i32).clamp(0, 40);
             if elapsed > 0 { self.last = h.now; }
@@ -737,8 +756,9 @@ impl Runtime {
     fn accessibility(&mut self, h: &Host, force: bool) -> Option<u64> {
         if !self.active || !self.display.live() { return Some(0); }
         let page = self.modal.as_ref().unwrap_or(&self.page);
-        let stamp = (page.revision, page.scroll, self.pull, self.focused, h.height);
-        if !force && self.access_stamp == Some(stamp) { return Some(0); }
+        let moving = page.moving(h);
+        let stamp = (page.revision, page.scroll, self.pull, self.focused, h.height, moving);
+        if !force && !moving && self.access_stamp == Some(stamp) { return Some(0); }
         access::snapshot(&mut self.nodes, h, page, self.pull, self.focused)?;
         self.access_stamp = Some(stamp);
         Some(self.nodes.as_ptr() as u64)
@@ -747,7 +767,7 @@ impl Runtime {
     fn accessible_action(&mut self, h: &Host, key: u32, action: u32) -> Option<u64> {
         if !self.active || !self.display.live() || self.pointer >= 0 || self.editor.is_some() { return Some(OK); }
         let p = self.top();
-        if self.access_stamp != Some((p.revision, p.scroll, self.pull, self.focused, h.height)) { return Some(OK); }
+        if self.access_stamp != Some((p.revision, p.scroll, self.pull, self.focused, h.height, p.moving(h))) { return Some(OK); }
         if key == 0 {
             match action {
                 65537 => return self.key(h, 92, 0),

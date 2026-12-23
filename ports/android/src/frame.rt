@@ -343,6 +343,7 @@ pub struct Row {
     pub width: u32, pub height: u32, pub column: u32, pub columns: u32,
     pub top: i32, pub bottom: i32,
     pub image: bool, pub header: bool, pub shared: bool, meter: u16, motion: u16,
+    reflow: Option<Animation>,
     pub link: u32, pub arc: i16, pub cover: Cover, parts: Parts,
 }
 
@@ -356,12 +357,12 @@ struct Run { first: u32, offset: i32, height: u32, step: i32 }
 
 pub struct Page {
     pub id: u32, pub color: u32, pub layer: u8, pub rows: Vec<Row>,
-    pub back: Option<usize>, pub bar: i32, pub scroll: i32, pub extent: i32,
+    pub back: Option<usize>, pub bar: i32, pub floating: u32, pub scroll: i32, pub extent: i32,
     pub carousel: [u32; 2],
     pub rtl: bool,
     pub padding: i32, pub peek: i32, pub count: u32, pub step: i32, pub list_top: i32,
     pub first: u32, pub labels: Vec<usize>, pub text: Vec<u8>,
-    rich: u32, prefix: usize, runs: Vec<Run>,
+    rich: u32, prefix: usize, runs: Vec<Run>, stops: Vec<i32>,
     pub revision: u64, pub images: usize, pub groups: Vec<Group>,
     meters: Tracks<Value>, motions: Tracks<Transform>,
     commands: Vec<u8>,
@@ -369,10 +370,10 @@ pub struct Page {
 
 impl Page {
     pub fn new() -> Self {
-        Self { id: 0, color: 0, layer: 35, rows: Vec::new(), back: None, bar: 0, scroll: 0,
+        Self { id: 0, color: 0, layer: 35, rows: Vec::new(), back: None, bar: 0, floating: 0, scroll: 0,
                extent: 0, padding: 0, peek: 0, count: 0, step: 0, list_top: 0, first: 0,
                labels: Vec::new(), text: Vec::new(), commands: Vec::new(), revision: 0, images: 0,
-               rich: 0, prefix: 0, runs: Vec::new(), carousel: [0; 2], rtl: false,
+               rich: 0, prefix: 0, runs: Vec::new(), stops: Vec::new(), carousel: [0; 2], rtl: false,
                groups: Vec::new(), meters: Tracks::new(), motions: Tracks::new() }
     }
 
@@ -394,8 +395,20 @@ impl Page {
 
     pub fn motion(&self, row: &Row, h: &Host) -> (Transform, bool) {
         let (mut pose, _, running) = self.motions.items[row.motion as usize].sample(h);
+        if row.reflow.is_some() { pose.y -= row.top as f32 / h.dp(); }
         if self.rtl { pose.x = row.width as f32 - pose.width - pose.x; }
         (pose, running)
+    }
+
+    pub fn bounds(&self, row: &Row, h: &Host) -> (i32, i32) {
+        if row.reflow.is_none() { return (row.top, row.bottom); }
+        let (m, _) = self.motion(row, h);
+        let top = row.top + (m.y * h.dp()) as i32;
+        (top, top + (m.height * h.dp() + 0.5) as i32)
+    }
+
+    pub fn moving(&self, h: &Host) -> bool {
+        !self.motions.items.is_empty() && self.rows.iter().any(|r| r.reflow.is_some() && self.motion(r, h).1)
     }
 
     pub fn read(&mut self, data: &mut &[u8], h: &Host, header: Option<Header>) -> Option<()> {
@@ -418,6 +431,7 @@ impl Page {
             self.meters.begin(changed);
             self.motions.begin(changed);
             self.bar = 0;
+            self.floating = 0;
             self.back = None;
             self.carousel = [0; 2];
             self.rtl = h.rtl != 0;
@@ -439,10 +453,18 @@ impl Page {
             self.text.clear();
             self.padding = h.px(match self.layer { 46 => 28, 47 => 16, _ => 12 });
             self.peek = 0;
+            self.stops.clear();
             if self.layer == 46 && data.first() == Some(&66) {
                 let (_, peek, arg, extra) = record(data)?;
-                if !(48..=65535).contains(&peek) || arg != 0 || !extra.is_empty() { return None; }
+                if !(48..=65535).contains(&peek) || arg != 0 || extra.len() % 4 != 0 { return None; }
                 self.peek = h.px(peek);
+                let mut last = peek;
+                for bytes in extra.as_chunks::<4>().0 {
+                    let stop = word(bytes);
+                    if stop <= last || stop > 65535 { return None; }
+                    self.stops.push(h.px(stop));
+                    last = stop;
+                }
                 self.padding = h.px(48);
             }
         } else if self.step != 0 { return None; }
@@ -458,6 +480,11 @@ impl Page {
                     || !patch && index != 0 || data.first() != Some(&23) { return None; }
                 spec
             } else { 0 };
+            let reflow = if data.first() == Some(&73) {
+                let (_, spec, params, bytes) = record(data)?;
+                if !matches!(data.first(), Some(23 | 33 | 69 | 197)) { return None; }
+                Some(Animation::read(spec, params, bytes)?)
+            } else { None };
             let motion_target = if data.first() == Some(&53) {
                 let (_, xy, size, a) = record(data)?;
                 let (op, style, millis, b) = record(data)?;
@@ -494,6 +521,11 @@ impl Page {
             let kind = flags & 127;
             if kind == 17 { continue; }
             if self.step != 0 { return None; }
+            if kind == 76 {
+                if patch || self.layer != 35 || self.bar != 0 || !matches!(data.first(), Some(45 | 173)) { return None; }
+                self.floating = key;
+                continue;
+            }
             if kind == 52 {
                 if patch || self.layer != 35 || self.bar != 0 || key > 8 { return None; }
                 let slot = key as usize;
@@ -512,13 +544,15 @@ impl Page {
                     self.prefix = self.rows.len();
                     self.rich = token;
                     if kind == 68 {
-                        if token > 65535 || extra.len() % 8 != 0 { return None; }
-                        self.runs.push(Run { first: 0, offset: 0, height: token, step: h.px(token).max(1) });
+                        if extra.len() % 8 != 0 { return None; }
+                        let lines = (key + self.columns() - 1) / self.columns();
+                        let initial = token & 65535;
+                        self.runs.push(Run { first: 0, offset: 0, height: initial, step: h.px(initial).max(1) });
                         for pair in extra.as_chunks::<8>().0 {
                             let first = word(pair);
                             let height = word(&pair[4..]);
                             let last = self.runs.last()?;
-                            if first <= last.first || first >= key || !(48..=65535).contains(&height) { return None; }
+                            if first <= last.first || first >= lines || !(48..=65535).contains(&height) { return None; }
                             let offset = last.offset as i64 + (first - last.first) as i64 * last.step as i64;
                             if offset > 2147418111 { return None; }
                             self.runs.push(Run { first, offset: offset as i32, height, step: h.px(height).max(1) });
@@ -535,10 +569,12 @@ impl Page {
             if op != 25 || height == 0 || height > 65535 || size & 65535 == 0 { return None; }
             let column = size >> 16 & 255;
             let columns = (size >> 24) + 1;
-            if motion_target.is_some() && (key == 0 || (kind == 23) != (token == 0) || columns != 1) { return None; }
+            if (motion_target.is_some() || reflow.is_some()) && (key == 0 || (kind == 23) != (token == 0) || columns != 1) { return None; }
             let (value, max) = if kind == 42 {
                 if extra.len() < 8 { return None; }
                 (word(extra), word(&extra[4..]))
+            } else if kind == 49 {
+                (word(extra.get(..4)?) >> 16, 0)
             } else if header {
                 if columns != 1 || collapse & 65535 > height { return None; }
                 (collapse & 65535, collapse >> 16)
@@ -549,14 +585,22 @@ impl Page {
             // page offset cannot express that change.
             let mut image = header;
             let mut target = None;
+            let mut initial = None;
             let mut cover = Cover::EMPTY;
             let mut area = 0;
-            while matches!(data.first(), Some(26..=32 | 36..=41 | 50 | 51 | 55 | 59..=61)) {
+            while matches!(data.first(), Some(26..=32 | 36..=41 | 50 | 51 | 55 | 59..=61 | 74 | 75)) {
                 let offset = frame.len() - data.len() - start;
                 let (part, _, span, bytes) = record(data)?;
                 if matches!(part, 32 | 59 | 60) { cover.observe(&mut area, offset, part, span, bytes); }
                 if matches!(part, 50 | 59) { image = true; }
-                if part == 51 {
+                if part == 75 {
+                    if target.is_some() || bytes.len() < 25 { return None; }
+                    let spec = word(bytes);
+                    let to = Value { amount: spec & 32767, color: 0 };
+                    if to.amount > 10000 { return None; }
+                    target = Some((to, Animation::smooth(spec >> 16)));
+                    initial = Some(Value { amount: 0, color: 0 });
+                } else if part == 51 {
                     if target.is_some() || bytes.len() != 8 { return None; }
                     let spec = word(bytes);
                     let to = Value { amount: (spec & 65535).min(100) * 100, color: word(&bytes[4..]) };
@@ -576,7 +620,7 @@ impl Page {
                 meter = old.meter;
                 motion = old.motion;
                 self.images -= old.image as usize;
-                layout |= old.height != height;
+                layout |= old.height != height || reflow.is_some();
                 for group in &mut self.groups {
                     if group.start <= index && index < group.end { group.revision = self.revision; }
                 }
@@ -589,8 +633,8 @@ impl Page {
                 if kind == 45 { self.bar = h.px(height); }
                 else if self.bar != 0 { return None; }
             }
-            if target.is_some() || meter != NONE { meter = self.meters.bind(h, key, meter, target, None, None); }
-            if motion_target.is_some() || motion != NONE {
+            if target.is_some() || meter != NONE { meter = self.meters.bind(h, key, meter, target, None, initial); }
+            if reflow.is_none() && (motion_target.is_some() || motion != NONE) {
                 motion = self.motions.bind(h, key, motion, motion_target, release, entrance);
             }
             let storage = if !patch {
@@ -616,14 +660,13 @@ impl Page {
             };
             let row = Row { kind, key, token, checked: flags >= 128, value, max,
                 width: size & 65535, height, column, columns, top, bottom, image, header, shared,
-                link, arc, meter, motion, cover, parts: storage };
+                link, arc, meter, motion, reflow, cover, parts: storage };
             if patch { self.rows[index] = row; } else { self.rows.push(row); }
             index += 1;
         }
         if self.layer != 35 && (self.back.is_none() || self.bar != 0) { return None; }
         if !patch {
             self.meters.items.truncate(self.meters.used);
-            self.motions.items.truncate(self.motions.used);
             // The model reuses scratch on its next call. Retain just this
             // page, not the following modal, in one contiguous copy.
             self.commands.extend_from_slice(&frame[..frame.len() - data.len()]);
@@ -637,6 +680,13 @@ impl Page {
             if row.column != col || row.column >= row.columns { return None; }
             row.top = y;
             row.bottom = y + h.px(row.height);
+            if let Some(animation) = row.reflow {
+                // Keep the absolute content origin, not the viewport position:
+                // scrolling must not start or interrupt a layout animation.
+                let pose = Transform { x: 0.0, y: y as f32 / h.dp(), width: row.width as f32,
+                    height: row.height as f32, scale: 1.0, opacity: 255.0 };
+                row.motion = self.motions.bind(h, row.key | 0x80000000, row.motion, Some((pose, animation)), None, None);
+            }
             col += 1;
             if col == row.columns {
                 col = 0;
@@ -644,13 +694,14 @@ impl Page {
             }
         }
         if col != 0 { return None; }
+        if !patch { self.motions.items.truncate(self.motions.used); }
         self.list_top = y;
         for &key in &self.carousel {
             if key != 0 && !self.rows.iter().any(|row| row.key == key && row.kind == 33) { return None; }
         }
         let lines = (self.count + self.columns() - 1) / self.columns();
         let end = y as i64 + if let Some(last) = self.runs.last() {
-            last.offset as i64 + (self.count - last.first) as i64 * last.step as i64
+            last.offset as i64 + (lines - last.first) as i64 * last.step as i64
         } else { lines as i64 * self.step as i64 };
         if end > 2147418111 { return None; }
         self.extent = end as i32 + self.padding;
@@ -660,6 +711,15 @@ impl Page {
 
     pub fn collapsed(&self, h: &Host) -> i32 {
         if self.peek == 0 { 0 } else { (self.view(h) - self.peek).max(0) }
+    }
+
+    pub fn nearest_stop(&self, h: &Host, pull: i32) -> i32 {
+        let mut best = 0;
+        for &height in self.stops.iter().chain(core::iter::once(&self.peek)) {
+            let offset = (self.view(h) - height).clamp(0, self.collapsed(h));
+            if (offset - pull).abs() < (best - pull).abs() { best = offset; }
+        }
+        best
     }
 
     pub fn origin(&self, h: &Host) -> i32 {
@@ -699,11 +759,14 @@ impl Page {
         let local = y - self.origin(h);
         let view = self.view(h);
         if local < self.header_bounds(h).1 { return None; }
-        for (i, r) in self.rows.iter().enumerate() {
+        for (i, r) in self.rows.iter().enumerate().rev() {
             if r.token == 0 { continue; }
             if r.kind == 45 {
                 if local < view { continue; }
-            } else if local < 0 || local >= view || local + self.scroll < r.top || local + self.scroll >= r.bottom { continue; }
+            } else {
+                let (top, bottom) = self.bounds(r, h);
+                if local < 0 || local >= view || local + self.scroll < top || local + self.scroll >= bottom { continue; }
+            }
             if (x - edge) * r.columns as i32 / (h.width - 2 * edge) == self.column(r) as i32 { return Some(i); }
         }
         None
@@ -731,8 +794,9 @@ impl Page {
             let (spec, top, step) = if self.runs.is_empty() {
                 (self.rich, self.list_top + (i / columns) as i32 * self.step, self.step)
             } else {
-                let run = &self.runs[self.runs.partition_point(|r| r.first <= i) - 1];
-                (run.height, self.list_top + run.offset + (i-run.first) as i32 * run.step, run.step)
+                let line = i / columns;
+                let run = &self.runs[self.runs.partition_point(|r| r.first <= line) - 1];
+                (run.height | ((columns - 1) << 16), self.list_top + run.offset + (line-run.first) as i32 * run.step, run.step)
             };
             let mut data = h.bytes(h.model(28, i, spec) as usize)?;
             let (kind, size, height, _) = record(&mut data)?;
@@ -750,14 +814,14 @@ impl Page {
                 let (op, _, span, bytes) = record(&mut check)?;
                 if matches!(op, 32 | 59 | 60) { cover.observe(&mut area, offset, op, span, bytes); }
                 image |= matches!(op, 50 | 59);
-                if !matches!(op, 26..=32 | 36..=41 | 50 | 55 | 59..=61) { return None; }
+                if !matches!(op, 26..=32 | 36..=41 | 50 | 55 | 59..=61 | 74) { return None; }
             }
             if image { self.images += 1; }
 
             self.rows.push(Row { kind: 65, key: 0x0100_0000 + i, token: i + 1, checked: false,
                 value: 0, max: 0, width, height, column, columns, top, bottom: top + step,
                 image, header: false, shared: false, link: 0, arc: 0,
-                meter: NONE, motion: NONE, cover, parts: Parts::Edited(parts.to_vec()) });
+                meter: NONE, motion: NONE, reflow: None, cover, parts: Parts::Edited(parts.to_vec()) });
         }
         if begin < old { self.rows[self.prefix..].sort_unstable_by_key(|r| r.token); }
         self.first = begin;

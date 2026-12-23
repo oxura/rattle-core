@@ -5,6 +5,7 @@
 pub const MOTION: u32 = 11;
 pub const PANEL: u32 = 12;
 pub const SHADOW: u32 = 13;
+pub const MESH: u32 = 14;
 pub const BACKDROP: u32 = 5; // Panel brush tags 1..4 are the four SDK brushes.
 
 // Match scene_vert.glsl. A narrow kernel needs individual pixels. Broad
@@ -32,7 +33,7 @@ impl Row {
         q.w *= self.dx;
         q.h *= self.dy;
         // Alpha masks reuse the radius slot for a dimensionless brush tag.
-        if q.dimensions == 0 || kind == SHADOW { q.radius *= self.dy; }
+        if q.dimensions == 0 || kind == SHADOW || kind == MESH { q.radius *= self.dy; }
         match kind {
             3 => { // shadow
                 q.y += q.softness * self.dy * 0.6;
@@ -73,7 +74,8 @@ impl Row {
                 // offsets, spread and a sentinel outside the mask atlas.
                 let pixel = |n: u32, scale: f32| ((n as i16 as f32 * scale + 32768.5) as u32).min(65535);
                 q.atlas = pixel(q.atlas, self.dx) | pixel(q.atlas >> 16, self.dy) << 16;
-                q.dimensions = pixel(q.dimensions, self.dy) | 0xffff0000;
+                let tag = if q.dimensions >> 16 == 0 { 0xffff0000 } else { 0xfffe0000 };
+                q.dimensions = pixel(q.dimensions, self.dy) | tag;
                 q.softness *= self.dy;
                 if q.softness > 128.0 { q.softness = 128.0; }
             }
@@ -122,7 +124,7 @@ pub unsafe fn pack(data: *mut u8, bytes: u32) -> u32 {
                 row = Some(Row { x: *f, y: *f.add(1), dx: *f.add(2), dy: *f.add(3), zoom });
                 continue;
             }
-            if kind > SHADOW { return 0; }
+            if kind > MESH { return 0; }
             // Copy the whole input before storing to its overlapping output.
             let mut q = core::ptr::read(p.add(4) as *const Instance);
             if kind != 0 {
@@ -132,6 +134,13 @@ pub unsafe fn pack(data: *mut u8, bytes: u32) -> u32 {
                     let fade = |argb: u32| (argb & 0xffffff) | ((((argb >> 24) * opacity + 127) / 255) << 24);
                     q.from = fade(q.from);
                     q.to = fade(q.to);
+                    if kind == MESH { q.atlas = fade(q.atlas); q.dimensions = fade(q.dimensions); }
+                }
+                if kind == MESH {
+                    // Bottom stops use the four free atlas shorts. Carry the
+                    // displaced high short exactly in the unused stroke lane.
+                    q.softness = (q.dimensions >> 16) as f32;
+                    q.dimensions = 0xfffd0000 | (q.dimensions & 65535);
                 }
             }
             core::ptr::write(data.add(used as usize) as *mut Instance, q);

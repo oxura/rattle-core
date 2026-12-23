@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A local training week. Seed data is editable and never sent to a service.
+#![dialect(Rust)]
+use ui::{Application, Event, Gesture, Gestures, Reader, Reply, Screen, Text, Writer};
+use ui::controls::{Button, Theme};
+use ui::scene::{Align, Brush, Cell, Element as E, Family, Layer, Panel, Segment::*, Shadow, Vector};
+use ui::view::{Label, View};
+use ui::widgets::{clock, valid_date};
+
+const DAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const PINK: u32 = 0xfffd7262;
+const INK: u32 = 0xff20192b;
+const CREAM: u32 = 0xfffff6de;
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    Tab(usize), Day, Log, Menu, Close, Undo, Reset, Expand, Slice, Hide, Note,
+    Date(u32), Hour, Minute, Schedule,
+}
+
+pub struct App {
+    tab: usize, day: usize, week: [u32; 7], slice: usize,
+    expanded: bool, menu: bool, sheet: bool, hint: bool, drag: Option<Gesture>,
+    date: u32, minutes: u32, note: Text<512>,
+}
+
+fn colors(dark: bool) -> Theme {
+    if dark {
+        Theme { canvas: 0xff17141c, surface: 0xff292432, ink: CREAM, muted: 0xffc6bfca,
+            accent: 0xffff9887, on_accent: INK, track: 0xff504558, danger: PINK, radius: 20, gap: 10 }
+    } else {
+        Theme { canvas: 0xfff6f4ef, surface: 0xffffffff, ink: INK, muted: 0xff635d6e,
+            accent: 0xffaa3428, on_accent: 0xffffffff, track: 0xffe9dfd8, danger: 0xffa3281f, radius: 20, gap: 10 }
+    }
+}
+
+fn headline<'a>(text: &'a str, t: Theme) -> View<'a> {
+    View::new(1, Label::new(text, t.ink).family(Family::Condensed).size(32).bold().build()).spacing(10)
+}
+
+impl App {
+    fn hero(&self, ui: &mut Screen<Action>) {
+        let total: u32 = self.week.iter().sum();
+        let amount = Text::<8>::number("",total,"").unwrap();
+        let orbit = [Move(6,152), Cubic(79,153,18,17,113,32), Cubic(219,48,93,199,71,143),
+            Cubic(42,75,184,123,191,14)];
+        let route = Vector { width: 200, height: 180, path: &orbit, mask: &[],
+            brush: Brush::Vertical(0xfffbf584,0xfffeedcc), stroke: 7, blur: 0 };
+        let art = [Layer(166,3,146,157,E::Vector(&route)),
+            Layer(290,11,13,13,E::Panel(&Panel::new(8,Brush::Solid(INK)).outline(3,Brush::Solid(CREAM)), &E::Space))];
+        let compact = ui.width() < ui.scaled(256) || total >= 1000;
+        let big = if compact || ui.scaled(100) > 125 { 44 } else { 64 };
+        let lines = [Label::new("TIME ON FEET",CREAM).size(12).tracking(60).bold().cell(ui.scaled(20)),
+            Label::new(amount.as_str(),CREAM).size(big).family(Family::Condensed).bold().cell(ui.scaled(big as u32*6/5)),
+            Label::new(if total >= 210 { "Goal reached" } else { "of 210 minutes" },CREAM).size(14).cell(ui.scaled(22)),
+            Cell(16,E::Space), Cell(6,E::ProgressTo(total*100/210,CREAM,320))];
+        let accent = if compact { E::Space } else { E::Canvas(320,188,&art) };
+        let layers = [accent, E::Inset(22,18,&E::Column(0,&lines))];
+        let paint = Panel::mesh(32,0xff431a3a,0xffde412b,0xff781c32,0xffff9447).continuous()
+            .inner_shadow(Shadow { x: 0,y: 2,softness: 6,spread: 0,color: 0x360d0519 });
+        ui.component(&View::new(2,E::Stack(&layers)).material(paint).spacing(4)
+            .height(74+ui.scaled(42+big as u32*6/5)));
+    }
+
+    fn week_view(&self, ui: &mut Screen<Action>, t: Theme) {
+        self.hero(ui);
+        let value = Text::<16>::number("",self.week[self.day]," min").unwrap();
+        let title = [Label::new(DAYS[self.day],t.ink).size(20).bold().cell(0),
+            Label::new(value.as_str(),t.accent).size(18).bold().align(Align::End).cell(0)];
+        ui.component(&View::row(3,4,&title).spacing(9));
+        let mut desc = Text::<48>::new(DAYS[self.day]).unwrap();
+        desc.push(", "); desc.push(value.as_str());
+        ui.series(4,Action::Day,desc.as_str(),&self.week,self.day,98,t.accent,Some(Brush::Vertical(0x73ff6747,0x00ff6747)));
+        let letters = ["M","T","W","T","F","S","S"];
+        let letter = |i: usize| Label::new(letters[i], if self.day == i { t.accent } else { t.muted }).size(12)
+            .bold().align(Align::Center).cell(0);
+        let ticks = [letter(0),letter(1),letter(2),letter(3),letter(4),letter(5),letter(6)];
+        ui.component(&View::row(5,0,&ticks).spacing(5));
+        let log = Label::new("Log 5 minutes",t.on_accent).size(17).bold().align(Align::Center);
+        ui.component(&View::new(6,log.build()).background(t.accent).radius(30).padding(15).spacing(8).on_press(Action::Log));
+        let details = Label::new("Adjust minutes",t.ink).size(15).bold().align(Align::Center);
+        ui.component(&View::new(7,details.build()).height(50).on_press(Action::Menu));
+        let note = Label::new("Select a day on the graph. Log a run or adjust that day’s minutes.",t.muted).size(15).lines(3);
+        ui.expandable(8,Action::Expand,t,"Weekly goal",self.expanded,&note.build());
+        if self.hint {
+            let tip = Label::new("Daily target: 30 min   ·   Dismiss",t.muted).size(13).align(Align::Center);
+            ui.dismissible(9,Action::Hide,self.drag,ui.scaled(28)+24,&tip.build());
+        }
+    }
+
+    fn mix(&self, ui: &mut Screen<Action>, t: Theme) {
+        let mut buckets = [0u32; 3];
+        for &v in &self.week { buckets[if v == 0 { 0 } else if v < 30 { 1 } else { 2 }] += 1; }
+        let colors = [0xff9471d7,0xffdf593e,0xff358978];
+        let names = ["Rest", "Under 30 min", "30 min or more"];
+        let mut slices = [(0u32,0u32); 3];
+        let mut n = 0;
+        let mut chosen = 0;
+        for i in 0..3 {
+            if buckets[i] > 0 {
+                if n == self.slice { chosen = i; }
+                slices[n] = (buckets[i], colors[i]);
+                n += 1;
+            }
+        }
+        let value = Text::<16>::number("",buckets[chosen],if buckets[chosen] == 1 { " day" } else { " days" }).unwrap();
+        if n >= 2 {
+            let mut summary = Text::<36>::new(names[chosen]).unwrap();
+            summary.push(", "); summary.push(value.as_str());
+            ui.ring(10, Action::Slice, summary.as_str(), &slices[..n], self.slice, 210);
+        }
+        let cells = [Label::new(names[chosen],t.ink).size(17).bold().cell(0),
+            Label::new(value.as_str(),t.accent).size(17).bold().align(Align::End).cell(ui.scaled(68))];
+        ui.component(&View::row(11,4,&cells).background(t.surface).radius(20).padding(16).spacing(12));
+        let rest = [Move(5,35), Line(60,35), Line(82,35), Line(110,35), Line(144,35), Line(162,35), Line(290,35)];
+        let route = [Move(5,35), Line(60,35), Line(82,12), Line(110,52), Line(144,4), Line(162,35), Line(290,35)];
+        let path = Vector { width: 296, height: 58, path: &route, mask: &[], stroke: 3, blur: 0, brush: Brush::Linear(PINK,t.accent) };
+        if chosen == 0 { ui.contour(12,58,&path,&[],10000,800); }
+        else { ui.contour(15,58,&path,&rest,if chosen == 1 { 5000 } else { 10000 },360); }
+        ui.rich_editor(13,Action::Note,t,"Training note",&self.note);
+    }
+
+    fn plan(&self, ui: &mut Screen<Action>, t: Theme) {
+        let mut label = Text::<32>::new("Start at ").unwrap();
+        label.push(clock(self.minutes).as_str());
+        ui.action_button(14,Action::Schedule,t,Button::Primary,label.as_str());
+        ui.calendar(20,t,self.date,|date| Action::Date(date));
+    }
+}
+
+impl Application for App {
+    type Message = Action;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn persistent() -> bool { true }
+    fn init() -> Self {
+        Self { tab: 0, day: 6, week: [28,0,42,18,26,0,50], expanded: false, menu: false, sheet: false,
+            hint: true, drag: None, slice: 0, date: 20261223, minutes: 430, note: Text::new("Keep it easy on the hills.").unwrap() }
+    }
+    fn gestures(&self, msg: Action) -> Gestures {
+        if matches!(msg, Action::Hide) { Gestures::Horizontal } else { Gestures::None }
+    }
+    fn gesture(&mut self, _: Action, sample: Gesture) -> Reply {
+        if sample.swipe_action(72).is_some() { self.hint = false; self.drag = None; return Reply::RENDER.save(); }
+        self.drag = Some(sample);
+        Reply::RENDER
+    }
+    fn update(&mut self, event: Event<Action>) -> Reply {
+        match event {
+            Event::Press(Action::Tab(i)) => self.tab = i,
+            Event::Slide(Action::Day,i) => self.day = i as usize,
+            Event::Slide(Action::Slice,i) => self.slice = i as usize,
+            Event::Press(Action::Log) => {
+                self.week[self.day] = (self.week[self.day]+5).min(1440);
+                self.slice = 0;
+                return Reply::RENDER.save().device(1);
+            }
+            Event::Press(Action::Menu) => self.menu = true,
+            Event::Press(Action::Schedule) => self.sheet = true,
+            Event::Press(Action::Close) => { self.menu = false; self.sheet = false; }
+            Event::Press(Action::Undo) => {
+                self.menu = false; self.slice = 0;
+                self.week[self.day] = self.week[self.day].saturating_sub(5);
+            }
+            Event::Press(Action::Reset) => { self.week[self.day] = 0; self.menu = false; self.slice = 0; }
+            Event::Press(Action::Expand) => self.expanded = !self.expanded,
+            Event::Press(Action::Hide) => self.hint = false,
+            Event::Submit(Action::Note,s) => self.note = Text::new(s).unwrap(),
+            Event::Press(Action::Date(d)) => self.date = d,
+            Event::Slide(Action::Hour,h) => self.minutes = h*60+self.minutes%60,
+            Event::Slide(Action::Minute,m) => self.minutes = self.minutes/60*60+m,
+            _ => return Reply::QUIET,
+        }
+        match event {
+            Event::Slide(Action::Day, _) | Event::Slide(Action::Slice, _) | Event::Press(Action::Tab(_))
+            | Event::Press(Action::Menu) | Event::Press(Action::Schedule) | Event::Press(Action::Expand)
+            | Event::Press(Action::Close) => Reply::RENDER,
+            _ => Reply::RENDER.save(),
+        }
+    }
+    fn request(&self, _: u32, out: &mut Writer) { ui::device::haptic(out); }
+    fn completed(&mut self, _: u32, data: &mut Reader) -> Reply {
+        let _ = ui::device::response(data);
+        Reply::QUIET
+    }
+    fn view(&self, ui: &mut Screen<Action>) {
+        let t = colors(ui.dark());
+        ui.themed_page(1+self.tab as u32,t);
+        ui.component(&headline(["Training week","Day mix","Next run"][self.tab], t));
+        match self.tab {
+            0 => self.week_view(ui,t),
+            1 => self.mix(ui,t),
+            _ => self.plan(ui,t),
+        }
+        ui.floating_navigation(80,t,self.tab,&[(Action::Tab(0),"Week"),(Action::Tab(1),"Mix"),(Action::Tab(2),"Plan")]);
+        if self.menu {
+            ui.context_menu(4,90,t,DAYS[self.day],&[(Action::Undo,"Subtract 5 minutes"),(Action::Reset,"Clear day")],Action::Close);
+        } else if self.sheet {
+            ui.sheet_stops(5,t,&[138,246]);
+            ui.time_picker(100,Action::Hour,Action::Minute,t,self.minutes);
+            ui.action_button(106, Action::Close, t, Button::Cancel, "Done");
+        }
+    }
+    fn save(&self, out: &mut Writer) {
+        for &n in &self.week { out.word(n); }
+        out.word(self.date); out.word(self.minutes); out.byte(self.hint as u8); out.text(self.note.as_str());
+    }
+    fn restore(input: &mut Reader) -> Option<Self> {
+        let mut app = Self::init();
+        for n in &mut app.week { *n = input.word()?; if *n > 1440 { return None; } }
+        app.date = input.word()?;
+        app.minutes = input.word()?;
+        app.hint = input.byte()? != 0;
+        app.note = Text::new(input.text()?)?;
+        if !valid_date(app.date) || app.minutes >= 1440 { return None; }
+        Some(app)
+    }
+}

@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Value builders over the scene layout. Child slices live with the caller;
+//! emitting a component never allocates a retained tree or saves callbacks.
+use crate::{Component, Screen};
+use crate::motion::Animation;
+use crate::scene::{Align, Brush, Cell, Element, Family, Font, Panel, Shadow, Weight};
+
+pub struct Label<'a> {
+    text: &'a str, font: Font, align: Align, color: u32,
+}
+
+impl<'a> Label<'a> {
+    pub fn new(text: &'a str, color: u32) -> Self {
+        Self { text, font: Font::new(16, Weight::Regular), align: Align::Start, color }
+    }
+    pub fn size(mut self, sp: u8) -> Self { self.font.sp = sp; self }
+    pub fn bold(mut self) -> Self { self.font.weight = Weight::Bold; self }
+    pub fn align(mut self, edge: Align) -> Self { self.align = edge; self }
+    pub fn family(mut self, face: Family) -> Self { self.font.family = face; self }
+    pub fn tracking(mut self, spacing: i8) -> Self { self.font.tracking = spacing; self }
+    pub fn lines(mut self, count: u8) -> Self { self.font.lines = count; self }
+    pub fn build(self) -> Element<'a> { Element::Styled(self.font, self.align, self.color, self.text) }
+    pub fn cell(self, span: u32) -> Cell<'a> { Cell(span, self.build()) }
+}
+
+/// A keyed, intrinsically measured row. Styling changes paint, not identity.
+/// Only the outer row binds an action, so its children form one accessible name.
+pub struct View<'a> {
+    key: u32, body: Element<'a>, panel: Panel, padding: u32, inset: u32,
+    height: u32, transition: Option<Animation>,
+}
+
+impl<'a> View<'a> {
+    pub fn new(key: u32, body: Element<'a>) -> Self {
+        Self { key, body, panel: Panel::new(0, Brush::Solid(0)), padding: 0, inset: 0,
+               height: 0, transition: None }
+    }
+    pub fn column(key: u32, gap: u32, cells: &'a [Cell<'a>]) -> Self {
+        Self::new(key, Element::Column(gap, cells))
+    }
+    pub fn row(key: u32, gap: u32, cells: &'a [Cell<'a>]) -> Self {
+        Self::new(key, Element::Row(gap, cells))
+    }
+    pub fn padding(mut self, dp: u32) -> Self { self.padding = dp; self }
+    pub fn spacing(mut self, dp: u32) -> Self { self.inset = dp; self }
+    pub fn height(mut self, dp: u32) -> Self { self.height = dp; self }
+    pub fn material(mut self, panel: Panel) -> Self { self.panel = panel; self }
+    pub fn background(mut self, color: u32) -> Self { self.panel = self.panel.background(color); self }
+    pub fn radius(mut self, dp: u16) -> Self { self.panel.radius = dp; self }
+    pub fn shadow(mut self, effect: Shadow) -> Self { self.panel = self.panel.shadow(effect); self }
+    pub fn transition(mut self, effect: Animation) -> Self { self.transition = Some(effect); self }
+    pub fn on_press<M: Copy>(self, message: M) -> Action<'a, M> { Action { content: self, message } }
+
+    fn emit<M: Copy>(&self, ui: &mut Screen<M>, message: Option<M>) {
+        let inner = Element::Inset(self.padding, self.padding, &self.body);
+        let painted = Element::Panel(&self.panel, &inner);
+        let root = Element::Inset(0, self.inset, &painted);
+        let height = if self.height == 0 { ui.measure(ui.width(), &root) } else { self.height };
+        if let Some(anim) = self.transition { ui.reflow(anim); }
+        if let Some(msg) = message { ui.scene_action(self.key, msg, false, height, &root); }
+        else { ui.panel(self.key, height, &root); }
+    }
+}
+
+impl<'a, M: Copy> Component<M> for View<'a> {
+    fn view(&self, ui: &mut Screen<M>) { self.emit(ui, None); }
+}
+
+pub struct Action<'a, M: Copy> { content: View<'a>, message: M }
+
+impl<'a, M: Copy> Component<M> for Action<'a, M> {
+    fn view(&self, ui: &mut Screen<M>) { self.content.emit(ui, Some(self.message)); }
+}

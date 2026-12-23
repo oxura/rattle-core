@@ -208,6 +208,13 @@ impl<'a, M: Copy> Screen<'a, M> {
         self.append(label);
     }
 
+    pub(crate) fn ring_data(&mut self, ends: &[(i16, i16)], label: &str) {
+        self.out.byte(255); // never a UTF-8 label prefix
+        self.out.byte(ends.len() as u8);
+        for &(x, y) in ends { self.out.word(x as u16 as u32 | (y as u16 as u32) << 16); }
+        self.append(label);
+    }
+
     pub(crate) fn editor_data(&mut self, key: u32, message: M, title: &str, value: &str, limit: u32, mode: u32) {
         self.bind(49, key, "", SUBMIT, message, limit);
         self.out.word(limit | (mode << 16));

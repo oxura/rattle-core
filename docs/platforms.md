@@ -112,6 +112,35 @@ For optimized builds the APK builder runs the original compiler's MIR optimizer 
 
 In a portable SDK Release build, optimization spans the app, UI library and model adapter. The prebuilt platform host remains a separate library. Debug and hot updates keep the model boundary and favor edit latency. The direct emitter can vectorize unit-stride unsigned reductions, counts and some single-buffer updates with NEON. It retains a scalar tail and declines unsupported control flow, strides and multi-buffer updates. See [the differential checks](../ports/android/bench/README.md#arm64-code-generation) for scope and reproduction.
 
+### Tempo: declarative UI
+
+Use the **same checkout** for the compiler, scene host and [Tempo](../examples/tempo/main.rt); the published rc.6 kit predates these APIs. Start from the repository root:
+
+```sh
+cd examples/tempo
+../../rattle check
+../../rattle build apk
+../../rattle run android
+```
+
+Select Tuesday on the chart and log five minutes. Adjust the day from the menu, inspect the distribution under Mix and edit a note. Under Plan, select a date and tap the time sheet to expand it. Daily minutes, note and planned start are private to this installation. This is a local week with sample data, not a tracker or alarm service.
+
+```rust
+use ui::view::{Label, View};
+use ui::motion::Animation;
+
+let title = Label::new("Log 5 minutes", t.on_accent).size(17).bold();
+ui.component(&View::new(6, title.build()).background(t.accent).radius(24)
+    .padding(16).transition(Animation::spring(520, 45)).on_press(Action::Log));
+```
+
+- [View](../sdk/ui/src/view.rt) borrows row and column cells. It measures at the current font scale unless given an explicit height. One row binds one action. Prefer short, meaningful labels. Keep keys unique across the page. `transition` and `ui.reflow` animate keyed full-width positions and sizes **including hit targets**. Reorder with a full render, not a patch. Use ordinary motion for paint-only transforms.
+- [Materials](../sdk/ui/src/scene.rt): `Panel::mesh` interpolates a two-by-two grid of premultiplied ARGB colors. Combine `continuous`, `inner_shadow`, outlines and a live `Panel::glass` backdrop in a stack. Blur captures earlier layers and costs more than a tint. `ui.contour` traces a single stroked contour or interpolates matching Move/Line/Quad/Cubic/Close sequences; check `ui::plot::compatible` first. Progress is 0..10000. Geometry changes require new alpha masks, not just new colors.
+- [Plots](../sdk/ui/src/plot.rt): `series` takes 2–128 samples and an optional area fill. `ring` takes 2–32 positive weights and colors. Both emit zero-based `Slide` events. Pass an audible label with the selected value and units. Use arrow keys as an alternative to dragging.
+- [Controls](../sdk/ui/src/widgets.rt): use `calendar` with a valid Gregorian YYYYMMDD and 52 reserved keys; `time_picker` uses minutes since midnight. `sheet_stops` accepts increasing visible heights in dp; full expansion is implicit. A tap expands the preview. Back requires a Cancel action. End a scrolling page with `floating_navigation` or a virtual tail, not both. `variable_grid` uses changes by **visual row**, while `list_item` receives a flat index. Recompute boundaries with `grid_columns` on rotation.
+- Set `rich_text = true` for the native editing toolbar. Select text and toggle bold (`**`), italic (`_`) or strike (`~~`). The preview shows styled text; the original UTF-8 string retains the markers for further edits. This is inline markup, not a Markdown parser. Without the bridge the editor still accepts plain source. Android owns the draft, selection, composing text and undo; only Save emits `Submit`. On API 30+ the bridge follows the system IME animation when motion is enabled.
+- For opt-in selection feedback, set `haptics = true`, return `reply.device(id)` and write `ui::device::haptic(out)` in `request`. Consume `device::response` in `completed`. The shared device lane replaces an outstanding request; do not interrupt a picker. System settings or hardware can prevent feedback. No vibration permission is requested.
+
 ### Native scenes and accessibility
 
 With the [Android SDK](installation.md#install-the-android-sdk) installed, extract the [Lighttable example](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.6/lighttable-example-0.2.0-rc.6.zip) or use a checkout. From the root, with an authorized ARM64 test device connected:

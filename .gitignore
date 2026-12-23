@@ -6,6 +6,7 @@
 /examples/atlas/build/
 /examples/lighttable/build/
 /examples/forma/build/
+/examples/tempo/build/
 /dist/
 __pycache__/
 *.py[cod]

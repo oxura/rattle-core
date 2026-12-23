@@ -102,10 +102,14 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
     JNIEnv *e = h->env;
     bool simple = false;
     jstring text = decode(e, bytes, n, &simple);
+    // Inline markup is decoded only on a rich paragraph mask miss.
     if (!text) return NULL;
     jclass paint = CLASS("android/graphics/Paint");
     VOID(h->paint, METHOD(paint, "setTextSize", "(F)V"), (double)px);
-    unsigned font = layout_spec >> 5;
+#if defined(RATTLE_DEVICE) && (RATTLE_DEVICE & 128)
+    bool rich = layout_spec & 0x8000;
+#endif
+    unsigned font = (layout_spec & 0x7fff) >> 5;
     layout_spec &= 31;
     int tracking = (int)(font >> 3);
     if (tracking >= 64) tracking -= 128;
@@ -148,10 +152,21 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
         *height = *baseline + (int)(0.5f + descent);
         return text;
     }
+    jobject paragraph = text;
+    int length = (*e)->GetStringLength(e, text);
+#if defined(RATTLE_DEVICE) && (RATTLE_DEVICE & 128)
+    if (rich) {
+        jclass activity = (*e)->GetObjectClass(e, h->app->activity->clazz);
+        paragraph = (*e)->CallStaticObjectMethod(e, activity, STATIC(activity, "previewNote",
+            "(Ljava/lang/String;)Ljava/lang/CharSequence;"), text);
+        if (!paragraph) return NULL;
+        length = (*e)->CallIntMethod(e, paragraph, METHOD(CLASS("java/lang/CharSequence"), "length", "()I"));
+    }
+#endif
     jclass builder = CLASS("android/text/StaticLayout$Builder");
     jobject b = (*e)->CallStaticObjectMethod(e, builder, STATIC(builder, "obtain",
         "(Ljava/lang/CharSequence;IILandroid/text/TextPaint;I)Landroid/text/StaticLayout$Builder;"),
-        text, 0, (*e)->GetStringLength(e, text), h->paint, *width);
+        paragraph, 0, length, h->paint, *width);
     if (!b) return NULL;
     OBJ(b, METHOD(builder, "setIncludePad", "(Z)Landroid/text/StaticLayout$Builder;"), JNI_FALSE);
     OBJ(b, METHOD(builder, "setMaxLines", "(I)Landroid/text/StaticLayout$Builder;"), 1 + (layout_spec & 7));
@@ -165,7 +180,7 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
             jobject first = (*e)->GetStaticObjectField(e, heuristics, (*e)->GetStaticFieldID(e, heuristics,
                 "FIRSTSTRONG_LTR", "Landroid/text/TextDirectionHeuristic;"));
             reverse = (*e)->CallBooleanMethod(e, first, METHOD(CLASS("android/text/TextDirectionHeuristic"),
-                "isRtl", "(Ljava/lang/CharSequence;II)Z"), text, 0, (*e)->GetStringLength(e, text));
+                "isRtl", "(Ljava/lang/CharSequence;II)Z"), paragraph, 0, length);
         }
         if (!reverse) layout_spec ^= 16;
     }
@@ -206,7 +221,15 @@ static jobject alpha_canvas(JNIEnv *e, jclass canvas, int width, int height, job
 // Vector records are unaligned little-endian data, not strings.
 static uint16_t half(const uint8_t *p) { return p[0] | (p[1] << 8); }
 
-static jobject vector_mask(JNIEnv *e, const uint8_t *p, unsigned n, int width, int height) {
+static jobject vector_mask(JNIEnv *e, const uint8_t *p, unsigned n, int width, int height, uint32_t style) {
+    bool morph = style & (1u << 30), trace = style & (1u << 29);
+    float progress = ((style >> 14) & 16383u) * .0001f;
+    // The second vector has the same topology, including its clip. Its
+    // nine-byte brush prefix is not part of the destination mask key.
+    if (morph) {
+        if (n < 33 || !(n & 1)) return NULL;
+        n = (n - 9) / 2;
+    }
     if (n < 12 || !half(p) || !half(p+2) || width <= 0 || width > 2046 || height <= 0 || height > 2046)
         return NULL;
     const uint8_t *end = p + n;
@@ -236,12 +259,18 @@ static jobject vector_mask(JNIEnv *e, const uint8_t *p, unsigned n, int width, i
             GRAPHIC("Path$FillType", pass ? "INVERSE_EVEN_ODD" : "EVEN_ODD"));
         for (unsigned i = 0; i < count[pass]; ++i) {
             if (p == end) return NULL;
+            if (morph && *p != p[n+9]) return NULL;
             unsigned op = *p++;
             if (op >= sizeof coords / sizeof *coords || (!i && op) || end - p < 2 * coords[op]) return NULL;
             jvalue args[6];
             for (unsigned k = 0; k < coords[op]; k += 2, p += 4) {
-                args[k].f = (int16_t)half(p) * sx;
-                args[k+1].f = (int16_t)half(p+2) * sy;
+                float x = (int16_t)half(p), y = (int16_t)half(p+2);
+                if (morph) {
+                    x += ((int16_t)half(p+n+9) - x) * (1.f-progress);
+                    y += ((int16_t)half(p+n+11) - y) * (1.f-progress);
+                }
+                args[k].f = x * sx;
+                args[k+1].f = y * sy;
             }
             (*e)->CallVoidMethodA(e, shape, commands[op], args);
         }
@@ -253,6 +282,14 @@ static jobject vector_mask(JNIEnv *e, const uint8_t *p, unsigned n, int width, i
                 GRAPHIC("PorterDuff$Mode", "CLEAR"));
             OBJ(ink, METHOD(paint, "setXfermode", "(Landroid/graphics/Xfermode;)Landroid/graphics/Xfermode;"), clear);
         } else {
+            if (trace && progress < 1.f) {
+                jclass measure = CLASS("android/graphics/PathMeasure");
+                jobject arc = (*e)->NewObject(e, measure, METHOD(measure, "<init>", "(Landroid/graphics/Path;Z)V"), shape, JNI_FALSE);
+                float distance = (*e)->CallFloatMethod(e, arc, METHOD(measure, "getLength", "()F"));
+                shape = (*e)->NewObject(e, path, METHOD(path, "<init>", "()V"));
+                (*e)->CallBooleanMethod(e, arc, METHOD(measure, "getSegment", "(FFLandroid/graphics/Path;Z)Z"),
+                                        0.f, distance * progress, shape, JNI_TRUE);
+            }
             if (stroke > 0) {
                 VOID(ink, METHOD(paint, "setStyle", "(Landroid/graphics/Paint$Style;)V"), GRAPHIC("Paint$Style", "STROKE"));
                 VOID(ink, METHOD(paint, "setStrokeWidth", "(F)V"), (double)stroke);
@@ -280,9 +317,9 @@ static jobject vector_mask(JNIEnv *e, const uint8_t *p, unsigned n, int width, i
 uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t style, int width) {
     JNIEnv *e = h->env;
     if (style & 0x80000000u) {
-        int height = style & 0x7fffffffu;
+        int height = style & 16383u;
         if ((*e)->PushLocalFrame(e, 48) < 0) return 0;
-        jobject image = vector_mask(e, bytes, n, width, height);
+        jobject image = vector_mask(e, bytes, n, width, height, style);
         if (failed(e)) image = NULL;
         h->bitmap = (*e)->PopLocalFrame(e, image);
         return h->bitmap ? (uint32_t)height << 16 | (uint32_t)width : 0;
@@ -290,7 +327,8 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     uint32_t advance = 0;
     unsigned layout_spec = style >> 16;
     bool rtl = (style & 0x8000) != 0;
-    style &= 0x7fff;
+    if (style & 0x4000) layout_spec |= 0x8000;
+    style &= 0x3fff;
     bool fragment = style >= 128 && style < 134;
     if (fragment) style -= 128;
     float px = 0;

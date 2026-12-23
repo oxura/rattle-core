@@ -1,0 +1,7 @@
+name = "tempo"
+package = "org.oxura.tempo"
+version_code = 1
+version_name = "1.0"
+accessibility = true
+rich_text = true
+haptics = true

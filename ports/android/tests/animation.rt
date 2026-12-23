@@ -167,6 +167,45 @@ impl Application for App {
             ui.shared_action(2, 101, 48, pose, Animation::SNAP, &Space);
             return;
         }
+        if self.page == 37 || self.page == 38 {
+            use ui::view::View;
+            let moved = self.page == 38;
+            ui.transition_page(37, Transition::SlideLeft, Animation::SNAP);
+            for i in 0..2 {
+                let first = (i == 0) != moved;
+                let key = if first { 101 } else { 102 };
+                let height = if !first { 100 } else if moved { 140 } else { 80 };
+                let color = if first { 0xffcc7700 } else { 0xff8865aa };
+                ui.component(&View::new(key,Space).height(height).background(color).transition(linear).on_press(key));
+            }
+            return;
+        }
+        if self.page == 39 {
+            ui.transition_page(39, Transition::SlideLeft, Animation::SNAP);
+            ui.variable_grid(50001, 256, 56, &[(1,160), (2,64), (25000,136)]);
+            return;
+        }
+        if self.page == 40 {
+            ui.transition_page(40, Transition::SlideLeft, Animation::SNAP);
+            ui.sheet_stops(41,ui.theme(), &[112,260]);
+            ui.scene_action(1,101,true,420,&Space);
+            return;
+        }
+        if self.page == 43 {
+            ui.transition_page(43, Transition::SlideLeft, Animation::SNAP);
+            ui.skeleton(1, ui.theme(), 3);
+            return;
+        }
+        if self.page == 42 {
+            use ui::scene::{Brush, Segment::*, Vector};
+            let a = [Move(2,2), Line(80,70)];
+            let b = [Move(2,2), Line(80,10)];
+            let invalid = ui::plot::compatible(&a, &[Move(2,2), Close]);
+            ui.transition_page(42 + invalid as u32, Transition::SlideLeft, Animation::SNAP);
+            ui.contour(1,80,&Vector { width: 90, height: 80, path: &b, mask: &[],
+                brush: Brush::Solid(0xff776655), stroke: 4, blur: 0 }, &a, 10000, 200);
+            return;
+        }
         if self.page >= 19 {
             ui.transition_page(self.page, Transition::SlideLeft, Animation::SNAP);
             if self.page == 19 { ui.virtual_grid(51, 256, 80); }

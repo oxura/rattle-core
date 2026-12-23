@@ -44,6 +44,7 @@ On an authorized ARM64 Android 8.0+ test device, run `rattle run android --hot` 
 | Need | Read | Keep in mind |
 | --- | --- | --- |
 | State, events, persistence | [Reading](examples/reading.rt) | `init` creates state. `update` handles typed events and returns a `Reply`. Keep `save` and `restore` compatible with `VERSION`. |
+| Declarative UI, charts, scheduling | [Tempo](examples/tempo/main.rt) · [UI guide](docs/platforms.md#tempo-declarative-ui) | Use the SDK from this checkout. Pass stable keys to `View`, keep each borrowed child array alive until `ui.component` returns and use `Reply::RENDER` for a reorder. |
 | Layout, drawing, theme | [Studio](examples/studio.rt) · [scene elements](sdk/ui/src/scene.rt) | Use stable row keys and scaled dimensions. Check light and dark themes. |
 | Gestures and selective updates | [Pulse](examples/pulse.rt) | `view` builds the scene. Use `PATCH` only if `redraw` covers every affected region. |
 | Lists, sheets and navigation | [Dispatch](examples/depot.rt) | The template name is `depot`. Verify scroll position, Back and canceled gestures. |

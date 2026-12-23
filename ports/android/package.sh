@@ -57,10 +57,10 @@ include 755 rattle build/arm64/arm64-link lsp/{dev.py,build/rattle-lsp,setup-pro
     ports/android/setup-text.sh
 include 644 LICENSE NOTICE ports/android/VERSION examples/{reading,studio,pulse,depot}.rt lsp/{proof_host.py,tools/inputs.sh} \
     ports/arm64/build.py build/arm64/listings.rt sdk/ui/BUILD.bazel \
-    sdk/ui/src/{lib,controls,database,device,gesture,host,http,json,motion,navigation,scene,screen,search,state}.rt
+    sdk/ui/src/{lib,controls,database,device,gesture,host,http,json,motion,navigation,scene,screen,search,state,view,widgets,plot}.rt
 include 644 ports/android/{apk.py,app_files.py,incremental.py,relink.py,watch.py,DebugSigner.java,NativeManifest.xml} \
     ports/android/{activity,bridge,database,device,editor,http,images,jobs,kit,llvm,masks,reload,text,vulkan}.c \
-    ports/android/{activity,database,database_pages,device,editor,http,jobs,reload,vulkan}.h ports/android/src/{DeviceActivity,SceneAccess}.java \
+    ports/android/{activity,database,database_pages,device,editor,http,jobs,reload,vulkan}.h ports/android/src/{DeviceActivity,SceneAccess,EditTools}.java \
     ports/android/src/{access,display,egl,entry,frame,geometry,gles,gpu,heap,model,native,vulkan}.rt \
     ports/android/res/{values,values-night}/theme.xml ports/android/res/raw/{scene,blur}_{vert,frag}.glsl \
     ports/android/res/drawable/ic_{account_balance_wallet,airplanemode_active,arrow_back_ios_new,chevron_right}.xml \

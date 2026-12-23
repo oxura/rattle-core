@@ -79,6 +79,7 @@ jobs:
           ./rattle doctor --install-android
           python3 -B ports/android/tests/animation.py
           python3 -B ports/android/tests/render.py
+          ./ports/android/apk.py --native --probe ports/android/tests/tempo.c examples/tempo/main.rt
           ./ports/android/apk.py --native --probe ports/android/tests/forma.c examples/forma/main.rt
           ./ports/android/apk.py --native --probe ports/android/tests/pulse.c examples/pulse.rt
           ./ports/android/apk.py --native --probe ports/android/tests/depot.c examples/depot.rt

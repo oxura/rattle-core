@@ -29,6 +29,11 @@ const BATCH: usize = 512;
 
 // The mask atlas stays bound independently of the current photo. Only
 // switching between two different photos requires a batch boundary.
+fn panel_radius(p: &[u8], size: usize) -> Option<f32> {
+    let r = (word(p.get(..4)?) & 65535) as f32;
+    match p.get(size..)? { [] => Some(r), [1] => Some(-r), _ => None }
+}
+
 enum Sample { Shape, Paint(u32), Shadow(u32, u32), Mask(u32, u32), Photo(u32) }
 
 // All coordinates here are relative to the same untransformed row. Use
@@ -378,7 +383,7 @@ impl Display {
     }
     fn draw(&mut self, kind: u32, rect: [f32; 4], color: u32, end: u32, radius: f32, shadow: f32,
             sample: Sample) -> Option<()> {
-        if (color | end) >> 24 == 0 { return Some(()); }
+        if (color | end) >> 24 == 0 && kind != scene_gpu::geometry::MESH { return Some(()); }
         let (photo, xy, size) = match sample {
             Sample::Shape => (0, 0, 0),
             Sample::Paint(mode) => (0, mode, 0),
@@ -546,14 +551,21 @@ impl Display {
             let (op, xy, size, p) = record(&mut data)?;
             let rect = [(xy & 65535) as f32, (xy >> 16) as f32, (size & 65535) as f32, (size >> 16) as f32];
             let hidden = if let Some(c) = &self.interior { c.covers(rect) } else { false };
-            if op == 55 {
+            if op == 55 || op == 75 {
+                let mut style = VECTOR;
+                let p = if op == 75 {
+                    let (progress, _, running) = page.meter(r, h);
+                    self.pending |= running;
+                    style |= progress << 14 | if word(p) & 32768 != 0 { 1 << 30 } else { 1 << 29 };
+                    p.get(4..)?
+                } else { p };
                 if p.len() < 21 || p[8] > 3 { return None; }
                 if hidden || (word(p) | word(&p[4..])) >> 24 == 0 { continue; }
                 // Cache at layout size: moving, resizing or recoloring a
                 // retained vector needs no new path raster during a tween.
                 let width = (rect[2] * scale + 0.5) as i32;
                 let height = ((rect[3] * h.dp() + 0.5) as u32).clamp(1, 2046);
-                let i = self.mask(h, &p[9..], VECTOR | height, width)?;
+                let i = self.mask(h, &p[9..], style | height, width)?;
                 let mask = &self.masks[i];
                 self.draw(2, rect, word(p), word(&p[4..]), p[8] as f32, 0.0, Sample::Mask(mask.xy, mask.size))?;
             } else if op == 51 {
@@ -581,21 +593,27 @@ impl Display {
                     if hidden { continue; }
                     self.draw(2, rect, 0xffffffff, 0xffffffff, radius, -1.0, Sample::Photo(texture as u32))?;
                 }
-            } else if op == 59 {
-                if p.len() != 4 { return None; }
-                let effect = word(p);
-                self.backdrop(h, rect, (effect & 65535) as f32, (effect >> 16) as f32)?;
-            } else if op == 60 {
-                if p.len() != 13 || p[8] > 3 { return None; }
+            } else if op == 74 {
+                if p.len() != 20 { return None; }
                 if hidden { continue; }
-                let effect = word(&p[9..]);
+                let effect = word(&p[16..]);
+                let radius = (effect & 65535) as f32;
+                self.draw(scene_gpu::geometry::MESH, rect, word(p), word(&p[4..]),
+                    if effect >> 16 == 0 { radius } else { -radius }, 0.0,
+                    Sample::Shadow(word(&p[8..]), word(&p[12..])))?;
+            } else if op == 59 {
+                let radius = panel_radius(p, 4)?;
+                self.backdrop(h, rect, radius, (word(p) >> 16) as f32)?;
+            } else if op == 60 {
+                let radius = panel_radius(p.get(9..)?, 4)?;
+                if p[8] > 3 { return None; }
+                if hidden { continue; }
                 self.draw(scene_gpu::geometry::PANEL, rect, word(p), word(&p[4..]),
-                    (effect & 65535) as f32, (effect >> 16) as f32, Sample::Paint(1 + p[8] as u32))?;
+                    radius, (word(&p[9..]) >> 16) as f32, Sample::Paint(1 + p[8] as u32))?;
             } else if op == 61 {
-                if p.len() != 16 { return None; }
-                let effect = word(&p[4..]);
+                let radius = panel_radius(p.get(4..)?, 12)?;
                 self.draw(scene_gpu::geometry::SHADOW, rect, word(p), word(p),
-                    (effect & 65535) as f32, (effect >> 16) as f32,
+                    radius, (word(&p[4..]) >> 16) as f32,
                     Sample::Shadow(word(&p[8..]), word(&p[12..])))?;
             } else if op == 32 {
                 if p.len() != 12 { return None; }
@@ -631,7 +649,8 @@ impl Display {
                         (lines | (align << 3)) << 16 | (page.rtl as u32) << 15
                     };
                     // All metrics participate in mask identity. Leave bit 31 for vectors.
-                    (spec & 255 | layout | (spec & 0x3ff00000) << 1, align, word(p), &p[8..])
+                    let rich = if r.kind == 49 && r.value == 16 && lines != 0 { 1 << 14 } else { 0 };
+                    (spec & 255 | rich | layout | (spec & 0x3ff00000) << 1, align, word(p), &p[8..])
                 } else {
                     let style = if op >= 40 { op - 33 } else if inverse { op - 32 } else { op - 26 };
                     let color = if inverse { 0xffffffff } else if style == 2 { h.muted() }
@@ -796,7 +815,14 @@ impl Display {
             let top = if row.kind == 45 {
                 if row.column == 0 {
                     self.solid([0.0, view as f32, w, p.bar as f32], p.color, 0.0)?;
-                    self.solid([0.0, view as f32, w, 1.0], (h.ink() & 0xffffff) | 0x28000000, 0.0)?;
+                    if p.floating != 0 {
+                        let x = h.gutter() as f32;
+                        let pad = h.px(8) as f32;
+                        let size = p.bar as f32 - 2.0 * pad;
+                        self.solid([x, view as f32 + pad, w - 2.0*x, size], p.floating, size/2.0)?;
+                    } else {
+                        self.solid([0.0, view as f32, w, 1.0], (h.ink() & 0xffffff) | 0x28000000, 0.0)?;
+                    }
                 }
                 view
             } else {
