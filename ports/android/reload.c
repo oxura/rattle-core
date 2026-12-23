@@ -16,6 +16,10 @@
 #include <unistd.h>
 
 extern uint64_t rattle_startup(uint8_t *, uint64_t, uint32_t, uint32_t);
+#ifdef RATTLE_KIT
+extern const char *rattle_channel(void);
+#define RATTLE_CHANNEL rattle_channel()
+#endif
 
 enum { SAVE = 4, CLOSE = 5, CONFIG = 6, RESTORE = 24, VIEWPORT = 18, ADOPT = 19 };
 
@@ -230,14 +234,16 @@ bool reload_receive(struct host *h, int fd) {
     ssize_t length = read(fd, buf, sizeof buf);
     bool changed = false;
     const char *dir = h->app->activity->internalDataPath;
+    const char *channel = RATTLE_CHANNEL;
+    size_t prefix = strlen(channel);
     for (ssize_t i = 0; i < length;) {
         const struct inotify_event *ev = (const struct inotify_event *)(buf + i);
         i += sizeof *ev + ev->len;
         if (!ev->len || !(ev->mask & IN_MOVED_TO)) continue;
         const char *name = ev->name;
-        if (strncmp(name, RATTLE_CHANNEL, sizeof(RATTLE_CHANNEL)-1)) continue;
+        if (strncmp(name, channel, prefix)) continue;
         const char *hex = "0123456789abcdef";
-        const char *id = name + sizeof(RATTLE_CHANNEL) - 1;
+        const char *id = name + prefix;
         if (strspn(id, hex) != 16 || id[16] != '-') continue;
         const char *nonce = id + 17;
         if (strspn(nonce, hex) != 16 || nonce[16] != '-') continue;
@@ -246,7 +252,7 @@ bool reload_receive(struct host *h, int fd) {
         if (expected <= 0 || expected > 64 * 1024 * 1024 || strcmp(end, ".so")) continue;
         char path[4096], ack[4096];
         if (snprintf(path, sizeof path, "%s/%s", dir, name) >= (int)sizeof path ||
-            snprintf(ack, sizeof ack, "%s/" RATTLE_CHANNEL "%.16s.ack", dir, id) >= (int)sizeof ack) continue;
+            snprintf(ack, sizeof ack, "%s/%s%.16s.ack", dir, channel, id) >= (int)sizeof ack) continue;
         int reply = open(ack, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
         struct stat info;
         if (reply >= 0 && !fstat(reply, &info) && S_ISFIFO(info.st_mode)) {

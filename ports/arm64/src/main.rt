@@ -117,7 +117,8 @@ fn link(args: &[String]) -> Result<(), String> {
         disk::read("previous.codegen")?
     } else { Vec::new() };
     let (output, next, stats) = if let Some(symbol) = export {
-        arm64_macos::scalar::object(&units, &args[2], limits, symbol, incremental.then_some((previous.as_slice(), 0)))?
+        let tables = arm64_macos::scalar::Tables::new(&units, limits, None)?;
+        tables.object(&units, &args[2], symbol, incremental.then_some(previous.as_slice()))?
     } else if incremental {
         let (text, cache, stats) = arm64_macos::scalar::incremental(&units, &args[2], limits, &previous)?;
         (text.into_bytes(), cache, stats)

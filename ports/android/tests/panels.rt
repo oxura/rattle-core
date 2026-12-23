@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The same edge with and without blur. Tap to reverse only the backdrop.
+#![dialect(Rust)]
+use ui::{Application, Event, Reader, Reply, Screen, Writer};
+use ui::controls::solid;
+use ui::scene::{Align, Brush, Element, Layer, Panel, Shadow};
+use ui::scene::Element::{Canvas, Pin, Space, Surface};
+
+pub struct App { reversed: bool }
+
+impl Application for App {
+    type Message = u32;
+    const VERSION: u32 = 1;
+    fn scene_only() -> bool { true }
+    fn init() -> Self { Self { reversed: false } }
+    fn update(&mut self, _: Event<u32>) -> Reply {
+        self.reversed = !self.reversed;
+        Reply::RENDER
+    }
+    fn view(&self, ui: &mut Screen<u32>) {
+        ui.scene_page(1);
+        let black = solid(0xff000000, 0);
+        let white = solid(0xffffffff, 0);
+        let clear = Panel::glass(14, 18, 0).outline(4, Brush::Linear(0xffff0000, 0xff0000ff));
+        let red = Panel::glass(10, 12, 0x80ff0000)
+            .shadow(Shadow { x: -14, y: 8, spread: 4, softness: 3, color: 0xff0044ee });
+        let erased = Panel::new(0, Brush::Solid(0))
+            .shadow(Shadow { x: 40, y: 0, spread: -6, softness: 8, color: 0xffff0000 });
+        ui.scene_action(1, 1, false, 256, &Pin(256, 256, Align::Center, Align::Start,
+            &Canvas(256, 256, &[
+                Layer(0, 0, 256, 6, Surface(solid(0xffff00ff, 0), &Space)),
+                Layer(0, 8, 128, 100, Surface(if self.reversed { white } else { black }, &Space)),
+                Layer(128, 8, 128, 100, Surface(if self.reversed { black } else { white }, &Space)),
+                Layer(48, 30, 160, 56, Element::Panel(&clear,
+                    &Pin(32, 8, Align::Center, Align::Center, &Surface(solid(0xff00ff00, 0), &Space)))),
+                Layer(0, 116, 128, 140, Surface(black, &Space)),
+                Layer(128, 116, 128, 140, Surface(white, &Space)),
+                Layer(48, 144, 160, 60, Element::Panel(&red, &Space)),
+                Layer(40, 232, 20, 10, Element::Panel(&erased, &Space)),
+            ])));
+    }
+    fn save(&self, out: &mut Writer) { out.byte(self.reversed as u8); }
+    fn restore(input: &mut Reader) -> Option<Self> { Some(Self { reversed: input.byte()? != 0 }) }
+}

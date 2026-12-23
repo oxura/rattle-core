@@ -53,6 +53,24 @@ fn tail(value: Page) -> u64 { value.tail }
 struct Pair { first: u32, second: u32 }
 #[inline(never)]
 fn high_word(pair: Pair) -> u32 { pair.second }
+struct Bounds { start: u64, end: u64 }
+struct Range(Bounds);
+enum Selection { Empty, Some(Bounds) }
+struct Bundle { _first: Page, second: Page }
+#[inline(never)]
+fn wrapped(start: u64, end: u64) -> Range { Range(Bounds { start, end }) }
+#[inline(never)]
+fn tagged(start: u64, end: u64) -> Selection {
+    if start == end { Selection::Empty } else { Selection::Some(Bounds { start, end }) }
+}
+#[inline(never)]
+fn fields(start: u64, end: u64) -> u64 {
+    let pair = Bounds { start, end };
+    let before = pair.start;
+    pair.end.wrapping_sub(before)
+}
+#[inline(never)]
+fn project(first: Page, second: Page) -> Page { Bundle { _first: first, second }.second }
 #[inline(never)]
 fn through(value: Page) -> u64 { tail(value) }
 #[inline(never)]
@@ -127,6 +145,14 @@ pub fn rattle_entry(p: *mut u8, n: u64, a: u32, b: u32) -> u64 {
     if through(page) != 26 || seventh(0, 1, 2, 3, 4, 5, page) != 42
         || forward_spills(0, 1, 2, 3, 4, 5, page, n) != n || reverse(0, a) != a { return 0; }
     if high_word(Pair { first: !a, second: a }) != a { return 0; }
+    let bounds = wrapped(n, 42).0;
+    if bounds.start != n || bounds.end != 42 || fields(n, 42) != 42 - n { return 0; }
+    if !matches!(tagged(n, n), Selection::Empty) { return 0; }
+    let Selection::Some(pick) = tagged(n, 42) else { return 0; };
+    if pick.start != n || pick.end != 42 { return 0; }
+    let mut chosen = pages[1 - i];
+    chosen = project(chosen, page);
+    if chosen.head != 42 || chosen.tail != 26 || chosen.bytes[92] != a as u8 { return 0; }
     if snapshot(pages[i], &mut pages[i]) != 94 || pages[i].head != 55 || pages[i].tail != 77 { return 0; }
     if snapshot(page, &mut pages[i]) != 94 || page.head != 42 || page.tail != 26 { return 0; }
     if !overlap::<9>(1, 2) || !overlap::<16>(2, 1) || !overlap::<23>(3, 1)

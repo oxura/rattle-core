@@ -15,7 +15,7 @@ use codegen::Unit;
 use foreign::{Crossing, Role};
 use layout::{ItemMap, Types};
 use limits::CompilationConfig;
-use mir::{Declaration, Entry, Format, IntTy, PackedFunction, Ty};
+use mir::{Declaration, Entry, Format, IntTy, Ty};
 use std::collections::HashMap;
 use std::fmt::Write;
 
@@ -233,7 +233,8 @@ fn import(out: &mut Output<'_>, id: u64, crossing: &Crossing, export: &str) -> R
 pub fn link(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool) -> Result<String, String> {
     let mut text = if llvm { String::new() } else { String::from(ENTRY) };
     let out = if llvm { Output::Imports(&mut text) } else { Output::Assembly(&mut text) };
-    render(crates, name, limits, out, "rattle_entry", None)?;
+    let tables = Tables::new(crates, limits, None)?;
+    render(&tables, crates, name, out, "rattle_entry", None)?;
     Ok(text)
 }
 
@@ -241,41 +242,46 @@ pub fn link(crates: &[Unit], name: &str, limits: CompilationConfig, llvm: bool) 
 pub fn incremental(crates: &[Unit], name: &str, limits: CompilationConfig, previous: &[u8])
     -> Result<(String, Vec<u8>, String), String> {
     let mut text = String::from(ENTRY);
-    let (next, stats) = render(crates, name, limits, Output::Assembly(&mut text), "rattle_entry", Some((previous, 0)))?;
+    let tables = Tables::new(crates, limits, None)?;
+    let (next, stats) = render(&tables, crates, name, Output::Assembly(&mut text), "rattle_entry", Some(previous))?;
     Ok((text, next, stats))
 }
 
-// The MIR root is always rattle_entry. Only its ELF name changes when the
-// model is linked separately from the reloadable entry point.
-#[partial]
-pub fn object(crates: &[Unit], name: &str, limits: CompilationConfig, symbol: &str, previous: Option<(&[u8], usize)>)
-    -> Result<(Vec<u8>, Vec<u8>, String), String> {
-    if !matches!(symbol, "rattle_entry" | "rattle_model" | "rattle_startup") {
-        return Err(String::from("scalar: unsupported entry symbol"));
-    }
-    let mut file = elf::Writer::new(symbol);
-    let (next, mut stats) = render(crates, name, limits, Output::Object(&mut file), symbol, previous)?;
-    Ok((file.finish(&mut stats)?, next, stats))
+// Positions, not references into a previous generation of decoded MIR.
+#[derive(Drop)]
+pub struct Tables {
+    items: ItemMap,
+    functions: HashMap<u64, (usize, usize)>,
+    statics: HashMap<u64, (usize, usize)>,
+    foreign: HashMap<u64, Crossing>,
+    pinned: usize,
+    scope: Option<Vec<u8>>,
 }
 
-#[partial]
-fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Output<'_>,
-          export: &str, previous: Option<(&[u8], usize)>) -> Result<(Vec<u8>, String), String> {
-    let mut items = ItemMap::new(limits);
-    let mut count = 0;
-    for unit in crates { count += unit.functions().len(); }
-    let mut functions: HashMap<u64, &PackedFunction> = HashMap::with_capacity(count);
-    let mut statics = HashMap::new();
-    let mut foreign = HashMap::new();
-    for unit in crates {
-        for f in unit.functions() {
-            functions.insert(f.id().to_bits(), f.item());
-        }
-        for d in unit.declarations() {
-            let decl = d.item().get();
-            items.insert(d.id(), &decl);
-            if let Declaration::Static(st) = &decl {
-                statics.insert(d.id().to_bits(), d);
+impl Tables {
+    #[partial]
+    pub fn new(crates: &[Unit], limits: CompilationConfig, resident: Option<usize>) -> Result<Self, String> {
+        let mut items = ItemMap::new(limits);
+        let mut count = 0;
+        for unit in crates { count += unit.functions().len(); }
+        let mut functions = HashMap::with_capacity(count);
+        let mut statics = HashMap::new();
+        let mut foreign = HashMap::new();
+        let pinned = resident.unwrap_or(0);
+        let mut remember = resident.is_some();
+        for (i, unit) in crates.iter().enumerate() {
+            for (j, f) in unit.functions().iter().enumerate() {
+                // check_ids compares duplicate bodies too. A mutable
+                // duplicate must go through that check on every edit.
+                if functions.insert(f.id().to_bits(), (i, j)).is_some() && i >= pinned { remember = false; }
+            }
+            for (j, d) in unit.declarations().iter().enumerate() {
+                let decl = d.item().get();
+                let Declaration::Static(st) = &decl else {
+                    items.insert(d.id(), &decl);
+                    continue;
+                };
+                statics.insert(d.id().to_bits(), (i, j));
                 if let Some(crossing) = crate::extract_crossing(d.id(), st)
                     && matches!(crossing.role(), Role::Import | Role::ShimImport)
                 {
@@ -287,12 +293,42 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
                 }
             }
         }
+        for (adapter, crossing) in &foreign {
+            if functions.contains_key(adapter) {
+                return Err(format!("scalar: conflicting import `{}`", crossing.name().as_str()));
+            }
+        }
+        let scope = if remember { Some(cache::scope(&crates[pinned..])) } else { None };
+        Ok(Tables { items, functions, statics, foreign, pinned, scope })
     }
+
+    pub fn matches(&self, crates: &[Unit]) -> bool {
+        self.scope.as_ref().is_some_and(|old| *old == cache::scope(&crates[self.pinned..]))
+    }
+
+    // The MIR root is always rattle_entry. Only its ELF name changes when
+    // the model is linked separately from the reloadable entry point.
+    #[partial]
+    pub fn object(&self, crates: &[Unit], name: &str, symbol: &str, previous: Option<&[u8]>)
+        -> Result<(Vec<u8>, Vec<u8>, String), String> {
+        if !matches!(symbol, "rattle_entry" | "rattle_model" | "rattle_startup") {
+            return Err(String::from("scalar: unsupported entry symbol"));
+        }
+        let mut file = elf::Writer::new(symbol);
+        let (next, mut stats) = render(self, crates, name, Output::Object(&mut file), symbol, previous)?;
+        Ok((file.finish(&mut stats)?, next, stats))
+    }
+}
+
+#[partial]
+fn render(tables: &Tables, crates: &[Unit], name: &str, mut out: Output<'_>,
+          export: &str, previous: Option<&[u8]>) -> Result<(Vec<u8>, String), String> {
+    let foreign = &tables.foreign;
     let id = ItemId::root(name).child("rattle_entry");
-    let Some(&entry) = functions.get(&id.to_bits()) else {
+    let Some(&(i, j)) = tables.functions.get(&id.to_bits()) else {
         return Err(format!("scalar: missing {name}::rattle_entry"));
     };
-    let f = entry.get();
+    let f = crates[i].functions()[j].item().get();
     let mut params = f.parameters.clone();
     if f.generics.parameter_count != 0 || !matches!(f.entry, Entry::Start)
         || f.result != Ty::Int(IntTy::U64) || f.parameters.len() != 4
@@ -301,17 +337,13 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
     {
         return Err(String::from("scalar: expected fn rattle_entry(*mut u8, u64, u32, u32) -> u64"));
     }
-    let mut types = Types::new(&items);
+    let mut types = Types::new(&tables.items);
     let mut interner = Interner::new();
     interner.intern_callee(id, Vec::new());
-    for (adapter, crossing) in &foreign {
-        if functions.contains_key(adapter) {
-            return Err(format!("scalar: conflicting import `{}`", crossing.name().as_str()));
-        }
-    }
     // A watch session owns the immutable SDK prefix and its previous
     // generation together. A disk sidecar always compares every unit.
-    let mut cache = previous.map(|(bytes, pinned)| cache::Cache::new(bytes, &crates[pinned..], name, limits, &foreign));
+    let pinned = tables.pinned;
+    let mut cache = previous.map(|bytes| cache::Cache::new(bytes, &crates[pinned..], name, tables.items.limits(), foreign));
     let mut index = 0usize;
     while let Some(key) = interner.worklist.get(index).copied() {
         index = index.wrapping_add(1);
@@ -338,9 +370,10 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
             continue;
         }
         if key.kind == KIND_STATIC {
-            let Some(item) = statics.get(&key.id) else {
+            let Some(&(i, j)) = tables.statics.get(&key.id) else {
                 return Err(String::from("scalar: missing static"));
             };
+            let item = &crates[i].declarations()[j];
             let Declaration::Static(st) = item.item().get() else {
                 return Err(String::from("scalar: not a static"));
             };
@@ -416,27 +449,22 @@ fn render(crates: &[Unit], name: &str, limits: CompilationConfig, mut out: Outpu
         let Some(callee) = interner.callees.get(key.id as usize).cloned() else {
             return Err(String::from("scalar: missing callee"));
         };
-        let Some(&packed) = functions.get(&callee.id.to_bits()) else {
+        let Some(&(i, j)) = tables.functions.get(&callee.id.to_bits()) else {
             return Err(String::from("scalar: missing function body"));
         };
+        let function = &crates[i].functions()[j];
+        let packed = function.item();
         if let Output::Object(file) = &mut out { file.label(key); }
         if let Output::Assembly(text) = &mut out {
             writeln!(text, ".Lfn{}:", key.id).map_err(|_| String::from("scalar: cannot write label"))?;
         }
-        let explain = |error: String| -> String {
-            for unit in crates {
-                for function in unit.functions() {
-                    if function.id() == callee.id { return format!("{error} in `{}`", function.name().as_str()); }
-                }
-            }
-            error
-        };
+        let explain = |error: String| format!("{error} in `{}`", function.name().as_str());
         if let Some(cache) = &mut cache {
-            cache.emit(&mut out, &mut types, &callee, packed, &mut interner, &foreign).map_err(explain)?;
+            cache.emit(&mut out, &mut types, &callee, packed, i < pinned, &mut interner, foreign).map_err(explain)?;
         } else {
             // LLVM still walks and checks the same reachable graph.
             let code = emit::compile_function(&mut types, &packed.get(), &callee.args,
-                                              &mut interner, &foreign, true, true).map_err(explain)?;
+                                              &mut interner, foreign, true, true).map_err(explain)?;
             if !interner.tables.is_empty() {
                 return Err(explain(String::from("scalar: indirect type tables are unsupported")));
             }

@@ -10,19 +10,19 @@ Use [LSP](docs/lsp.md) for completion, navigation and diagnostics as you type. U
 
 ## Android · release candidate
 
-<img src="docs/pulse.png" width="222" alt="Pulse on Android, showing a vector trail, a 95-minute activity log and a ride duration control"> <img src="docs/studio.png" width="420" alt="Print studio on Android in light and dark modes">
+<img src="docs/pulse.png" width="222" alt="Pulse activity log with a weekly total over a mountain trail"> <img src="docs/studio.png" width="420" alt="Print studio on Android in light and dark modes">
 
-The Android kit is **experimental**. Build the [candidate](docs/installation.md#move-the-android-sdk-to-another-machine) from source or use a trusted copy of the two matching release files. It is separate from the published language server below.
+The Android kit is **experimental** and separate from the published language server below. [Build the candidate](docs/installation.md#move-the-android-sdk-to-another-machine) or obtain a trusted installer and the matching archive. Put both files in the same directory. The standard templates build without the Android NDK.
 
 ```sh
 # Linux x86-64
-bash install-android.sh rattle-android-sdk-0.2.0-rc.2-linux-x86_64.tar.gz
+python3 -ISB install-android.py --offline
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
 ```powershell
 # Windows x64, PowerShell (ZIP beside the installer)
-py -3 -ISB install-android.py
+py -3 -ISB install-android.py --offline
 $env:Path = "$env:LOCALAPPDATA\Rattle\bin;$env:Path"
 ```
 
@@ -38,7 +38,7 @@ rattle run android --hot
 
 Log a ride in [Pulse](examples/pulse.rt), then edit its landscape or change the goal while it runs. Try `--template studio` for a [print designer](examples/studio.rt) or [Atlas](examples/atlas/) for a multi-file app with SQLite and device integration. [UI composition](docs/platforms.md#designing-a-scene) · [Signing and hot reload](docs/installation.md#create-an-android-app) · [Platform limits](docs/platforms.md#android-apps-experimental).
 
-Both kits require AVX2 and 64-bit Python 3.11+. Linux needs bubblewrap. The [Windows kit](docs/installation.md#windows-x64-android-kit) uses native executables without WSL or a sandbox. Use only trusted projects. Building APKs needs JDK 17+ and Google's Android tools; `doctor` can request missing packages through `sdkmanager`. `check` and `lsp` need neither a device nor Android tools.
+Both kits require AVX2 and 64-bit Python 3.11+. Linux needs bubblewrap. The [Windows kit](docs/installation.md#windows-x64-android-kit) uses native executables without WSL or a sandbox. Use only trusted projects. For APKs, install Java 17+ with `keytool` and the [Android command-line tools](https://developer.android.com/tools/sdkmanager). Run `doctor --install-android` inside a project to include any optional dependencies. `check` and `lsp` need neither a device nor Android tools.
 
 ## Language server · v0.1.0
 

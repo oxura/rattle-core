@@ -16,6 +16,7 @@
 #define SAMPLED VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
 #define COLOR VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
 #define TRANSFER VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+#define COPY_FROM VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
 #define PRESENT VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
 
 enum { STRIDE = 40, BATCH = 512, FRAMES = 2, SLOTS = 9, PAGE_SIZE_BYTES = 65536 };
@@ -94,6 +95,8 @@ struct renderer {
     VkExtent2D extent;
     uint32_t count, index;
     struct image *windows, *atlas, *layers[2], *target;
+    struct image *backdrop[2], *canvas;
+    bool copy_window;
     struct image *photos[PHOTO_SLOTS];
     struct batch retained[SLOTS];
     VkRenderPass load, clear;
@@ -212,9 +215,13 @@ static bool swapchain(struct renderer *v) {
     if (!v->extent.width || !v->extent.height) return false;
     n = caps.minImageCount + 1;
     if (caps.maxImageCount && n > caps.maxImageCount) n = caps.maxImageCount;
+    // Some window systems expose only COLOR_ATTACHMENT. Use a readable
+    // canvas on those surfaces instead of requesting an unsupported usage.
+    v->copy_window = caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VkSwapchainCreateInfoKHR info = {INFO(SWAPCHAIN_CREATE_INFO_KHR), .surface = v->surface,
         .minImageCount = n, .imageFormat = v->format, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
-        .imageExtent = v->extent, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        .imageExtent = v->extent, .imageArrayLayers = 1,
+        .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (v->copy_window ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
         .preTransform = caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
             ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform,
         .compositeAlpha = caps.supportedCompositeAlpha & -caps.supportedCompositeAlpha,
@@ -361,22 +368,24 @@ static bool buffers(struct renderer *v) {
     return true;
 }
 
-enum usage { LAYER, MASK, PHOTO };
+enum usage { LAYER, MASK, PHOTO, BACKDROP };
 
 static bool texture(struct renderer *v, struct image **out, VkExtent2D size, enum usage use) {
     struct image *im = *out = calloc(1, sizeof *im);
     if (!im) return false;
     im->size = size;
+    bool target = use == LAYER || use == BACKDROP;
     VkImageCreateInfo info = {INFO(IMAGE_CREATE_INFO), .imageType = VK_IMAGE_TYPE_2D,
         .format = use == MASK ? VK_FORMAT_R8_UNORM : use == PHOTO ? VK_FORMAT_R8G8B8A8_UNORM : v->format,
         .extent = {size.width, size.height, 1},
         .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
-        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | (use == LAYER ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT)};
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | (target ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0) |
+                 (use == LAYER ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : VK_IMAGE_USAGE_TRANSFER_DST_BIT)};
     if (!OK(vkCreateImage(v->device, &info, NULL, &im->handle))) return false;
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(v->device, im->handle, &req);
     if (!allocate(v, req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &im->memory) ||
-        !OK(vkBindImageMemory(v->device, im->handle, im->memory, 0)) || !view(v, im, info.format, use == LAYER)) return false;
+        !OK(vkBindImageMemory(v->device, im->handle, im->memory, 0)) || !view(v, im, info.format, target)) return false;
     // A descriptor, like the image, stays immutable until its last frame retires.
     VkDescriptorPoolSize one = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1};
     VkDescriptorPoolCreateInfo pool = {INFO(DESCRIPTOR_POOL_CREATE_INFO), .maxSets = 1,
@@ -436,9 +445,16 @@ static void release_windows(struct renderer *v) {
     v->swapchain = VK_NULL_HANDLE;
 }
 
+static void drop_backdrop(struct renderer *v) {
+    retire(v, &v->canvas);
+    retire(v, &v->backdrop[0]);
+    retire(v, &v->backdrop[1]);
+}
+
 int32_t rattle_vk_detach(void *ctx) {
     struct renderer *v = ctx;
     if (!v || v->cmd || v->acquired || !OK(vkDeviceWaitIdle(v->device))) return 0;
+    drop_backdrop(v);
     for (unsigned i = 0; i < FRAMES; i++) {
         struct frame *f = &v->frames[i];
         collect(v->device, f);
@@ -459,6 +475,7 @@ void rattle_vk_close(void *ctx) {
     if (d) {
         vkDeviceWaitIdle(d);
         vkDestroyCommandPool(d, v->commands, NULL);
+        drop_backdrop(v);
         retire(v, &v->atlas);
         for (unsigned i = 0; i < PHOTO_SLOTS; i++) retire(v, &v->photos[i]);
         retire(v, &v->layers[0]);
@@ -570,6 +587,9 @@ failed:
 
 static VkPipelineStageFlags access_stage(VkImageLayout layout, VkAccessFlags *access) {
     switch (layout) {
+    case COPY_FROM:
+        *access = VK_ACCESS_TRANSFER_READ_BIT;
+        return VK_PIPELINE_STAGE_TRANSFER_BIT;
     case TRANSFER:
         *access = VK_ACCESS_TRANSFER_WRITE_BIT;
         return VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -604,6 +624,7 @@ static void start_pass(struct renderer *v) {
     im->layout = COLOR;
     VkRenderPassBeginInfo info = {INFO(RENDER_PASS_BEGIN_INFO), .renderPass = v->clearing ? v->clear : v->load,
         .framebuffer = im->framebuffer, .renderArea.extent = im->size, .clearValueCount = 1, .pClearValues = &v->background};
+    if (im == v->backdrop[0] || im == v->backdrop[1]) info.renderArea = v->clip;
     vkCmdBeginRenderPass(v->cmd, &info, VK_SUBPASS_CONTENTS_INLINE);
     v->clearing = false;
     v->drawing = true;
@@ -730,7 +751,8 @@ static bool target(struct renderer *v, uint32_t layer, uint32_t w, uint32_t h, i
     finish_target(v);
     if (!layer) {
         if (!acquire(v)) return false;
-        v->target = &v->windows[v->index];
+        if (!v->copy_window && !v->canvas && !texture(v, &v->canvas, v->extent, LAYER)) return false;
+        v->target = v->canvas ? v->canvas : &v->windows[v->index];
     } else {
         w = w < 4 ? 1 : w / 4;
         h = h < 4 ? 1 : h / 4;
@@ -812,6 +834,56 @@ static bool draw(struct renderer *v, struct image *source, VkPipeline pipeline, 
     return true;
 }
 
+// The first ten words are the final rounded instance. The remaining words
+// describe the scene viewport, scratch extent and two bottom-origin blit boxes.
+static bool backdrop(struct renderer *v, const uint32_t *p) {
+    struct image *scene = v->target;
+    VkRect2D clip = v->clip;
+    VkExtent2D size = {p[14], p[15]};
+    if (!scene || p[16] >= p[18] || p[17] >= p[19] || p[20] >= p[22] || p[21] >= p[23] ||
+        p[22] > size.width || p[23] > size.height) return false;
+    if (p[18] > scene->size.width || p[19] > scene->size.height) {
+        v->recreate = true; // Surface changed between layout and acquisition.
+        return false;
+    }
+    if (!v->blur && !pipeline(v, true)) return false;
+    for (int i = 0; i < 2; i++) {
+        struct image **slot = &v->backdrop[i];
+        if (!*slot || (*slot)->size.width != size.width || (*slot)->size.height != size.height) {
+            retire(v, slot);
+            if (!texture(v, slot, size, BACKDROP)) return false;
+        }
+    }
+    finish_target(v);
+    barrier(v, scene, COPY_FROM);
+    barrier(v, v->backdrop[0], TRANSFER);
+    VkImageBlit region = {
+        .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .srcOffsets = {{p[16], scene->size.height - p[19], 0}, {p[18], scene->size.height - p[17], 1}},
+        .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+        .dstOffsets = {{p[20], size.height - p[23], 0}, {p[22], size.height - p[21], 1}},
+    };
+    vkCmdBlitImage(v->cmd, scene->handle, COPY_FROM, v->backdrop[0]->handle, TRANSFER, 1, &region, VK_FILTER_LINEAR);
+    VkViewport viewport = {0, 0, size.width, size.height, 0, 1};
+    vkCmdSetViewport(v->cmd, 0, 1, &viewport);
+    v->clip = (VkRect2D){{p[20], size.height - p[23]}, {p[22] - p[20], p[23] - p[21]}};
+    float radius;
+    memcpy(&radius, p + 9, sizeof radius);
+    for (int i = 0; i < 2; i++) {
+        float step[4] = {0, 0, radius * 0.5f, 0};
+        step[i] = 1.f / (i ? size.height : size.width);
+        v->target = v->backdrop[1-i];
+        v->clearing = true;
+        if (!draw(v, v->backdrop[i], v->blur, step, (struct batch){.count = 1})) return false;
+        finish_target(v);
+    }
+    v->target = scene;
+    v->clip = clip;
+    viewport = (VkViewport){p[10], (float)scene->size.height - p[11] - p[13], p[12], p[13], 0, 1};
+    vkCmdSetViewport(v->cmd, 0, 1, &viewport);
+    return true;
+}
+
 static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint32_t *p, uint32_t bytes) {
     switch (op) {
     case 0: {
@@ -833,11 +905,17 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
         v->params[3] = 0;
         return ok;
     }
-    case 9: case 10: case 12: {
+    case 9: case 10: case 12: case 13: {
+        if (op == 13) {
+            if (bytes != 24 * 4 || !v->target || !v->params[0]) return false;
+            if (!visible(v)) return true;
+            if (!backdrop(v, p)) return false;
+            bytes = STRIDE;
+        }
         if (!bytes || bytes > BATCH * STRIDE || bytes % STRIDE || !v->params[0]) return false;
         if (op == 10 && object >= SLOTS) return false;
         if (op == 12 && (!object || object > PHOTO_SLOTS)) return false;
-        struct image *source = op == 12 ? v->photos[object-1] : v->atlas;
+        struct image *source = op == 13 ? v->backdrop[0] : op == 12 ? v->photos[object-1] : v->atlas;
         // A clipped capture is still needed for future retained draws.
         if (op != 10 && !visible(v)) return v->target && source;
         struct batch b = {.count = bytes / STRIDE};
@@ -880,7 +958,7 @@ static bool command(struct renderer *v, uint32_t op, uint32_t object, const uint
     case 6:
         if (bytes || !v->target) return false;
         if (object) {
-            if (v->target->memory) return false;
+            if (v->target->memory && v->target != v->canvas) return false;
             retire(v, &v->layers[0]);
             retire(v, &v->layers[1]);
         }
@@ -931,6 +1009,16 @@ uint64_t rattle_vk_present(void *ctx) {
     if (!v->acquired || !uploads(v)) return 0;
     finish_target(v);
     struct image *im = &v->windows[v->index];
+    if (v->canvas) {
+        if (!v->blur && !pipeline(v, true)) return 0;
+        v->target = im;
+        v->clip = (VkRect2D){.extent = v->extent};
+        VkViewport viewport = {0, 0, v->extent.width, v->extent.height, 0, 1};
+        vkCmdSetViewport(v->cmd, 0, 1, &viewport);
+        v->clearing = true;
+        if (!draw(v, v->canvas, v->blur, (float[4]){0}, (struct batch){.count = 1})) return 0;
+        finish_target(v);
+    }
     barrier(v, im, PRESENT);
     struct frame *f = &v->frames[v->slot];
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;

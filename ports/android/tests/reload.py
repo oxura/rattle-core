@@ -17,12 +17,13 @@ from zipfile import ZipFile
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('serial')
 parser.add_argument('--llvm', type=Path)
+parser.add_argument('--rattle', type=Path, help='test an installed SDK including its own host and linker')
 args = parser.parse_args()
 if not re.fullmatch(r'emulator-\d+', args.serial):
     parser.error('use a disposable emulator')
 adb = ['adb', '-s', args.serial]
 port = Path(__file__).resolve().parents[1]
-cli = port.parents[1] / 'rattle'
+cli = args.rattle.resolve() if args.rattle else port.parents[1] / 'rattle'
 name = 'reload' + secrets.token_hex(5)
 package = f'com.example.{name}.debug.hot'
 
@@ -90,6 +91,8 @@ with TemporaryDirectory() as tmp:
             apk, = (project / 'build').glob('*-hot.apk')
             installed = apk.read_bytes()
             with ZipFile(apk) as files:
+                if args.rattle and not args.llvm and 'lib/arm64-v8a/librattle_host.so' not in files.namelist():
+                    raise AssertionError('missing portable host')
                 if any(s.endswith('.dex') for s in files.namelist()):
                     raise AssertionError('unexpected DEX in hot APK')
             pid = shell(f'pidof {package}')

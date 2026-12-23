@@ -43,6 +43,10 @@ ZIPALIGN = TOOLS / ('zipalign' + EXE)
 APKSIGNER = TOOLS / 'lib/apksigner.jar'
 D8 = TOOLS / 'lib/d8.jar'
 ANDROID = SDK / 'platforms/android-36/android.jar'
+KIT_LD = TOOLS / 'lld-bin' / ('lld' + EXE)
+KIT = ROOT / 'sdk/android/host'
+PACKAGED = KIT.parent.is_dir()
+HOST_STAMP = KIT.parent / 'host.sha256'
 TEXT_ROOT = OUT
 DEVICE = {'camera': 1, 'gallery': 2, 'notifications': 4, 'location': 8, 'maps': 16}
 CAPABILITIES = frozenset(('sqlite', 'internet', 'cleartext', *DEVICE))
@@ -234,8 +238,51 @@ def package_runtimes():
         obj.with_suffix('.sha256').write_text(runtime_digest(obj) + '\n')
 
 
+def host_files():
+    return sorted(p for p in KIT.rglob('*') if p.is_file())
+
+
+def host_digest():
+    inputs = [*host_files(), Path(__file__), *PORT.glob('*.c'), *PORT.glob('*.h'),
+              *(PORT / 'src').glob('*.rt'), *(PORT / 'res/raw').glob('*.glsl')]
+    return arm64.dev._digest(sorted(inputs, key=lambda path: path.as_posix())).hex()
+
+
+def check_host():
+    if not HOST_STAMP.is_file() or HOST_STAMP.read_text().strip() != host_digest():
+        raise ValueError('packaged Android host has changed; reinstall the SDK or build from source')
+
+
+def link_kit(work, obj, backend, hot, session, release):
+    # Build Tools 36 includes an ELF linker on both hosts. Only the tiny
+    # application entry and Rattle model are linked per app. The second DSO
+    # carries the platform imports, renderer and Android lifecycle code.
+    update = hot and hot.device
+    host = KIT / (backend + ('-hot' if hot else '')) / 'librattle_host.so'
+    name = 'librattle-update.so' if update else 'librattle.so'
+    entry = 'update.o' if update else 'hot.o' if hot else 'app.o'
+    lib = work / name
+    command = [KIT_LD, '-flavor', 'gnu', '-m', 'aarch64linux', '-shared', '--no-threads', '-s',
+               '-z', 'defs', '-z', 'now', '-z', 'relro', '-z', 'noexecstack', '-z', 'max-page-size=16384',
+               '--soname=' + name, '--pack-dyn-relocs=android', '--wrap=write',
+               KIT / entry, obj, host, '-o', lib]
+    if hot and not update:
+        # The channel belongs to this install only, never to a shared SDK.
+        (work / 'channel').write_bytes(hot.channel.encode('ascii') + b'\0')
+        command.extend(['-b', 'binary', 'channel'])
+    if release:
+        subprocess.run([*command, '--icf=safe', '--build-id=sha1'], cwd=work, check=True)
+    else:
+        def invoke():
+            # LLD 9 predates AArch64 relaxation and the --no-relax flag.
+            subprocess.run([*command, '--icf=none', '--build-id=0x' + '00' * 20], cwd=work, check=True)
+        relink.link(session if not hot or update else None, obj, lib, invoke)
+    return [lib] if update else [lib, host]
+
+
 def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm=None, native_text=False, abi=ARM,
-           vulkan=False, cache=False, split=False, session=None, hot=None, app_tree=False, features=()):
+           vulkan=False, cache=False, split=False, session=None, hot=None, app_tree=False, features=(),
+           portable=False, release=False):
     dev = arm64.dev
     # A low-level probe must always exercise both emitters, never a saved object.
     cached = cache and activity and not probe and not c_sources and project.is_file()
@@ -328,6 +375,10 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                 else:
                     program.replace(obj)
         return obj
+
+    if portable:
+        obj = compile_units(units, work, standalone, model_only=True)
+        return link_kit(work, obj, backend, hot, session, release)
 
     def shared(name, *inputs, model=None):
         lib = work / name
@@ -620,10 +671,13 @@ def resources_apk(work, name, package_id, activity, native_text, vulkan, version
     if cache:
         files = sorted(p for p in (PORT / 'res').rglob('*') if p.is_file())
         flags = [name, package_id, str(native_text), repr(version), str(hot), str(vulkan), *sorted(features),
-                 *(p.relative_to(PORT) for p in files)]
+                 *(p.relative_to(ROOT) for p in files)]
         tools = [AAPT2, ANDROID]
         if vulkan:
-            tools.append(GLSLC)
+            if PACKAGED:
+                files.extend(sorted((KIT / 'spirv').glob('*.spv')))
+            else:
+                tools.append(GLSLC)
         resources = incremental.Objects(OUT / 'objects', [Path(__file__), Path(incremental.__file__)])
         with resources.compiling(unsigned, tools=tools, flags=flags,
                                  inputs=[PORT / 'NativeManifest.xml', *files]) as needed:
@@ -673,7 +727,9 @@ def link_resources(work, unsigned, name, package_id, activity, native_text, vulk
         resources = work / 'res'
         shutil.copytree(PORT / 'res', resources, ignore=shutil.ignore_patterns('raw'))
     run(AAPT2, 'compile', '--dir', resources, '-o', res)
-    shaders = compile_spirv(work) if vulkan else PORT / 'res/raw'
+    shaders = PORT / 'res/raw'
+    if vulkan:
+        shaders = KIT / 'spirv' if PACKAGED else compile_spirv(work)
     options = ['-A', shaders, '--rename-resources-package', package_id] if activity else ['--java', gen]
     if version:
         code, label = version
@@ -686,7 +742,7 @@ def link_resources(work, unsigned, name, package_id, activity, native_text, vulk
 @contextmanager
 def debug_session(cache, *, watch=False, single=False):
     """Overlap keystore loading with compilation. Only local debug builds use this JVM."""
-    javac, java = jdk('javac'), jdk('java')
+    java = jdk('java')
     jar = APKSIGNER
     source = PORT / 'DebugSigner.java'
     OUT.mkdir(parents=True, exist_ok=True)
@@ -696,6 +752,7 @@ def debug_session(cache, *, watch=False, single=False):
             classpath = PORT / 'DebugSigner.jar'
             packaged = classpath.is_file()
             if not packaged:
+                javac = jdk('javac')
                 classpath = folder
                 classes = incremental.Objects(OUT / 'objects' if cache else None, [Path(__file__)])
                 with classes.compiling(Path(folder) / 'DebugSigner.class', tools=[javac, jar],
@@ -706,10 +763,13 @@ def debug_session(cache, *, watch=False, single=False):
             # C1 shortens a single invocation, but leaves signature checks
             # several times slower when the same process signs many APKs.
             vm = [] if watch else ['-XX:TieredStopAtLevel=1', '-XX:+UseSerialGC', '-Xms32m']
-            if packaged and not watch:
+            # A jlink runtime may have no base archive. Requesting a
+            # dynamic dump there aborts the VM before the signer starts.
+            base = java.resolve().parents[1] / ('bin' if WINDOWS else 'lib') / 'server/classes.jsa'
+            if packaged and not watch and base.is_file():
                 # HotSpot shares class metadata, not an app or a running
-                # signer. A different JDK or JAR must never reuse this file.
-                tools = [java, classpath, jar]
+                # signer. A different runtime or JAR must never reuse it.
+                tools = [java, base, classpath, jar]
                 key = hashlib.sha256(os.fsencode(repr([incremental.identity(p) for p in tools]))).hexdigest()
                 archive = OUT / 'signer.jsa'
                 stamp = OUT / 'signer.key'
@@ -800,7 +860,7 @@ def package(work, libs, name, package_id, *, activity=False, llvm=False, native_
                 archive.writestr(ZipInfo('classes.dex'), device_dex)
             for image in images:
                 archive.writestr(ZipInfo('assets/images/' + image.name), image.read_bytes())
-            notice = NDK_ROOT / 'sources/android/native_app_glue/NOTICE'
+            notice = KIT / 'NOTICE.android_native_app_glue' if PACKAGED else NDK_ROOT / 'sources/android/native_app_glue/NOTICE'
             archive.writestr(ZipInfo('assets/NOTICE.android_native_app_glue'), notice.read_bytes(), ZIP_DEFLATED)
             if native_text:
                 archive.writestr(ZipInfo('assets/NOTICE.text'), (text_dir(abi) / 'NOTICE.text').read_bytes(), ZIP_DEFLATED)
@@ -865,7 +925,14 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
         raise ValueError('hot reload needs a standalone debug build')
     if WINDOWS and (abi != ARM or llvm or probe):
         raise ValueError('the Windows SDK requires an ARM64 device and the direct backend (no --llvm or --probe)')
-    for path in (ANDROID, AAPT2, CLANG, LD, ZIPALIGN):
+    portable = (PACKAGED and activity and output is not None and abi == ARM and optimize
+                and not (features or llvm or native_text or probe or c_sources))
+    if PACKAGED and (not session or not session.process):
+        check_host()
+    tools = [KIT_LD] if portable else [CLANG, LD]
+    if PACKAGED and not portable and not CLANG.is_file():
+        raise ValueError('this configuration needs the NDK; run rattle doctor --full --install-android')
+    for path in (ANDROID, AAPT2, ZIPALIGN, *tools):
         if not path.is_file():
             raise ValueError(f'missing {path}; check ANDROID_HOME and the Android SDK packages')
     if not arm64.LINKER.is_file():
@@ -910,7 +977,8 @@ def build(project, name, package_id, *, abi=ARM, llvm=None, activity=False, nati
                                           version, cache and activity, bool(hot), features)
             libs = native(stage, project, probe, optimize, c_sources, activity=activity, llvm=llvm,
                           native_text=native_text, abi=abi, vulkan=vulkan, cache=cache, split=split,
-                          session=session, hot=hot, app_tree=app_tree, features=features)
+                          session=session, hot=hot, app_tree=app_tree, features=features,
+                          portable=portable, release=release)
             if key:
                 key.result()
         if updating:

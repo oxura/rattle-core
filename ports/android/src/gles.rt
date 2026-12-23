@@ -45,14 +45,16 @@ fn program(assets: *mut u8, vert: &[u8], frag: &[u8]) -> Option<u32> {
 
 pub struct Renderer {
     window: Window, assets: *mut u8,
-    scene: u32, viewport: u32, shift: u32, blur: u32, step: u32,
+    pub(crate) scene: u32, viewport: u32, shift: u32, blur: u32, step: i32, radius: i32,
+    pub(crate) backdrop: crate::Backdrop,
     pub(crate) scroll: i32, pub(crate) arrays: [u32; 9], pub(crate) retained: [u32; 9],
 }
 
 impl Renderer {
     pub fn new() -> Self {
         Self { window: Window::new(), assets: core::ptr::null_mut(),
-            scene: 0, viewport: 0, shift: 0, blur: 0, step: 0, scroll: -1, arrays: [0; 9], retained: [0; 9] }
+            scene: 0, viewport: 0, shift: 0, blur: 0, step: -1, radius: -1,
+            backdrop: crate::Backdrop::new(), scroll: -1, arrays: [0; 9], retained: [0; 9] }
     }
 
     pub fn live(&self) -> bool { self.scene != 0 && self.window.attached() }
@@ -78,6 +80,15 @@ impl Renderer {
         Some(())
     }
 
+    pub(crate) fn blur(&mut self) -> Option<(u32, i32, i32)> {
+        if self.blur == 0 {
+            self.blur = program(self.assets, b"blur_vert.glsl\0", b"blur_frag.glsl\0")?;
+            self.step = unsafe { glGetUniformLocation(self.blur, b"stepUV\0".as_ptr()) };
+            self.radius = unsafe { glGetUniformLocation(self.blur, b"radius\0".as_ptr()) };
+        }
+        Some((self.blur, self.step, self.radius))
+    }
+
     // Program and uniform slots are reserved in the native command stream.
     // They are already populated in the widget host's command buffers.
     pub(crate) fn bind(&mut self, op: u32, args: &mut [u32]) -> Option<u32> {
@@ -86,12 +97,9 @@ impl Renderer {
             args[3] = self.shift;
             Some(self.scene)
         } else if op == 3 && args.len() == 2 {
-            if self.blur == 0 {
-                self.blur = program(self.assets, b"blur_vert.glsl\0", b"blur_frag.glsl\0")?;
-                self.step = unsafe { glGetUniformLocation(self.blur, b"stepUV\0".as_ptr()) as u32 };
-            }
-            args[0] = self.step;
-            Some(self.blur)
+            let (program, step, _) = self.blur()?;
+            args[0] = step as u32;
+            Some(program)
         } else { None }
     }
 

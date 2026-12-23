@@ -13,6 +13,31 @@ pub enum Align { Start, Center, End }
 #[derive(Clone, Copy)]
 pub enum Weight { Regular, Medium, Bold }
 
+#[derive(Clone, Copy)]
+pub enum Family { Sans, Serif, Mono, Condensed }
+
+/// Android system type with script fallback. Tracking is in thousandths
+/// of an em (-64..63). Rows reserve the requested 1..8 line budget.
+#[derive(Clone, Copy)]
+pub struct Font {
+    pub sp: u8, pub weight: Weight, pub family: Family,
+    pub italic: bool, pub tracking: i8, pub lines: u8,
+}
+
+impl Font {
+    pub fn new(sp: u8, weight: Weight) -> Self {
+        Self { sp, weight, family: Family::Sans, italic: false, tracking: 0, lines: 1 }
+    }
+
+    fn spec(self, align: Align) -> u32 {
+        // 0..8 are named presets. Bit 16 denotes an icon, never a font.
+        let style = 9 + (self.sp.clamp(8, 72) - 8) as u32 * 3 + self.weight as u32;
+        style | (align as u32) << 8 | ((self.lines.clamp(1, 8) - 1) as u32) << 17
+            | (self.family as u32) << 20 | (self.italic as u32) << 22
+            | ((self.tracking.clamp(-64, 63) as u32) & 127) << 23
+    }
+}
+
 /// A child in the canvas coordinate system: left, top, width, height, content.
 /// Coordinates scale with the canvas; typography and radii remain in sp and dp.
 pub struct Layer<'a>(pub u16, pub u16, pub u16, pub u16, pub Element<'a>);
@@ -45,6 +70,93 @@ pub enum Segment {
 #[derive(Clone, Copy)]
 pub enum Brush { Solid(u32), Linear(u32, u32), Vertical(u32, u32), Radial(u32, u32) }
 
+impl Brush {
+    fn write(self, out: &mut crate::Writer) {
+        let (mode, from, to) = match self {
+            Brush::Solid(c) => (0, c, c),
+            Brush::Linear(a, b) => (1, a, b),
+            Brush::Vertical(a, b) => (2, a, b),
+            Brush::Radial(a, b) => (3, a, b),
+        };
+        out.word(from);
+        out.word(to);
+        out.byte(mode);
+    }
+}
+
+/// Outer shadow in dp. Positive x/y move right/down; negative spread
+/// contracts the silhouette. Zero softness gives a hard edge; the cap is
+/// 128 raster pixels. Color is ARGB.
+#[derive(Clone, Copy)]
+pub struct Shadow {
+    pub x: i16,
+    pub y: i16,
+    pub softness: u16,
+    pub spread: i16,
+    pub color: u32,
+}
+
+/// Native panel. The backdrop samples earlier layers, not the child or the
+/// panel's own shadow. The outline is painted inside the edge, over the child.
+#[derive(Clone, Copy)]
+pub struct Panel {
+    pub radius: u16,
+    pub fill: Brush,
+    pub blur: u16,
+    outline: Option<(u16, Brush)>,
+    shadow: Option<Shadow>,
+}
+
+impl Panel {
+    pub fn new(radius: u16, fill: Brush) -> Self {
+        Self { radius, fill, blur: 0, outline: None, shadow: None }
+    }
+
+    /// Corner and blur radii in dp. Pass transparent ARGB for untinted blur.
+    /// Blur is capped at 128 raster pixels; zero bypasses backdrop capture.
+    pub fn glass(radius: u16, blur: u16, tint: u32) -> Self {
+        Self { blur, ..Self::new(radius, Brush::Solid(tint)) }
+    }
+
+    pub fn outline(mut self, width: u16, brush: Brush) -> Self {
+        self.outline = Some((width, brush));
+        self
+    }
+
+    pub fn shadow(mut self, shadow: Shadow) -> Self {
+        self.shadow = Some(shadow);
+        self
+    }
+
+    fn paint<M: Copy>(&self, ui: &mut Screen<M>, rect: Rect, foreground: bool) {
+        let xy = rect.x | rect.y << 16;
+        let size = rect.w | rect.h << 16;
+        let radius = self.radius as u32;
+        let (width, brush) = if foreground {
+            let Some((width, brush)) = self.outline else { return; };
+            if width == 0 { return; }
+            (width, brush)
+        } else {
+            if self.blur != 0 {
+                ui.part(59, xy, size).word(radius | (self.blur as u32) << 16);
+            }
+            if let Some(s) = self.shadow && s.color >> 24 != 0
+                && (s.x != 0 || s.y != 0 || s.softness > 0 || s.spread > 0) {
+                let out = ui.part(61, xy, size);
+                out.word(s.color);
+                out.word(radius | (s.softness as u32) << 16);
+                out.word(s.x as u16 as u32 | (s.y as u16 as u32) << 16);
+                out.word(s.spread as u16 as u32);
+            }
+            (0, self.fill)
+        };
+        if matches!(brush, Brush::Solid(c) if c >> 24 == 0) { return; }
+        let out = ui.part(60, xy, size);
+        brush.write(out);
+        out.word(radius | (width as u32) << 16);
+    }
+}
+
 /// Native Android vector. Both paths use the same nonzero design dimensions
 /// and start with Move. Fill uses even-odd parity, including holes. Up to
 /// 1024 segments total. The slot clips the result, including blur.
@@ -68,15 +180,7 @@ impl<'a> Vector<'a> {
         assert!(matches!(self.path.first(), Some(Segment::Move(..))));
         assert!(self.mask.is_empty() || matches!(self.mask.first(), Some(Segment::Move(..))));
         // Keep the brush separate from the reusable alpha-mask key.
-        let (mode, from, to) = match self.brush {
-            Brush::Solid(c) => (0, c, c),
-            Brush::Linear(a, b) => (1, a, b),
-            Brush::Vertical(a, b) => (2, a, b),
-            Brush::Radial(a, b) => (3, a, b),
-        };
-        out.word(from);
-        out.word(to);
-        out.byte(mode);
+        self.brush.write(out);
         out.word(self.width as u32 | (self.height as u32) << 16);
         out.word(self.stroke as u32 | (self.blur as u32) << 16);
         out.word(self.path.len() as u32 | (self.mask.len() as u32) << 16);
@@ -137,6 +241,7 @@ pub enum Element<'a> {
     /// Android-shaped, wrapping text. The line budget (1..8) bounds both the
     /// reserved height and the final ellipsis. Size and weight match Type.
     Paragraph(u8, Weight, Align, u32, u8, &'a str),
+    Styled(Font, Align, u32, &'a str),
     /// Design width, height and layers in back-to-front order. Measured
     /// canvases keep their ratio, explicitly sized canvases fill their slot.
     Canvas(u16, u16, &'a [Layer<'a>]),
@@ -154,6 +259,7 @@ pub enum Element<'a> {
     ProgressTo(u32, u32, u16),
     Inset(u32, u32, &'a Element<'a>),
     Surface(Material, &'a Element<'a>),
+    Panel(&'a Panel, &'a Element<'a>),
     Space,
 }
 
@@ -324,7 +430,7 @@ impl Rect {
     #[inline(never)]
     fn draw<M: Copy>(&self, ui: &mut Screen<M>, root: &Element) {
         // Simple rows don't need a traversal stack.
-        if !matches!(root, Element::Surface(..) | Element::Inset(..) | Element::Row(..)
+        if !matches!(root, Element::Surface(..) | Element::Panel(..) | Element::Inset(..) | Element::Row(..)
             | Element::Column(..) | Element::Stack(..) | Element::Flow(..)
             | Element::Canvas(..) | Element::Pin(..) | Element::Adaptive(..)) {
             self.leaf(ui, root);
@@ -341,6 +447,13 @@ impl Rect {
                     ui.material(rect.x | (rect.y << 16), rect.w | (rect.h << 16), material.from, material.to,
                         material.radius as u32 | ((material.shadow as u32) << 16));
                     Some(Cursor::new(rect, inner))
+                }
+                Element::Panel(panel, inner) if rect.w > 0 && rect.h > 0 => {
+                    panel.paint(ui, rect, current.index != 0);
+                    if current.index == 0 {
+                        current.index = 1;
+                        Some(Cursor::new(rect, inner))
+                    } else { None }
                 }
                 Element::Inset(dx, dy, inner) if current.index == 0 => {
                     current.index = 1;
@@ -376,16 +489,15 @@ impl Rect {
             Element::Icon(symbol, color) => {
                 ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color, 0x10000 | *symbol as u32, "");
             }
-            Element::Type(sp, weight, align, color, text)
-            | Element::Paragraph(sp, weight, align, color, _, text) => {
-                // Bits 0..7: preset or size/weight; 8..9: alignment; 16: icon.
-                let style = 9 + ((*sp).clamp(8, 72) - 8) as u32 * 3 + *weight as u32;
-                let extra = match element {
-                    Element::Paragraph(_, _, _, _, n, _) => (*n).clamp(1, 8) - 1,
-                    _ => 0,
+            Element::Type(_, _, align, color, text) | Element::Paragraph(_, _, align, color, _, text)
+            | Element::Styled(_, align, color, text) => {
+                let font = match element {
+                    Element::Type(sp, weight, ..) => Font::new(*sp, *weight),
+                    Element::Paragraph(sp, weight, _, _, n, _) => Font { lines: *n, ..Font::new(*sp, *weight) },
+                    Element::Styled(font, ..) => *font,
+                    _ => unreachable!(),
                 };
-                ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color,
-                    style | ((*align as u32) << 8) | ((extra as u32) << 17), text);
+                ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color, font.spec(*align), text);
             }
             Element::Text(style, align, color, text) => {
                 ui.paint(self.x | (self.y << 16), self.w | (self.h << 16), *color,
@@ -444,7 +556,7 @@ impl<'a, M: Copy> Screen<'a, M> {
                 Style::Caption => 18,
             }),
             Element::Type(sp, ..) => self.scaled(((*sp).clamp(8, 72) as u32 * 4 + 2) / 3),
-            Element::Paragraph(sp, _, _, _, lines, _) => self.scaled(
+            Element::Paragraph(sp, _, _, _, lines, _) | Element::Styled(Font { sp, lines, .. }, ..) => self.scaled(
                 (((*sp).clamp(8, 72) as u32 * 4 + 2) / 3) * (*lines).clamp(1, 8) as u32),
             Element::Canvas(w, h, _) | Element::Vector(Vector { width: w, height: h, .. }) => {
                 let base = (*w).max(1) as u32;
@@ -462,7 +574,7 @@ impl<'a, M: Copy> Screen<'a, M> {
             Element::Icon(..) => 24,
             Element::Image(..) => width,
             Element::Progress(_) | Element::ProgressTo(..) => 8,
-            Element::Surface(_, child) => self.preferred(width, child, next),
+            Element::Surface(_, child) | Element::Panel(_, child) => self.preferred(width, child, next),
             Element::Inset(dx, dy, child) => {
                 let inner = width.saturating_sub((*dx).min(65535) * 2);
                 self.preferred(inner, child, next) + (*dy).min(65535) * 2

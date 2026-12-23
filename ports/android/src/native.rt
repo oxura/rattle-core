@@ -116,16 +116,24 @@ impl Runtime {
             } else {
                 let header = frame::header(&mut data)?;
                 let old = self.page.id;
-                if opening || header.id != old {
-                    self.display.interrupt();
-                    if !opening && self.modal.is_none() && h.animate != 0 && self.display.live() && header.id != 0 {
-                        self.display.capture(h, &self.page, self.drag, header.transition)?;
-                    }
-                    self.drag = 0;
-                    self.rebound = None;
+                let switch = opening || header.id != old;
+                if switch { self.display.interrupt(); }
+                let animate = switch && !opening && self.modal.is_none() && h.animate != 0
+                    && self.display.live() && header.id != 0;
+                if animate && self.page.rows.iter().any(|r| r.shared) {
+                    // Only shared transitions need both layouts simultaneously.
+                    let mut next = Page::new();
+                    next.revision = self.page.revision;
+                    let entry = header.transition;
+                    next.read(&mut data, h, Some(header))?;
+                    self.display.capture(h, &self.page, Some(&next), self.drag, entry)?;
+                    self.page = next;
+                } else {
+                    if animate { self.display.capture(h, &self.page, None, self.drag, header.transition)?; }
+                    self.page.read(&mut data, h, Some(header))?;
                 }
+                if switch { self.drag = 0; self.rebound = None; }
                 self.editor = None;
-                self.page.read(&mut data, h, Some(header))?;
                 if opening || self.page.id != old { unsafe { rattle_schedule(h, 0, 0); } }
                 if matches!(data.first(), Some(46 | 47)) {
                     if self.page.step != 0 { return None; }

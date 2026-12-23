@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Build standard ARM64 APKs without downloading the NDK. Linux and Windows use the same `install-android.py`; `rattle doctor --full` checks the optional native toolchain.
+- Compose [glass panels, gradient outlines, shadows and custom type](docs/platforms.md#designing-a-scene). Drag the Pulse header to open History with a shared landscape transition.
+- Reuse SDK tables across model edits and avoid redundant aggregate copies and stack frames in the direct ARM64 backend.
+
 - Build Android apps on Windows x64 without WSL using the [experimental Windows kit](docs/installation.md#windows-x64-android-kit). The compiler and language server are native PE executables. Use trusted inputs only.
 - Try `rattle new trail --template pulse` for [vector paths, masks, blur, wrapped type, spring motion and page transitions](docs/platforms.md#designing-a-scene).
 - Reuse checked application bodies on exact snapshot matches, including module paths and dependencies. A failed build does not replace the last good APK.

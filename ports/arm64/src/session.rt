@@ -3,6 +3,7 @@
 // Adapted from compiler/cli/src/steps.rt and compiler/cli/rattle/src/bodies.rt.
 //! One sandbox per watch command. The SDK inputs are immutable for its lifetime;
 //! only the application source tree and the generated entry bodies can change.
+use arm64_macos::scalar::{self, Tables};
 use cli::arguments::Arguments;
 use cli::{disk, exports, header::Kind, messages, render, steps};
 use codegen::Unit;
@@ -92,7 +93,7 @@ fn emit(session: &mut Session, args: &Arguments, mut versions: Versions, pool: &
 }
 
 struct Link {
-    units: Vec<Unit>, versions: Vec<Versions>, previous: Vec<u8>,
+    units: Vec<Unit>, versions: Vec<Versions>, previous: Vec<u8>, tables: Option<Tables>,
 }
 
 impl Link {
@@ -114,14 +115,21 @@ impl Link {
         self.append("app.rtb", limits)?;
         self.append("android_entry.rtb", limits)?;
         steps::check_versions(&self.versions)?;
-        steps::check_ids(&self.units, "android_entry")?;
         if command == b'I' {
-            let imports = arm64_macos::scalar::link(&self.units, "android_entry", limits, true)?;
+            steps::check_ids(&self.units, "android_entry")?;
+            let imports = scalar::link(&self.units, "android_entry", limits, true)?;
             return disk::write("program", imports.as_bytes());
         }
         let symbol = if command == b'H' { "rattle_startup" } else { "rattle_model" };
-        let (program, cache, stats) = arm64_macos::scalar::object(
-            &self.units, "android_entry", limits, symbol, Some((self.previous.as_slice(), pinned)))?;
+        let mut indexed = 0usize;
+        if !self.tables.as_ref().is_some_and(|t| t.matches(&self.units)) {
+            steps::check_ids(&self.units, "android_entry")?;
+            self.tables = Some(Tables::new(&self.units, limits, Some(pinned))?);
+            for unit in &self.units { indexed += unit.functions().len(); }
+        }
+        let (program, cache, mut stats) = self.tables.as_ref().unwrap()
+            .object(&self.units, "android_entry", symbol, Some(self.previous.as_slice()))?;
+        stats.push_str(&format!("indexed {indexed}\n"));
         disk::write("program", &program)?;
         disk::write("codegen.stats", stats.as_bytes())?;
         self.previous = cache;
@@ -137,7 +145,7 @@ pub fn serve(words: &[String]) -> Result<(), String> {
     }
     let pool = Pool::new(args.threads.unwrap_or(1));
     let (mut session, versions) = open(&args)?;
-    let mut linker = Link { units: Vec::new(), versions: Vec::new(), previous: Vec::new() };
+    let mut linker = Link { units: Vec::new(), versions: Vec::new(), previous: Vec::new(), tables: None };
     let mut command = [0u8];
     let mut checked = false;
     while io::stdin().read(&mut command).map_err(|e| e.to_string())? != 0 {

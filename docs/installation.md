@@ -75,7 +75,11 @@ rattle run android
 
 Use `rattle new poster --template studio` for the [print studio](../examples/studio.rt). `rattle check` reports compiler diagnostics as JSON and exits nonzero on errors; `rattle lsp` starts the editor server on stdio in the current project. Neither requires Google's SDK. Host tools and UI interfaces must belong to the same kit.
 
-For APKs, install a JDK (17+) and the [Android command-line tools](https://developer.android.com/tools/sdkmanager). Set `ANDROID_HOME` if the SDK is not in `$HOME/Android/Sdk`. `rattle doctor --install-android` asks `sdkmanager` to install only missing packages: platform-tools, platform 36, Build Tools 36.0.0 and NDK 28.2.13676358. Review Google's licenses when prompted. These downloads are separate from Rattle and can take several GiB. Plain `doctor` checks the host without downloading anything.
+For APKs, install Java 17+ with `keytool` and the [Android command-line tools](https://developer.android.com/tools/sdkmanager). Set `ANDROID_HOME` if the SDK is not in `$HOME/Android/Sdk`. Plain `rattle doctor` checks without downloading. Add `--install-android` to request missing packages from `sdkmanager` and review Google's licenses.
+
+- **Installed kit:** platform-tools, platform 36 and Build Tools 36.0.0. Standard ARM64 apps, including Hot Reload and Vulkan, use the packaged Android host and Build Tools linker. No NDK or Java compiler is needed for the templates.
+- **System integrations:** run `rattle doctor --install-android` in the project directory after enabling a capability in `rattle.toml`. The NDK (28.2.13676358) builds the customized host. Use `rattle doctor --full --install-android` to prepare it in advance.
+- **Source checkout:** install a full JDK 17+ and the NDK. The checkout builds its own runtime, shaders and signing helper.
 
 To split the [reading log](../examples/reading.rt) into modules, replace `const GOAL: u32 = 30;` in `main.rt` with `mod goals;` and `use goals::limits::GOAL;`. Add `pub mod limits;` to `goals.rt` and `pub const GOAL: u32 = 30;` to `goals/limits.rt`. Changes to the nested constant now reach the app without touching `main.rt`.
 
@@ -92,7 +96,7 @@ rattle build apk
 rattle build apk --release
 ```
 
-The default ABI is `arm64-v8a`. Use `--abi x86_64` for the emulator. Both `build` and `run` accept `--vulkan`, `--native-text` and `--images images/`. See [renderer, text and image requirements](platforms.md#nativeactivity-without-application-dex) before opting in. The image directory is packaged in full.
+The default ABI is `arm64-v8a`. On an x86-64 emulator, the installed kit requires an image that advertises `arm64-v8a` via its native bridge. `rattle run android` reports translation explicitly. For a native x86-64 APK, use the [Linux LLVM path](platforms.md#optional-android-llvm-experiment) with `--abi x86_64`. Both `build` and `run` accept `--vulkan` and `--images images/`. See [renderer and text requirements](platforms.md#nativeactivity-without-application-dex) before opting into `--native-text`. The image directory is packaged in full.
 
 `rattle.toml` sets `name`, `package`, `version_code` and `version_name`. Replace `com.example.my_app` with your own application ID before distribution. Increase the integer version code with each release. The debug ID adds `.debug` so test data and the SDK's disposable debug key stay separate from release installs.
 
@@ -114,7 +118,7 @@ Run `rattle build apk --watch` for a signed debug APK after each save, or `rattl
 
 `run android` and `build apk` can reuse a successful frontend result when the entire private source snapshot (including paths), compiler identity, options, dependency interfaces and layouts match. Adding or removing a module invalidates the entry even if `main.rt` did not change. A missing or damaged output forces recompilation. A watch session instead retains compiler state across edits. In debug builds the model and renderer are separate objects in the same library. The builder caches Clang objects by preprocessed input and reuses unchanged GLES or Vulkan resources. A one-shot debug build can reuse the last verified signed APK when the full unsigned ZIP, key, signer and tool identities match and the cached bytes pass their digest check. It never takes a signature from the project directory. Alignment is checked on every build. Use `--no-cache` to force a fresh signature; release signatures are never reused.
 
-Use `--no-cache` to bypass the mutable native object cache. The portable SDK includes the app-independent ARM64 debug renderer for GLES and Vulkan and the UI library's checked interfaces, layouts and bodies. A mismatch in checksums, compilers or Rattle inputs forces recompilation from source. Source checkouts build these components locally. The SDK's private `build/android/objects/` directory contains compiled code from the last build of each configuration. Remove it between builds to clear the cache. The packaged debug signer also shares HotSpot class metadata between invocations (`signer.jsa` and `signer.key` in `build/android/`), not application objects. Keep the SDK user-writable and private: the checksums detect accidental corruption, not tampering by someone with write access to your tools.
+Use `--no-cache` to bypass mutable object caches, not the installed runtime. The kit includes checked UI interfaces, layouts and bodies, ARM64 hosts for GLES and Vulkan, and precompiled Vulkan shaders. A damaged host fails validation; reinstall the kit. Source checkouts build these components locally. The SDK's private `build/android/objects/` directory contains compiled code from the last build of each configuration. Remove it between builds to clear the cache. The packaged debug signer shares HotSpot class metadata between invocations (`signer.jsa` and `signer.key` in `build/android/`), not application objects. Keep the SDK user-writable and private: checksums detect accidental corruption, not malicious changes to your tools.
 
 ### Hot reload on Android
 
@@ -138,7 +142,7 @@ Release, `--native-text` and [LLVM](platforms.md#optional-android-llvm-experimen
 
 ### Move the Android SDK to another machine
 
-After the [source setup](#build-from-source) and `./ports/arm64/setup.sh`, run the following in a trusted checkout with JDK 17+, Android platform 36 and Build Tools 36.0.0 installed. Packaging builds the signing helper and optional Android system callback DEX once. It uses the local bootstrap notices or the pinned SDK archive already downloaded by setup. It never includes a keystore or user project.
+After the [source setup](#build-from-source) and `./ports/arm64/setup.sh`, run the following in a trusted checkout with JDK 17+, Android platform 36, Build Tools 36.0.0 and NDK 28.2.13676358 installed. Packaging builds the signing helper, callback DEX, Android hosts and shaders once. It uses the local bootstrap notices or the pinned SDK archive already downloaded by setup. It never includes a keystore or user project.
 
 ```sh
 ./ports/android/package.sh
@@ -146,11 +150,11 @@ cd build/android/package
 sha256sum -c SHA256SUMS
 ```
 
-Transfer the archive, `install-android.sh` and `SHA256SUMS` to a compatible Linux x86-64 host. Authenticate the installer and checksums through a trusted channel before running them. From the directory containing the matching files:
+Transfer the archive, `install-android.py` and `SHA256SUMS` to a compatible Linux x86-64 host. Authenticate the installer and checksums through a trusted channel. The archive digest embedded in the installer protects against a mismatched download, not a malicious installer. In the directory with those files:
 
 ```sh
-sha256sum -c SHA256SUMS
-bash install-android.sh rattle-android-sdk-0.2.0-rc.2-linux-x86_64.tar.gz
+sha256sum --ignore-missing -c SHA256SUMS
+python3 -ISB install-android.py --offline
 export PATH="$HOME/.local/bin:$PATH"
 rattle --version
 rattle doctor
@@ -158,15 +162,17 @@ rattle doctor
 
 The installer checks the archive against its embedded digest, type-checks a starter without Android tools, then selects the kit via `~/.local/lib/rattle/current`. Set `RATTLE_PREFIX` to an absolute prefix to install elsewhere. A repeat install preserves the same kit's key and caches. New versions use a separate directory and debug identity. Android will not update an APK signed with a different key; back up app data before uninstalling. To remove the kit, remove the managed `bin/rattle` link and its `lib/rattle` directory only after preserving any needed keys. The installer never modifies shell profiles, `rattle-lsp` or an unrelated command.
 
-The candidate includes the combined Rattle frontend and ARM64 cross-linker, UI sources and checked library, Android host, three templates and the semantic server. It does not bundle Android Studio, Google's SDK/NDK, a JDK, signing keys, the optional native text libraries, the x86-64 LLVM translator or proof inputs. On Linux, use the [base host prerequisites](#install-a-release) plus `flock` and `find`. This is a local candidate, not a published release. Maintainers can run `ports/android/tests/release.sh` after packaging to exercise a clean install, signed builds and failure paths.
+The installer needs Python 3.11+ and, on Linux, bubblewrap with user namespaces enabled. It uses the adjacent archive first. Without `--offline` or an explicit archive path it can also fetch the pinned archive from the `android-v<version>` GitHub release. **This candidate is not published.** Use local files until a release exists.
+
+The kit includes the Rattle frontend and ARM64 cross-linker, UI sources and checked library, prebuilt Android hosts, three templates and the semantic server. It does not include Android Studio, the SDK/NDK toolchains, a JDK, signing keys, optional native text libraries, the x86-64 LLVM translator or proof inputs. Run `ports/android/tests/release.sh` after packaging to check installation, NDK-free and extended builds, signatures and failure paths.
 
 ### Windows x64 Android kit
 
-Use 64-bit Python 3.11+ on x64 Windows with AVX2. No WSL, administrator privileges or source checkout are required. Obtain the matching `install-android.py`, `rattle-android-sdk-0.2.0-rc.2-windows-x86_64.zip` and authenticated `SHA256SUMS`. Compare both hashes before executing the installer. In PowerShell:
+Use 64-bit Python 3.11+ on x64 Windows with AVX2. No WSL, administrator privileges or source checkout are required. Obtain `install-android.py`, `rattle-android-sdk-0.2.0-rc.3-windows-x86_64.zip` and authenticated `SHA256SUMS`. Compare both hashes before executing the installer. In PowerShell:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 install-android.py, rattle-android-sdk-0.2.0-rc.2-windows-x86_64.zip
-py -3 -ISB install-android.py
+Get-FileHash -Algorithm SHA256 install-android.py, rattle-android-sdk-0.2.0-rc.3-windows-x86_64.zip
+py -3 -ISB install-android.py --offline
 $env:Path = "$env:LOCALAPPDATA\Rattle\bin;$env:Path"
 rattle new trail --template pulse
 cd trail

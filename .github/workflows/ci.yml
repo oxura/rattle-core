@@ -84,6 +84,17 @@ jobs:
           ./ports/android/package.sh --windows
           cmp "$RUNNER_TEMP/android.sha256" build/android/package/SHA256SUMS
           ./ports/android/tests/release.sh
+      - name: Stage both Android release candidates without publishing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: android-sdk-candidate
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            build/android/package/*.tar.gz
+            build/android/package/*.zip
+            build/android/package/SHA256SUMS
+            build/android/package/install-android.py
       - name: Pass the Windows SDK to the native runner
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

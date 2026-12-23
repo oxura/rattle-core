@@ -59,7 +59,7 @@ include 644 LICENSE NOTICE ports/android/VERSION examples/{reading,studio,pulse}
     ports/arm64/build.py build/arm64/listings.rt sdk/ui/BUILD.bazel \
     sdk/ui/src/{lib,controls,database,device,gesture,host,http,json,motion,navigation,scene,screen,search,state}.rt
 include 644 ports/android/{apk.py,app_files.py,incremental.py,relink.py,watch.py,DebugSigner.java,NativeManifest.xml} \
-    ports/android/{activity,bridge,database,device,editor,http,images,jobs,llvm,masks,reload,text,vulkan}.c \
+    ports/android/{activity,bridge,database,device,editor,http,images,jobs,kit,llvm,masks,reload,text,vulkan}.c \
     ports/android/{activity,database,database_pages,device,editor,http,jobs,reload,vulkan}.h ports/android/src/DeviceActivity.java \
     ports/android/src/{display,egl,entry,frame,geometry,gles,gpu,heap,model,native,vulkan}.rt \
     ports/android/res/{values,values-night}/theme.xml ports/android/res/raw/{scene,blur}_{vert,frag}.glsl \
@@ -73,16 +73,13 @@ javac --release 17 -encoding UTF-8 -g:none -proc:none -cp "$jar" \
 jar --create --file "$pkg/ports/android/DebugSigner.jar" --no-manifest --date=2000-01-01T00:00:00Z \
     -C "$stage" DebugSigner.class
 
-# Build the two app-independent ARM64 debug renderers from the exact
-# packaged sources. Neither target depends on an NDK, app or signing key.
-(cd "$pkg" && python3 -ISB -c 'import sys; sys.path.insert(0,"ports/android"); import apk; apk.package_runtimes()')
+# Only the packaging machine needs the NDK for the standard host variants.
+(cd "$pkg" && python3 -ISB "$OLDPWD/ports/android/kit.py")
 
 pack "$stage" "$name" | gzip -n > "$stage/$name.tar.gz"
 (cd "$stage" && sha256sum "$name.tar.gz" > SHA256SUMS)
-read -r hash _ < "$stage/SHA256SUMS"
-sed -e "s/^version=.*/version='$version'/" -e "s/^sha256=.*/sha256='$hash'/" \
-    ports/android/install.sh > "$stage/install-android.sh"
-(cd "$stage" && sha256sum install-android.sh >> SHA256SUMS)
+read -r linux _ < "$stage/SHA256SUMS"
+windows=''
 if [[ ${1:-} == --windows ]]; then
     name=rattle-android-sdk-$version-windows-x86_64
     mv "$pkg" "$stage/$name"
@@ -93,11 +90,11 @@ if [[ ${1:-} == --windows ]]; then
     install -m644 build/windows/arm64-link.exe "$pkg/build/arm64/"
     install -m644 build/windows/rattle-lsp.exe "$pkg/lsp/build/"
     python3 -ISB ports/windows/pack.py "$pkg"
-    hash=$(sha256sum < "$stage/$name.zip")
-    sed -e "s/^version = .*/version = '$version'/" -e "s/^sha256 = .*/sha256 = '${hash%% *}'/" \
-        ports/windows/install.py > "$stage/install-android.py"
-    (cd "$stage" && sha256sum "$name.zip" install-android.py >> SHA256SUMS)
-    mv "$stage/$name.zip" "$stage/install-android.py" "$dest/"
+    read -r windows _ < <(cd "$stage" && sha256sum "$name.zip" | tee -a SHA256SUMS)
+    mv "$stage/$name.zip" "$dest/"
 fi
-mv "$stage/"*.tar.gz "$stage/SHA256SUMS" "$stage/install-android.sh" "$dest/"
+sed -e "s/^version = .*/version = '$version'/" -e "s/^linux_sha256 = .*/linux_sha256 = '$linux'/" \
+    -e "s/^windows_sha256 = .*/windows_sha256 = '$windows'/" ports/android/install.py > "$stage/install-android.py"
+(cd "$stage" && sha256sum install-android.py >> SHA256SUMS)
+mv "$stage/"*.tar.gz "$stage/SHA256SUMS" "$stage/install-android.py" "$dest/"
 cat "$dest/SHA256SUMS"

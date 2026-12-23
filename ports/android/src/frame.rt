@@ -116,6 +116,8 @@ impl Travel {
         Self { start: now, from: from as f32, animation }
     }
 
+    pub fn fraction_left(&self, distance: f32) -> f32 { distance / self.from }
+
     pub fn sample(&self, now: u32) -> Option<f32> {
         let p = self.animation.phase(elapsed(now, self.start))?;
         let x = self.from * p.xx;
@@ -186,6 +188,15 @@ pub struct Transform {
     pub scale: f32, pub opacity: f32,
 }
 
+impl Transform {
+    pub fn mix(self, from: Self, left: f32) -> Self {
+        let lerp = |a: f32, b: f32| a + (b - a) * left;
+        Self { x: lerp(self.x, from.x), y: lerp(self.y, from.y), width: lerp(self.width, from.width),
+            height: lerp(self.height, from.height), scale: lerp(self.scale, from.scale),
+            opacity: lerp(self.opacity, from.opacity) }
+    }
+}
+
 impl Tween for Transform {
     type Velocity = Self;
     const REST: Self = Self { x: 0.0, y: 0.0, width: 0.0, height: 0.0, scale: 0.0, opacity: 0.0 };
@@ -243,7 +254,7 @@ impl<T: Tween> Tracks<T> {
         self.used = 0;
     }
 
-    fn bind(&mut self, h: &Host, key: u32, slot: u16, spec: Option<(T, Animation)>) -> u16 {
+    fn bind(&mut self, h: &Host, key: u32, slot: u16, spec: Option<(T, Animation)>, release: Option<T::Velocity>) -> u16 {
         let Some((to, animation)) = spec else {
             // A patch may remove and later re-add a track. Keep the row's
             // slot reserved but discard the unmounted animation.
@@ -277,7 +288,7 @@ impl<T: Tween> Tracks<T> {
             track.from = from;
             track.to = to;
             track.start = h.now;
-            track.velocity = if animation.kind == SPRING && animation.delay == 0 { v } else { T::REST };
+            track.velocity = if animation.kind == SPRING && animation.delay == 0 { release.unwrap_or(v) } else { T::REST };
             track.animation.set(if from == to && track.velocity == T::REST { Animation::smooth(0) } else { animation });
         }
         i as u16
@@ -289,7 +300,7 @@ pub struct Row {
     pub value: u32, pub max: u32,
     pub width: u32, pub height: u32, pub column: u32, pub columns: u32,
     pub top: i32, pub bottom: i32,
-    pub image: bool, meter: u16, motion: u16,
+    pub image: bool, pub shared: bool, meter: u16, motion: u16,
     parts: Parts,
 }
 
@@ -360,7 +371,8 @@ impl Page {
             self.padding = h.px(match self.layer { 46 => 28, 47 => 16, _ => 12 });
         } else if self.step != 0 { return None; }
         while !matches!(data.first(), Some(0 | 46 | 47)) {
-            // A motion descriptor can decorate only a passive, full-width panel.
+            let mut shared = false;
+            let mut release = None;
             let motion_target = if data.first() == Some(&53) {
                 let (_, xy, size, a) = record(data)?;
                 let (op, style, millis, b) = record(data)?;
@@ -370,7 +382,17 @@ impl Page {
                     if millis != 0 || spec & 0xff00 != 0 { return None; }
                     Animation::read(spec, parameters, bytes)?
                 } else { Animation::smooth(millis) };
-                if data.first() != Some(&23) { return None; }
+                if data.first() == Some(&63) {
+                    let (_, a, b, bytes) = record(data)?;
+                    if a != 0 || b != 0 || !bytes.is_empty() || data.first() != Some(&23) { return None; }
+                    shared = true;
+                } else if data.first() == Some(&64) {
+                    let (_, vx, vy, bytes) = record(data)?;
+                    if animation.kind != SPRING || vx > 65535 || vy > 65535 || !bytes.is_empty()
+                        || data.first() != Some(&33) { return None; }
+                    release = Some(Transform { x: vx as i16 as f32, y: vy as i16 as f32, ..Transform::REST });
+                }
+                if !matches!(data.first(), Some(23 | 33)) { return None; }
                 Some((Transform { x: xy as i16 as f32, y: (xy >> 16) as i16 as f32,
                     width: (size & 65535) as f32, height: (size >> 16) as f32,
                     scale: (style & 65535) as f32 / 100.0, opacity: (style >> 16) as f32 }, animation))
@@ -403,7 +425,7 @@ impl Page {
             if op != 25 || height == 0 || height > 65535 || size & 65535 == 0 { return None; }
             let column = size >> 16 & 255;
             let columns = (size >> 24) + 1;
-            if motion_target.is_some() && (key == 0 || token != 0 || columns != 1) { return None; }
+            if motion_target.is_some() && (key == 0 || (kind == 23) != (token == 0) || columns != 1) { return None; }
             let (value, max) = if kind == 42 {
                 if extra.len() < 8 { return None; }
                 (word(extra), word(&extra[4..]))
@@ -412,9 +434,9 @@ impl Page {
             let start = if kind == 49 { control } else { frame.len() - data.len() };
             let mut image = false;
             let mut target = None;
-            while matches!(data.first(), Some(26..=32 | 36..=41 | 50 | 51 | 55)) {
+            while matches!(data.first(), Some(26..=32 | 36..=41 | 50 | 51 | 55 | 59..=61)) {
                 let (part, _, _, bytes) = record(data)?;
-                if part == 50 { image = true; }
+                if matches!(part, 50 | 59) { image = true; }
                 if part == 51 {
                     if target.is_some() || bytes.len() != 8 { return None; }
                     let spec = word(bytes);
@@ -448,8 +470,8 @@ impl Page {
                 if kind == 45 { self.bar = h.px(height); }
                 else if self.bar != 0 { return None; }
             }
-            if target.is_some() || meter != NONE { meter = self.meters.bind(h, key, meter, target); }
-            if motion_target.is_some() || motion != NONE { motion = self.motions.bind(h, key, motion, motion_target); }
+            if target.is_some() || meter != NONE { meter = self.meters.bind(h, key, meter, target, None); }
+            if motion_target.is_some() || motion != NONE { motion = self.motions.bind(h, key, motion, motion_target, release); }
             let storage = if !patch {
                 Parts::Shared(start, end)
             } else {
@@ -472,7 +494,7 @@ impl Page {
                 }
             };
             let row = Row { kind, key, token, checked: flags >= 128, value, max,
-                width: size & 65535, height, column, columns, top, bottom, image, meter, motion, parts: storage };
+                width: size & 65535, height, column, columns, top, bottom, image, shared, meter, motion, parts: storage };
             if patch { self.rows[index] = row; } else { self.rows.push(row); }
             index += 1;
         }

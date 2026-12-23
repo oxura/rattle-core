@@ -106,7 +106,10 @@ impl<'a, M: Copy> Screen<'a, M> {
         assert!(goal != 0);
         let percent = (100 * amount.min(goal) as u64 / goal as u64) as u32;
         let labels = [Cell(0, Text(Action, Start, t.ink, label)), Cell(0, Text(Action, End, t.accent, value))];
-        let rows = [Cell(self.scaled(24), Row(4, &labels)),
+        let (height, heading) = if self.width() < self.scaled(240) {
+            (self.scaled(48), Column(0, &labels))
+        } else { (self.scaled(24), Row(4, &labels)) };
+        let rows = [Cell(height, heading),
             Cell(8, Surface(solid(t.track, 4), &ProgressTo(percent, t.accent, 320)))];
         self.measured_panel(key, &Inset(0, t.gap, &Column(8, &rows)));
     }

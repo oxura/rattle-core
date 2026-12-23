@@ -63,12 +63,19 @@ class Sources:
                 flags = os.O_BINARY if fd is None else os.O_NOFOLLOW | os.O_NONBLOCK
                 source = os.open(path, os.O_RDONLY | flags, dir_fd=fd)
                 with os.fdopen(source, 'rb') as stream:
-                    if not os.path.samestat(os.fstat(source), info):
+                    opened = os.fstat(source)
+                    if not os.path.samestat(opened, info):
                         raise ValueError(f'source replaced while reading: {relative}')
                     content = stream.read()
                     after = os.fstat(source)
-                    if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != stamp[2:]:
+                    # Windows stat(path) may report creation time for ctime
+                    # while fstat reports change time. Compare like with like.
+                    ctime = opened.st_ctime_ns if fd is None else info.st_ctime_ns
+                    if (after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns
+                            or after.st_ctime_ns != ctime or len(content) != after.st_size):
                         raise ValueError(f'source changed while reading: {relative}')
+                    if fd is None and not os.path.samestat(after, path.lstat()):
+                        raise ValueError(f'source replaced while reading: {relative}')
                 self.files.pop(relative, None)
                 target.write_bytes(content)
                 self.files[relative] = stamp

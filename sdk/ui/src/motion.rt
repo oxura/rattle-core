@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Native scene motion. Layout and input stay fixed while the host animates paint.
-use crate::Screen;
+use crate::{Gesture, GesturePhase, Screen};
 use crate::scene::Element;
 
 /// Destination in dp relative to the panel's slot. Scale is a percentage
@@ -63,6 +63,42 @@ impl<'a, M: Copy> Screen<'a, M> {
     /// Like animated_panel, with explicit timing. A spring retargeted without
     /// a delay keeps its current velocity. Paint may overshoot; alpha saturates.
     pub fn motion_panel(&mut self, key: u32, slot_height: u32, target: Motion, animation: Animation, root: &Element) {
+        self.pose(target, animation);
+        self.panel(key, slot_height, root);
+    }
+
+    /// Match a passive panel with the same unique key on the next page.
+    /// Its destination tree travels above both pages using the page timing.
+    pub fn shared_panel(&mut self, key: u32, slot_height: u32, target: Motion, animation: Animation, root: &Element) {
+        self.pose(target, animation);
+        self.widget(63, 0, 0, "");
+        self.panel(key, slot_height, root);
+    }
+
+    /// The touch target stays in its layout slot. While dragging, translate
+    /// the rest pose by the total displacement. On release return to the
+    /// requested pose, seeding an immediate spring with the finger velocity.
+    pub fn gesture_panel(&mut self, key: u32, message: M, slot_height: u32, mut target: Motion,
+                         animation: Animation, sample: Option<Gesture>, root: &Element) {
+        match sample {
+            Some(g) if matches!(g.phase, GesturePhase::Drag | GesturePhase::Glide) => {
+                target.x = target.x.saturating_add(g.dx as i16);
+                target.y = target.y.saturating_add(g.dy as i16);
+                target.scale = (target.scale as f32 * g.scale) as u16;
+                self.pose(target, Animation::SNAP);
+            }
+            _ => {
+                self.pose(target, animation);
+                if let Some(g) = sample && matches!(g.phase, GesturePhase::Release)
+                    && animation.curve == 4 && animation.wait == 0 {
+                    self.widget(64, g.vx as i16 as u16 as u32, g.vy as i16 as u16 as u32, "");
+                }
+            }
+        }
+        self.scene_action(key, message, false, slot_height, root);
+    }
+
+    fn pose(&mut self, target: Motion, animation: Animation) {
         let xy = target.x as u16 as u32 | ((target.y as u16 as u32) << 16);
         let size = target.width.min(65535) | (target.height.min(65535) << 16);
         self.widget(53, xy, size, "");
@@ -71,7 +107,6 @@ impl<'a, M: Copy> Screen<'a, M> {
         let millis = if spec == 0 { animation.parameters } else { 0 };
         self.widget(54, target.scale as u32 | ((target.opacity as u32) << 16), millis, "");
         if spec != 0 { self.widget(57, spec, animation.parameters, ""); }
-        self.panel(key, slot_height, root);
     }
 
     /// Start a scene page and choose how it enters on an ID change.

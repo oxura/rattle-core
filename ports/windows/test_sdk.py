@@ -39,7 +39,7 @@ with TemporaryDirectory() as tmp:
     bad.write_bytes(b'broken')
     run(*installer, bad, reject=True)
     assert not (prefix / 'bin/rattle.cmd').exists()
-    run(*installer)
+    run(*installer, '--offline')
     project = root / 'My приложения'
     project.mkdir()
     os.chdir(project)
@@ -54,24 +54,37 @@ with TemporaryDirectory() as tmp:
         assert b'Content-Length:' in response and b'"hoverProvider":true' in response, response[:800]
         source = Path('main.rt')
         original = source.read_bytes()
+        previous = source.stat()
         cli('build', 'apk')
         apk = Path('build/trail-arm64-v8a-debug.apk')
         run(*verify, apk)
         with ZipFile(apk) as archive:
             assert 'classes.dex' not in archive.namelist()
             assert 'lib/arm64-v8a/librattle.so' in archive.namelist()
+            assert 'lib/arm64-v8a/librattle_host.so' in archive.namelist()
         good = apk.read_bytes()
         source.write_bytes(original + b'\npub fn broken() -> bool { 7u32 }\n')
         assert b'bool' in cli('check', reject=True)
         cli('build', 'apk', reject=True)
         assert apk.read_bytes() == good
-        source.write_bytes(original)
+        # Editors often publish a sibling file with a rename. Keep both
+        # size and mtime unchanged; the installed model must still change.
+        edited = original.replace(b'"Pulse"', b'"Tempo"')
+        assert edited != original
+        saved = source.with_suffix('.tmp')
+        saved.write_bytes(edited)
+        os.utime(saved, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        saved.replace(source)
+        cli('build', 'apk')
+        with ZipFile(apk) as archive:
+            assert b'Tempo' in archive.read('lib/arm64-v8a/librattle.so')
         run(*installer)
-        cli('build', 'apk', '--release')
+        cli('build', 'apk', '--release', '--vulkan')
         unsigned = Path('build/trail-arm64-v8a-release-unsigned.apk')
         run(*verify, unsigned, reject=True)
         with open('rattle.toml', 'ab') as file:
             file.write(b'gallery = true\r\n')
+        cli('doctor', '--full')
         cli('build', 'apk', '--vulkan')
         run(*verify, apk)
         with ZipFile(apk) as archive:

@@ -25,6 +25,32 @@ fn put(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
+// Proof of identity for the resident linker's positional tables, not for
+// emitted code. The SDK prefix and limits are fixed by the session. Keep
+// unit boundaries, names (for collision checks) and exact layouts. Ordinary
+// static payloads and function bodies are always read from the current units.
+pub(super) fn scope(units: &[Unit]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for unit in units {
+        out.extend_from_slice(&(unit.functions().len() as u64).to_le_bytes());
+        for f in unit.functions() {
+            out.extend_from_slice(&f.id().to_bits().to_le_bytes());
+            put(&mut out, f.name().as_str().as_bytes());
+        }
+        out.extend_from_slice(&(unit.declarations().len() as u64).to_le_bytes());
+        for d in unit.declarations() {
+            out.extend_from_slice(&d.id().to_bits().to_le_bytes());
+            put(&mut out, d.name().as_str().as_bytes());
+            if let Declaration::Static(st) = d.item().get() && crate::extract_crossing(d.id(), &st).is_none() {
+                put(&mut out, &[]);
+            } else {
+                put(&mut out, &encoding::to_payload(d.item()));
+            }
+        }
+    }
+    out
+}
+
 // The only non-local inputs to compile_function are the type/impl map
 // (including method and associated-constant resolution) and which IDs
 // denote imports. Static contents and import adapters are emitted afresh.
@@ -268,11 +294,13 @@ impl<'a> Cache<'a> {
 
     #[partial]
     pub(super) fn emit(&mut self, out: &mut Output<'_>, types: &mut Types<'_>, callee: &CalleeKey,
-                       packed: &PackedFunction, global: &mut Interner,
+                       packed: &PackedFunction, pinned: bool, global: &mut Interner,
                        foreign: &HashMap<u64, Crossing>) -> Result<(), String> {
         let args = arguments(types, &callee.args);
         let key = (callee.id.to_bits(), args.as_slice());
-        let body = encoding::to_payload(packed);
+        // A resident SDK body cannot change. Its empty marker is distinct
+        // from every encoded PackedFunction, including a zero-statement one.
+        let body = if pinned { Vec::new() } else { encoding::to_payload(packed) };
         let code = if let Some(&(old, code)) = self.previous.get(&key) && old == body.as_slice() {
             self.reused += 1;
             code

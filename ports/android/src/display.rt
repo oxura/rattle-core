@@ -29,7 +29,7 @@ const BATCH: usize = 512;
 
 // Shapes never sample the bound texture. A batch only needs to split
 // when two instances really sample different textures.
-enum Sample { Shape, Mask(u32, u32), Photo(u32) }
+enum Sample { Shape, Paint(u32), Shadow(u32, u32), Mask(u32, u32), Photo(u32) }
 
 // Slot zero holds an overscanned page; slots 1..8 hold explicit groups.
 #[derive(Clone, Copy)]
@@ -41,9 +41,11 @@ struct Retained {
 pub struct Display {
     renderer: scene_gpu::Renderer,
     commands: Vec<u32>, start: usize, source: Option<u32>, basis: [u32; 11], need_basis: bool,
+    viewport: [u32; 5], shift: f32,
     masks: Vec<Mask>, keys: Vec<u8>, heads: [u16; HEADS],
     generation: u32, skyline: [u16; 64], width: i32, height: i32,
     transition: Option<(Transition, Travel)>, retained: [Option<Retained>; 9],
+    shared: Vec<(u32, Option<Transform>)>,
     images: *mut u8, pending: bool,
 }
 
@@ -52,8 +54,10 @@ impl Display {
         Self { renderer: scene_gpu::Renderer::new(),
             commands: Vec::with_capacity(HEADER + BATCH * 11 + 128), start: 0, source: None,
             basis: [0; 11], need_basis: true,
+            viewport: [0; 5], shift: 0.0,
             masks: Vec::new(), keys: Vec::new(), heads: [0; HEADS],
             generation: 0, skyline: [0; 64], width: 0, height: 0, transition: None, retained: [None; 9],
+            shared: Vec::new(),
             images: core::ptr::null_mut(), pending: false }
     }
     pub fn live(&self) -> bool { self.renderer.live() }
@@ -69,7 +73,7 @@ impl Display {
     pub fn invalidate(&mut self) {
         self.pending = false;
         self.retained = [None; 9];
-        self.transition = None;
+        self.interrupt();
         self.start = 0;
         self.need_basis = true;
         self.commands.truncate(HEADER);
@@ -167,6 +171,13 @@ impl Display {
     }
     fn command(&mut self, op: u32, object: u32, args: &[u32]) {
         self.seal();
+        // Backdrop capture follows the active scene, including its safe-area
+        // origin, page translation and quarter-size transition target.
+        if op == 5 {
+            self.viewport = if object != 0 {
+                [0, 0, (args[0] / 4).max(1), (args[1] / 4).max(1), object]
+            } else { [args[2], args[3], args[0], args[1], 0] };
+        } else if op == 2 { self.shift = f32::from_bits(args[4]); }
         self.commands.extend_from_slice(&[op, object, args.len() as u32 * 4]);
         self.commands.extend_from_slice(args);
     }
@@ -295,6 +306,8 @@ impl Display {
             sample: Sample) -> Option<()> {
         let (source, xy, size) = match sample {
             Sample::Shape => (None, 0, 0),
+            Sample::Paint(mode) => (None, mode, 0),
+            Sample::Shadow(xy, spread) => (None, xy, spread),
             Sample::Mask(xy, size) => (Some(0), xy, size),
             Sample::Photo(texture) => (Some(texture), 0, 0),
         };
@@ -314,6 +327,42 @@ impl Display {
         }
         self.commands.extend_from_slice(&[kind, rect[0].to_bits(), rect[1].to_bits(), rect[2].to_bits(),
             rect[3].to_bits(), xy, size, color, end, radius.to_bits(), shadow.to_bits()]);
+        Some(())
+    }
+    fn backdrop(&mut self, h: &Host, rect: [f32; 4], radius: f32, blur: f32) -> Option<()> {
+        // One isolated instance: everything before it must be visible to the
+        // copy, nothing after it may be sampled. Use the normal motion basis.
+        self.seal();
+        let at = self.commands.len();
+        self.draw(scene_gpu::geometry::PANEL, rect, 0xffffffff, 0xffffffff, radius, blur,
+                  Sample::Paint(scene_gpu::geometry::BACKDROP))?;
+        self.seal();
+        let q = &self.commands[at+3..];
+        let x = f32::from_bits(q[0]) + self.shift;
+        let y = f32::from_bits(q[1]);
+        let right = x + f32::from_bits(q[2]);
+        let lower = y + f32::from_bits(q[3]);
+        if x >= h.width as f32 || y >= h.height as f32 || right <= 0.0 || lower <= 0.0 {
+            self.commands.truncate(at);
+            return Some(());
+        }
+        // Half-resolution scratch, clipped to the kernel footprint plus
+        // bilinear guards. Both rectangles use bottom-left framebuffer Y.
+        let pad = f32::from_bits(q[9]) + 6.0;
+        let w = (h.width as u32 + 1) / 2;
+        let height = (h.height as u32 + 1) / 2;
+        let left = ((x - pad) * 0.5) as u32;
+        let bottom = ((h.height as f32 - lower - pad) * 0.5) as u32;
+        let right = (((right + pad) * 0.5) as u32 + 1).min(w);
+        let top = (((h.height as f32 - y + pad) * 0.5) as u32 + 1).min(height);
+        let [vx, vy, vw, vh, layer] = self.viewport;
+        let sx = |x| vx + (x * vw + w / 2) / w;
+        let sy = |y| vy + (y * vh + height / 2) / height;
+        self.commands[at] = 13;
+        self.commands[at + 1] = layer;
+        self.commands[at + 2] = 24 * 4;
+        self.commands.extend_from_slice(&[vx, vy, vw, vh, w, height,
+            sx(left), sy(bottom), sx(right), sy(top), left, bottom, right, top]);
         Some(())
     }
     fn solid(&mut self, rect: [f32; 4], color: u32, radius: f32) -> Option<()> {
@@ -345,6 +394,7 @@ impl Display {
         Some(sx)
     }
     fn item(&mut self, h: &Host, page: &Page, r: &Row, y: i32, selected: bool, slack: i32) -> Option<()> {
+        if r.shared && self.origin(r.key).is_some() { return Some(()); }
         let scale = if page.transformed(r) {
             // Test the transformed bounds, not the stationary layout slot.
             // An offscreen panel may still be moving into the viewport.
@@ -355,6 +405,9 @@ impl Display {
         } else {
             self.row(h, y, r.column, r.columns, r.width, r.height)
         };
+        self.paint(h, page, r, selected, scale)
+    }
+    fn paint(&mut self, h: &Host, page: &Page, r: &Row, selected: bool, scale: f32) -> Option<()> {
         let mut data = page.parts(r);
         if r.kind == 49 { record(&mut data)?; record(&mut data)?; }
         let mut inverse = false;
@@ -396,6 +449,21 @@ impl Display {
                 } else {
                     self.draw(2, rect, 0xffffffff, 0xffffffff, radius, -1.0, Sample::Photo(texture as u32))?;
                 }
+            } else if op == 59 {
+                if p.len() != 4 { return None; }
+                let effect = word(p);
+                self.backdrop(h, rect, (effect & 65535) as f32, (effect >> 16) as f32)?;
+            } else if op == 60 {
+                if p.len() != 13 || p[8] > 3 { return None; }
+                let effect = word(&p[9..]);
+                self.draw(scene_gpu::geometry::PANEL, rect, word(p), word(&p[4..]),
+                    (effect & 65535) as f32, (effect >> 16) as f32, Sample::Paint(1 + p[8] as u32))?;
+            } else if op == 61 {
+                if p.len() != 16 { return None; }
+                let effect = word(&p[4..]);
+                self.draw(scene_gpu::geometry::SHADOW, rect, word(p), word(p),
+                    (effect & 65535) as f32, (effect >> 16) as f32,
+                    Sample::Shadow(word(&p[8..]), word(&p[12..])))?;
             } else if op == 32 {
                 if p.len() != 12 { return None; }
                 let effect = word(&p[8..]);
@@ -423,7 +491,8 @@ impl Display {
                     let align = (spec >> 8) & 3;
                     let lines = (spec >> 17) & 7;
                     let layout = if lines == 0 { 0 } else { (lines | (align << 3)) << 16 };
-                    (spec & 255 | layout, align, word(p), &p[8..])
+                    // All metrics participate in mask identity. Leave bit 31 for vectors.
+                    (spec & 255 | layout | (spec & 0x3ff00000) << 1, align, word(p), &p[8..])
                 } else {
                     let style = if op >= 40 { op - 33 } else if inverse { op - 32 } else { op - 26 };
                     let color = if inverse { 0xffffffff } else if style == 2 { h.muted() }
@@ -468,7 +537,8 @@ impl Display {
     fn grouped(&mut self, h: &Host, p: &Page, selected: u32) -> Option<()> {
         for group in &p.groups {
             let rows = &p.rows[group.start..group.end];
-            let cache = group.slot != 0 && !rows.iter().any(|r| r.image || r.key == selected);
+            let cache = group.slot != 0 && !rows.iter().any(|r| r.image || r.key == selected
+                || r.shared && !self.shared.is_empty());
             if cache && self.reuse(h, group.slot, group.revision, p.scroll) { continue; }
             if cache { self.seal(); }
             let base = self.commands.len();
@@ -495,7 +565,8 @@ impl Display {
         self.scene(h, shift);
         let origin = p.origin(h) + pull;
         let view = p.view(h);
-        let cache = p.layer == 35 && p.bar == 0 && selected == 0 && p.images == 0 && p.groups.is_empty();
+        let cache = p.layer == 35 && p.bar == 0 && selected == 0 && p.images == 0
+            && p.groups.is_empty() && self.shared.is_empty();
         if cache && self.reuse(h, 0, p.revision, p.scroll) { return Some(()); }
         let base = self.commands.len();
         // Populate changes the revision before a row outside the prefetched
@@ -543,7 +614,47 @@ impl Display {
         if p.layer != 35 { self.command(8, 0, &[]); }
         Some(())
     }
-    pub fn capture(&mut self, h: &Host, previous: &Page, drag: i32,
+    fn origin(&self, key: u32) -> Option<Transform> {
+        let i = self.shared.binary_search_by_key(&key, |p| p.0).ok()?;
+        self.shared[i].1
+    }
+
+    // Exclude only pairs from both page captures. Keep the old pose, not
+    // the old command tree or its references to the model's scratch memory.
+    fn match_panels(&mut self, h: &Host, previous: &Page, next: &Page, drag: i32) {
+        for row in &next.rows {
+            if row.shared { self.shared.push((row.key, None)); }
+        }
+        if self.shared.is_empty() { return; }
+        self.shared.sort_unstable_by_key(|p| p.0);
+        for row in &previous.rows {
+            if !row.shared { continue; }
+            if let Ok(i) = self.shared.binary_search_by_key(&row.key, |p| p.0) {
+                let (mut from, _) = previous.motion(row, h);
+                from.x += drag as f32 / h.dp();
+                from.y += (row.top - previous.scroll) as f32 / h.dp();
+                self.shared[i].1 = Some(from);
+            }
+        }
+        self.shared.retain(|p| p.1.is_some());
+    }
+
+    fn overlay(&mut self, h: &Host, page: &Page, left: f32) -> Option<()> {
+        self.scene(h, 0.0);
+        for row in &page.rows {
+            if !row.shared { continue; }
+            let Some(from) = self.origin(row.key) else { continue; };
+            let (mut to, running) = page.motion(row, h);
+            self.pending |= running;
+            to.y += (row.top - page.scroll) as f32 / h.dp();
+            if let Some(scale) = self.motion_row(h, row, 0, to.mix(from, left), 0) {
+                self.paint(h, page, row, false, scale)?;
+            }
+        }
+        Some(())
+    }
+
+    pub fn capture(&mut self, h: &Host, previous: &Page, next: Option<&Page>, drag: i32,
                    entry: Option<(Transition, Animation)>) -> Option<()> {
         let (style, animation) = entry.unwrap_or((
             if previous.back.is_some() { Transition::SlideRight } else { Transition::SlideLeft },
@@ -555,6 +666,7 @@ impl Display {
             Transition::FadeThrough => 510,
         };
         if from == 0 || animation.snap() { return Some(()); }
+        if let Some(destination) = next { self.match_panels(h, previous, destination, drag); }
         let size = [h.width as u32, h.height as u32];
         self.command(5, 1, &size);
         self.command(6, 0, &[]);
@@ -567,13 +679,15 @@ impl Display {
     pub fn present(&mut self, h: &Host, page: &Page, modal: Option<&Page>, selected: u32, pull: i32, drag: i32) -> Option<u64> {
         self.pending = false;
         self.command(5, 0, &[h.width as u32, h.height as u32, h.left, h.bottom]);
-        if modal.is_some() || h.animate == 0 || drag > 0 { self.transition = None; }
+        if modal.is_some() || h.animate == 0 || drag > 0 { self.interrupt(); }
+        let mut left = 0.0;
         let mut shift = drag as f32;
         let mut clip = false;
         let mut incoming = true;
         let mut fade = 0;
         if let Some((style, ref motion)) = self.transition {
             if let Some(next) = motion.sample(h.now) {
+                left = motion.fraction_left(next);
                 self.command(6, 0, &[]);
                 // A fade switches scenes behind a fully opaque canvas.
                 // Never blend individual glyphs or retain a tinted page.
@@ -594,7 +708,7 @@ impl Display {
                         fade = (alpha as i32).clamp(0, 255) as u32;
                     }
                 }
-            } else { self.transition = None; }
+            } else { self.interrupt(); }
         }
         if self.transition.is_none() { self.command(6, 1, &[]); }
         if incoming { self.page(h, page, if modal.is_some() { 0 } else { selected }, shift, 0)?; }
@@ -603,11 +717,12 @@ impl Display {
         if fade != 0 {
             self.solid([0.0, 0.0, h.width as f32, h.height as f32], (page.color & 0xffffff) | (fade << 24), 0.0)?;
         }
+        if !self.shared.is_empty() { self.overlay(h, page, left)?; }
         if let Some(top) = modal { self.page(h, top, selected, 0.0, pull)?; }
         self.flush()?;
         if !self.images.is_null() { unsafe { rattle_images_presented(self.images); } }
         Some(self.renderer.present())
     }
-    pub fn interrupt(&mut self) { self.transition = None; }
+    pub fn interrupt(&mut self) { self.transition = None; self.shared.clear(); }
     pub fn animating(&self) -> bool { self.transition.is_some() || self.pending }
 }

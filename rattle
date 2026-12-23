@@ -28,7 +28,7 @@ def app_name(name):
     return name
 
 
-def doctor(install):
+def doctor(install, full):
     """Check a build host without creating a project or signing key."""
     if not apk.arm64.LINKER.is_file():
         raise ValueError('missing ARM64 compiler; reinstall the SDK' if apk.WINDOWS else
@@ -43,8 +43,11 @@ def doctor(install):
     else:
         subprocess.run(['bwrap', '--unshare-all', '--die-with-parent', '--ro-bind', '/', '/', '--', '/bin/true'],
                        check=True)
+    portable = apk.PACKAGED
+    if portable:
+        apk.check_host()
     apk.jdk('keytool')
-    for command in ('java', 'javac'):
+    for command in (('java',) if portable else ('java', 'javac')):
         version = subprocess.check_output([apk.jdk(command), '--version'], text=True).splitlines()[0]
         match = re.search(r'\b(\d+)', version)
         if not match or int(match[1]) < 17:
@@ -52,10 +55,15 @@ def doctor(install):
     packages = {
         'platform-tools': [apk.ADB],
         'platforms;android-36': [apk.ANDROID],
-        f'build-tools;{apk.TOOLS.name}': [apk.AAPT2, apk.ZIPALIGN, apk.APKSIGNER, apk.D8],
-        f'ndk;{apk.NDK_ROOT.name}': [apk.CLANG, apk.LD, apk.GLSLC,
-                                     apk.NDK_ROOT / 'sources/android/native_app_glue/android_native_app_glue.c'],
+        f'build-tools;{apk.TOOLS.name}': [apk.AAPT2, apk.ZIPALIGN, apk.APKSIGNER,
+                                        apk.KIT_LD if portable else apk.D8],
     }
+    need_ndk = full or not portable
+    if not need_ndk and Path('rattle.toml').is_file() and Path('main.rt').is_file():
+        need_ndk = bool(project()[3])
+    if need_ndk:
+        packages[f'ndk;{apk.NDK_ROOT.name}'] = [apk.CLANG, apk.LD, apk.GLSLC,
+            apk.NDK_ROOT / 'sources/android/native_app_glue/android_native_app_glue.c']
 
     def missing():
         return [name for name, paths in packages.items() if not all(p.is_file() for p in paths)]
@@ -80,7 +88,8 @@ def doctor(install):
     if needed:
         raise ValueError(f'missing under {apk.SDK}: {", ".join(needed)}; check ANDROID_HOME or run '
                          '`rattle doctor --install-android`')
-    print(f'{version}; Android SDK: {apk.SDK}; NDK: {apk.NDK_ROOT.name}')
+    backend = f'NDK: {apk.NDK_ROOT.name}' if need_ndk else 'prebuilt ARM64 host (no NDK needed)'
+    print(f'{version}; Android SDK: {apk.SDK}; {backend}')
     print('Ready to build ARM64 APKs. Use `rattle new my-app` to get started.')
 
 
@@ -115,7 +124,7 @@ def project():
     return app_name(config['name']), package, (code, label), apk.capabilities(config)
 
 
-def device(serial, native_text):
+def device(serial, native_text, llvm):
     # Pin the selected device before compiling: never install on a different one after a disconnect.
     adb = apk.ADB if apk.WINDOWS and apk.ADB.is_file() else shutil.which('adb' + apk.EXE) or apk.ADB
     if not serial:
@@ -134,13 +143,13 @@ def device(serial, native_text):
         raise ValueError(f'this build needs Android API {minimum} or newer')
     if abi not in apk.TRIPLES:
         raise ValueError(f'unsupported Android device ABI: {abi}')
-    if apk.WINDOWS and abi == apk.X64:
+    if abi == apk.X64 and apk.PACKAGED and not llvm:
         # Some x86 Android images advertise ARM64 via the native bridge.
         # Use only an explicitly supported secondary ABI, not the x86 LLVM path.
         available = subprocess.check_output([*command, 'shell', 'getprop ro.product.cpu.abilist'],
                                             text=True, timeout=10).strip().split(',')
         if apk.ARM not in available:
-            raise ValueError('this Windows kit needs an ARM64 device or an emulator advertising arm64-v8a')
+            raise ValueError('this kit needs an ARM64 device or an emulator advertising arm64-v8a')
         print(f'Device: {serial} ({abi}, translated {apk.ARM})', flush=True)
         return command, apk.ARM
     print(f'Device: {serial} ({abi})', flush=True)
@@ -175,7 +184,7 @@ def android(args, signing, debug_signer=None, session=None, hot=None):
         if package != installed:
             raise ValueError('the application ID changed; restart --hot')
     elif args.command == 'run':
-        adb, abi = device(args.serial, args.native_text)
+        adb, abi = device(args.serial, args.native_text, args.llvm)
     else:
         abi = args.abi
     llvm = args.llvm.resolve() if args.llvm else None
@@ -226,6 +235,7 @@ def main():
     create.add_argument('--template', choices=['reading', 'studio', 'pulse'], default='reading', help='starter application')
     health = commands.add_parser('doctor', help='check the Android build environment')
     health.add_argument('--install-android', action='store_true', help='request missing packages through sdkmanager')
+    health.add_argument('--full', action='store_true', help='include the NDK for apps using optional system capabilities')
     commands.add_parser('check', help='check this app with the Rattle compiler, without Android tools')
     commands.add_parser('lsp', help='serve the current project over LSP on stdio')
     build = commands.add_parser('build', allow_abbrev=False, help='package an APK in build/')
@@ -253,7 +263,7 @@ def main():
         if args.command == 'new':
             new(args.folder, args.template)
         elif args.command == 'doctor':
-            doctor(args.install_android)
+            doctor(args.install_android, args.full)
         elif args.command in ('lsp', 'check'):
             server = [ROOT / 'lsp/dev.py']
             if apk.WINDOWS:

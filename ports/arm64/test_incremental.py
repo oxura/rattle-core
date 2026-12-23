@@ -102,30 +102,56 @@ pub fn rattle_entry(p: *mut u8, n: u64, a: u32, _b: u32) -> u64 {
             response = process.stdout.readline()
             assert response == b'ok\n', response
 
-        def edit(body):
+        def edit(body, declarations='', *, reindex=False, startup=False):
             app.write_text('''#![dialect(Rust)]
 pub fn forward(p: *mut u8, n: u64) -> u64 { next(p, n) }
 fn next(p: *mut u8, n: u64) -> u64 { leaf(p, n) }
-fn leaf(p: *mut u8, n: u64) -> u64 { ''' + body + ' }\n')
+fn leaf(p: *mut u8, n: u64) -> u64 { ''' + body + ' }\n' + declarations)
             request(b'F')
             subprocess.run([*box, '/sdk/bin/rattle', *common, 'android_entry', '--interface', 'app.rti',
                             '--codegen-interface', 'app.rtc', '--output', 'android_entry.rtb', 'entry.rt'], check=True)
-            request(b'L')
+            request(b'H' if startup else b'L')
             stats = dict(line.split() for line in (work / 'codegen.stats').read_text().splitlines())
+            assert (int(stats['indexed']) > 0) == reindex, (body, declarations, stats)
             program = (work / 'program').read_bytes()
-            subprocess.run([*box, '/link', 'aarch64-model', 'android_entry', 'clean', core + '.rtb',
+            target = 'aarch64-startup' if startup else 'aarch64-model'
+            subprocess.run([*box, '/link', target, 'android_entry', 'clean', core + '.rtb',
                             'app.rtb', 'android_entry.rtb'], check=True)
             assert program == (work / 'clean').read_bytes(), body
             return program, int(stats['reused']), int(stats['folded'])
 
-        original, _, initial = edit('n')
+        original, _, initial = edit('n', reindex=True)
         constant, hits, folded = edit('37')
         assert original != constant and hits and initial and folded
         changed, hits, folded = edit('unsafe { *p = n as u8; } 37')
         assert changed != constant and hits and not folded
         restored, hits, folded = edit('n')
         assert restored == original and hits and folded
-    print('aarch64-model: edited leaf behind cached tail calls matches clean links')
+
+        # Hold the function IDs fixed while changing static bytes, the import
+        # adapter and the layout. Only ordinary data may reuse the same tables.
+        declarations = '''
+#[repr(C)]
+struct Pair { small: u8, wide: u64 }
+fn inspect(pair: Pair) -> u64 { pair.wide ^ (pair.small as u64) }
+static STEP: u64 = 11;
+unsafe extern "C" { fn convert(n: u64) -> u64; }
+'''
+        body = 'unsafe { convert(inspect(Pair { small: 2, wide: n }) ^ STEP) }'
+        model, _, _ = edit(body, declarations, reindex=True)
+        startup, hits, _ = edit(body, declarations, startup=True)
+        assert hits and model != startup and b'rattle_startup' in startup
+        declarations = declarations.replace('11', '13')
+        data, hits, _ = edit(body, declarations, startup=True)
+        assert hits and data != startup
+        declarations = declarations.replace('fn convert', '#[link_name = "renamed"] fn convert')
+        redirected, hits, _ = edit(body, declarations, startup=True, reindex=True)
+        assert hits and redirected != data and b'renamed' in redirected
+        declarations = declarations.replace('small: u8, wide: u64', 'wide: u64, small: u8')
+        layout, hits, _ = edit(body, declarations, startup=True, reindex=True)
+        assert not hits and layout != redirected
+        assert edit('n', reindex=True)[0] == original
+    print('aarch64-model/startup: cached wrappers, edited data, imports and layouts match clean links')
 
 
 if __name__ == '__main__':

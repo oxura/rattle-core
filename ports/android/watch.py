@@ -354,8 +354,12 @@ def platform_key(translator):
     ui = apk.ROOT / 'sdk/ui'
     paths = [*port.glob('*.c'), *port.glob('*.h'), *(port / 'src').rglob('*.rt'), port / 'src/DeviceActivity.java',
              ui / 'BUILD.bazel', *(ui / 'src').rglob('*.rt'), apk.arm64.LINKER,
-             apk.arm64.OUT / 'listings.rt', apk.CLANG, apk.LD,
+             apk.arm64.OUT / 'listings.rt',
              *(apk.arm64.dev.SDK / 'lib').glob('*.rt?')]
+    if apk.PACKAGED:
+        paths.extend([apk.KIT_LD, apk.HOST_STAMP, *apk.host_files()])
+    if not apk.PACKAGED or apk.CLANG.exists():
+        paths.extend([apk.CLANG, apk.LD])
     if translator:
         paths.append(translator)
     return sorted(incremental.identity(path) for path in paths)

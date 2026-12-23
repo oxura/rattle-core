@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A pocket activity log. No network, generated events or simulated sensor data.
 #![dialect(Rust)]
-use ui::{Application, Event, Reader, Reply, Screen, Text, Writer};
+use ui::{Application, Direction, Event, Gesture, GesturePhase, Gestures, Reader, Reply, Screen, Text, Writer};
 use ui::controls::{solid, Button, Theme};
 use ui::motion::{Animation, Easing, Motion, Transition};
-use ui::scene::{Align::*, Brush, Cell, Element::*, Segment::*, Symbol, Vector as Path, Weight::*};
+use ui::scene::{Align::*, Brush, Cell, Element::*, Family, Font, Panel as Finish, Segment::*, Shadow,
+    Symbol, Vector as Path, Weight::*};
 
 const LIME: u32 = 0xffd7fa72;
 const INK: u32 = 0xff131816;
@@ -13,6 +14,7 @@ const GOAL: u32 = 150;
 
 pub struct App {
     history: bool,
+    swipe: Option<Gesture>,
     sport: u8,
     minutes: u32,
     log: [(u8, u8); 24],
@@ -20,9 +22,9 @@ pub struct App {
 }
 
 #[derive(Clone, Copy)]
-pub enum Action { Pick(u8), Duration, Log, History, Back, Undo, NewWeek }
+pub enum Action { Pick(u8), Duration, Log, History, OpenLog, Back, Undo, NewWeek }
 
-fn landscape(ui: &mut Screen<Action>, total: u32) {
+fn landscape(ui: &mut Screen<Action>, total: u32, compact: bool) {
     // A moving sun, haze, two ridges and the trail share a 320 x 140 view box.
     let y = 91 - (total.min(GOAL) * 50 / GOAL) as i16;
     let sun = [Move(192,y), Cubic(192,y-26,213,y-47,239,y-47), Cubic(265,y-47,286,y-26,286,y),
@@ -44,34 +46,60 @@ fn landscape(ui: &mut Screen<Action>, total: u32) {
     let birds = [Move(59,28), Quad(68,28,71,34), Quad(74,27,85,26), Move(89,41),
         Quad(95,41,98,45), Quad(102,40,107,40)];
     let flock = Path { path: &birds, brush: Brush::Solid(INK), stroke: 2, ..disc };
-    let art = [Surface(solid(0xffebbb94, 0), &Space), Vector(&haze), Vector(&disc),
-        Vector(&ridge), Vector(&hill), Vector(&ground), Vector(&trail), Vector(&flock)];
+    let glass = Finish::glass(16, 12, 0x99131b17)
+        .outline(1, Brush::Vertical(0x99ffffff, 0x33ffffff))
+        .shadow(Shadow { x: 0, y: 4, softness: 12, spread: -2, color: 0x4808130c });
+    let label = Font { family: Family::Mono, tracking: 52, ..Font::new(12, Medium) };
+    let amount = Text::<12>::number("", total, " min").unwrap();
+    let summary = [Cell(ui.scaled(18), Styled(label, Start, LIME, "THIS WEEK")),
+        Cell(ui.scaled(37), Type(27, Bold, Start, 0xffffffff, amount.as_str()))];
+    let card = Panel(&glass, &Inset(14, 9, &Column(0, &summary)));
     let width = ui.width().min(520);
-    let height = width * 140 / 320;
+    let height = (width * 140 / 320).max(1);
+    let wide = width >= ui.scaled(268);
+    let badge = if wide { Inset(12, 12, &Pin(ui.scaled(158) as u16, (18 + ui.scaled(55)) as u16, Start, End, &card)) }
+        else { Space };
+    let art = [Surface(solid(0xffebbb94, 0), &Space), Vector(&haze), Vector(&disc),
+        Vector(&ridge), Vector(&hill), Vector(&ground), Vector(&trail), Vector(&flock), badge];
     let target = Motion { x: ((ui.width() - width) / 2) as i16, y: 0, width, height,
-        scale: if total >= GOAL { 96 } else { 100 }, opacity: 255 };
-    ui.motion_panel(2, height, target, Animation::spring(400, 24), &Stack(&art));
+        scale: if compact { 86 } else if total >= GOAL { 96 } else { 100 }, opacity: 255 };
+    ui.shared_panel(2, height, target, Animation::spring(400, 24), &Stack(&art));
+    if !wide { ui.measured_panel(3, &Inset(0, 6, &Column(0, &summary))); }
 }
 
 impl App {
-    fn dashboard(&self, ui: &mut Screen<Action>, t: Theme) {
+    fn theme(&self, ui: &Screen<Action>) -> Theme {
+        Theme { canvas: INK, surface: 0xff2e3934, ink: 0xfff8f9ed, muted: 0xffb6c2b8,
+            accent: LIME, on_accent: INK, track: 0xff202925, radius: 16, gap: 8, ..ui.theme() }
+    }
+    fn total(&self) -> u32 {
+        self.log[..self.count].iter().fold(0, |n, &(_, value)| n + value as u32)
+    }
+
+    fn heading(&self, ui: &mut Screen<Action>, t: Theme) {
         let mark = [Move(1,15), Line(8,15), Line(13,4), Line(18,26), Line(23,15), Line(31,15)];
         let logo = Path { path: &mark, width: 32, height: 30, stroke: 3, mask: &[], blur: 0, brush: Brush::Solid(LIME) };
+        let height = ui.scaled(38) + 30;
+        let pose = Motion { x: 0, y: 0, width: ui.width(), height, scale: 100, opacity: 255 };
+        let title = Font { tracking: -32, ..Font::new(28, Bold) };
         let header = [Cell(32, Pin(32, 30, Center, Center, &Vector(&logo))),
-            Cell(0, Type(26, Bold, Start, t.ink, "Pulse")),
+            Cell(0, Styled(title, Start, t.ink, "Pulse")),
             Cell(ui.scaled(60), Type(15, Medium, End, t.muted, "History")), Cell(24, Icon(Symbol::History, t.muted))];
-        ui.scene_action(1, Action::History, false, ui.scaled(38) + 30, &Row(8, &header));
-        let total = self.log[..self.count].iter().fold(0, |n, &(_, value)| n + value as u32);
-        landscape(ui, total);
-        let amount = Text::<12>::number("", total, " min").unwrap();
-        let summary = [Cell(0, Type(34, Bold, Start, t.ink, amount.as_str())),
-            Cell(ui.scaled(84), Type(14, Medium, End, t.muted, "This week"))];
-        ui.measured_panel(3, &Inset(0, 6, &Row(6, &summary)));
+        let narrow = [Cell(32, Pin(32, 30, Center, Center, &Vector(&logo))),
+            Cell(0, Type(16, Medium, End, t.ink, "History")), Cell(24, Icon(Symbol::History, LIME))];
+        ui.gesture_panel(1, Action::History, height, pose, Animation::spring(500, 36), self.swipe,
+            &Adaptive(ui.scaled(220) as u16, &Row(8, &narrow), &Row(8, &header)));
+    }
+
+    fn dashboard(&self, ui: &mut Screen<Action>, t: Theme) {
+        self.heading(ui, t);
+        let total = self.total();
+        landscape(ui, total, false);
         let remaining = Text::<18>::number("", GOAL.saturating_sub(total), " min left").unwrap();
         ui.goal_meter(4, t, "150 min goal", if total >= GOAL { "Goal met" } else { remaining.as_str() }, total, GOAL);
         if self.count == self.log.len() {
             ui.section(5, t, "Log full", "Start another week in History, or undo your last session.", 3);
-            ui.action_button(10, Action::History, t, Button::Primary, "Open history");
+            ui.action_button(10, Action::OpenLog, t, Button::Primary, "Open history");
             return;
         }
         ui.measured_panel(5, &Inset(0, 6, &Type(19, Bold, Start, t.ink, "Add activity")));
@@ -97,6 +125,7 @@ impl App {
     fn history(&self, ui: &mut Screen<Action>, t: Theme) {
         let heading = [Cell(28, Icon(Symbol::Back, LIME)), Cell(0, Type(22, Bold, Start, t.ink, "This week"))];
         ui.scene_action(20, Action::Back, true, 24 + ui.scaled(36), &Row(8, &heading));
+        landscape(ui, self.total(), true);
         if self.count == 0 {
             ui.section(21, t, "No sessions yet", "Log a walk, run or ride. Your activity stays on this device.", 3);
             return;
@@ -119,10 +148,27 @@ impl Application for App {
     const VERSION: u32 = 1;
     fn scene_only() -> bool { true }
     fn persistent() -> bool { true }
-    fn init() -> Self { Self { history: false, sport: 0, minutes: 30, log: [(0, 0); 24], count: 0 } }
+    fn init() -> Self { Self { history: false, swipe: None, sport: 0, minutes: 30, log: [(0, 0); 24], count: 0 } }
+    fn gestures(&self, action: Action) -> Gestures {
+        if matches!(action, Action::History) { Gestures::Horizontal } else { Gestures::None }
+    }
+    fn gesture(&mut self, _: Action, sample: Gesture) -> Reply {
+        if matches!(sample.phase, GesturePhase::Release) && matches!(sample.swipe, Some(Direction::Left)) {
+            self.swipe = None;
+            self.history = true;
+            return Reply::RENDER;
+        }
+        self.swipe = Some(sample);
+        Reply::PATCH
+    }
+    fn redraw(&self, _: Action, ui: &mut Screen<Action>) {
+        let theme = self.theme(ui);
+        self.heading(ui, theme);
+    }
     fn update(&mut self, event: Event<Action>) -> Reply {
+        self.swipe = None;
         match event {
-            Event::Press(Action::History) => self.history = true,
+            Event::Press(Action::History | Action::OpenLog) => self.history = true,
             Event::Press(Action::Back) => self.history = false,
             Event::Press(Action::Pick(sport)) if sport != self.sport => self.sport = sport,
             Event::Slide(Action::Duration, ticks) if ticks <= 23 => self.minutes = (ticks + 1) * 5,
@@ -144,8 +190,7 @@ impl Application for App {
         Reply::RENDER
     }
     fn view(&self, ui: &mut Screen<Action>) {
-        let t = Theme { canvas: INK, surface: 0xff2e3934, ink: 0xfff8f9ed, muted: 0xffb6c2b8,
-            accent: LIME, on_accent: INK, track: 0xff202925, radius: 16, gap: 8, ..ui.theme() };
+        let t = self.theme(ui);
         ui.themed_page(if self.history { 2 } else { 1 }, t);
         ui.transition(if self.history { Transition::SlideLeft } else { Transition::SlideRight },
             Animation::tween(260, Easing::EaseInOut));

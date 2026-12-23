@@ -105,9 +105,25 @@ static jobject line(struct host *h, const uint8_t *bytes, int n, int style, floa
     if (!text) return NULL;
     jclass paint = CLASS("android/graphics/Paint");
     VOID(h->paint, METHOD(paint, "setTextSize", "(F)V"), (double)px);
-    VOID(h->paint, METHOD(paint, "setLetterSpacing", "(F)V"), style == 4 ? -0.035 : 0.0);
+    unsigned font = layout_spec >> 5;
+    layout_spec &= 31;
+    int tracking = (int)(font >> 3);
+    if (tracking >= 64) tracking -= 128;
+    VOID(h->paint, METHOD(paint, "setLetterSpacing", "(F)V"), style == 4 ? -0.035 : tracking / 1000.0);
     jobject face = style == 2 ? NULL : h->medium;
-    if (style == 6) {
+    if (font & 7) {
+        static const char *families[] = {"sans-serif", "serif", "monospace", "sans-serif-condensed"};
+        jclass family = CLASS("android/graphics/Typeface");
+        bool weighted = h->app->activity->sdkVersion >= 28;
+        int flags = (style == 6 ? 1 : 0) | ((font & 4) ? 2 : 0);
+        face = (*e)->CallStaticObjectMethod(e, family, STATIC(family, "create",
+            "(Ljava/lang/String;I)Landroid/graphics/Typeface;"), STR(families[font & 3]), weighted ? 0 : flags);
+        if (weighted) {
+            int weight = style == 6 ? 700 : style == 2 ? 400 : 500;
+            face = (*e)->CallStaticObjectMethod(e, family, STATIC(family, "create",
+                "(Landroid/graphics/Typeface;IZ)Landroid/graphics/Typeface;"), face, weight, (font & 4) != 0);
+        }
+    } else if (style == 6) {
         jclass family = CLASS("android/graphics/Typeface");
         face = (*e)->GetStaticObjectField(e, family,
             (*e)->GetStaticFieldID(e, family, "DEFAULT_BOLD", "Landroid/graphics/Typeface;"));

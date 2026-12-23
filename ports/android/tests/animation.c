@@ -186,6 +186,27 @@ int main(void) {
     press();
     tick(100, true); assert(frame.fill == 290);
     tick(100, false); assert(frame.fill == 0);
+    page(15);
+    tick(0, false); at(0);
+    page(16);
+    tick(100, true); at(100); assert(frame.captured && frame.shift == 0);
+    tick(100, false); at(200);
+    page(15);
+    tick(0, false); at(0);
+    page(16);
+    tick(50, true); at(50);
+    h.animate = 0;
+    tick(0, false); at(200);
+    h.animate = 1;
+    page(17);
+    tick(0, false); at(0);
+    assert(event(10, 60, 100) == 3);
+    h.now += 20;
+    assert(event(11, 120, 100) == 3);
+    tick(0, false); at(60);
+    assert(event(12, 120, 100) == 3);
+    tick(1, true); assert(frame.x > 60); // release velocity carries past the finger
+    tick(1200, false); at(0);
     assert(event(8, 0, 0) == 1);
     free(h.engine);
     free(h.model);
