@@ -145,7 +145,7 @@ def install():
             shutil.copyfile(source, archive)
         else:
             from urllib.request import urlopen
-            url = f'https://github.com/oxura/rattle-lsp/releases/download/android-v{version}/{filename}'
+            url = f'https://github.com/oxura/rattle-core/releases/download/android-v{version}/{filename}'
             print(f'Downloading {url}')
             with urlopen(url, timeout=60) as response, archive.open('wb') as dst:
                 shutil.copyfileobj(response, dst)

@@ -1,0 +1,346 @@
+{
+  "source": "ab57bf97a787bf64542f0bf97842f372ceb0772f",
+  "sdk": "0.2.0-rc.5",
+  "host": {
+    "cpu": "Intel Core i7-11700",
+    "os": "Fedora Linux x86-64",
+    "gpu": "AMD Radeon RX 6600"
+  },
+  "level_watch_signed_debug_ms": {
+    "in_process": {
+      "level-arm64-v8a-debug.apk": [
+        19.6,
+        20.8,
+        19.5,
+        18.2,
+        19.1
+      ],
+      "javaViews-debug.apk": [
+        292.9,
+        295.2,
+        284.1,
+        292.2,
+        285.1
+      ],
+      "views-debug.apk": [
+        2665.8,
+        2766.3,
+        2870.0,
+        2757.5,
+        2568.6
+      ],
+      "compose-debug.apk": [
+        3300.3,
+        3522.6,
+        3332.8,
+        3304.1,
+        3322.0
+      ]
+    },
+    "daemon": {
+      "level-arm64-v8a-debug.apk": [
+        18.8,
+        20.1,
+        19.2,
+        17.9,
+        17.3
+      ],
+      "javaViews-debug.apk": [
+        195.1,
+        196.1,
+        196.1,
+        197.9,
+        199.4
+      ],
+      "views-debug.apk": [
+        568.9,
+        570.6,
+        567.0,
+        470.6,
+        471.5
+      ],
+      "compose-debug.apk": [
+        815.6,
+        704.5,
+        719.0,
+        602.6,
+        710.8
+      ]
+    }
+  },
+  "atlas": {
+    "api": 30,
+    "abi": "x86_64",
+    "emulator": "KVM, host GPU, 2 vCPUs, 2048 MiB, 750x1500, 320 dpi, 120 Hz",
+    "release_runs": [
+      {
+        "app": "org.oxura.compare.rattle/org.oxura.rattle.DeviceActivity",
+        "run": 0,
+        "activity_ms": 64,
+        "first_buffer_ms": 136,
+        "home_pss_kib": 24035,
+        "duration_ms": 31018.06,
+        "moves": 3720,
+        "frames": 3720,
+        "fps": 119.93,
+        "period_ns": 8333333,
+        "interval_p95_ms": 8.56,
+        "interval_p99_ms": 8.69,
+        "gaps_over_1_5_periods": 0,
+        "empty_intervals": 0,
+        "cpu_pct_one_core": 6.84,
+        "host_gpu_busy_pct": 4.41,
+        "host_gpu_watts": 14.0,
+        "tap_buffer_ms": 10.74,
+        "saved_pss_kib": 25289
+      },
+      {
+        "app": "org.oxura.compare.compose/org.oxura.bench.Atlas",
+        "run": 0,
+        "activity_ms": 153,
+        "first_buffer_ms": 175,
+        "home_pss_kib": 30816,
+        "duration_ms": 31018.6,
+        "moves": 3720,
+        "frames": 3160,
+        "fps": 101.87,
+        "period_ns": 8333333,
+        "interval_p95_ms": 16.77,
+        "interval_p99_ms": 16.95,
+        "gaps_over_1_5_periods": 550,
+        "empty_intervals": 559,
+        "cpu_pct_one_core": 12.83,
+        "host_gpu_busy_pct": 3.17,
+        "host_gpu_watts": 13.89,
+        "tap_buffer_ms": 31.09,
+        "saved_pss_kib": 35933
+      },
+      {
+        "app": "org.oxura.compare.compose/org.oxura.bench.Atlas",
+        "run": 1,
+        "activity_ms": 132,
+        "first_buffer_ms": 153,
+        "home_pss_kib": 30897,
+        "duration_ms": 31017.12,
+        "moves": 3720,
+        "frames": 3209,
+        "fps": 103.46,
+        "period_ns": 8333333,
+        "interval_p95_ms": 16.8,
+        "interval_p99_ms": 16.94,
+        "gaps_over_1_5_periods": 502,
+        "empty_intervals": 510,
+        "cpu_pct_one_core": 12.16,
+        "host_gpu_busy_pct": 3.08,
+        "host_gpu_watts": 13.95,
+        "tap_buffer_ms": 33.5,
+        "saved_pss_kib": 38107
+      },
+      {
+        "app": "org.oxura.compare.rattle/org.oxura.rattle.DeviceActivity",
+        "run": 1,
+        "activity_ms": 50,
+        "first_buffer_ms": 110,
+        "home_pss_kib": 25272,
+        "duration_ms": 31015.91,
+        "moves": 3720,
+        "frames": 3720,
+        "fps": 119.94,
+        "period_ns": 8333333,
+        "interval_p95_ms": 8.52,
+        "interval_p99_ms": 8.63,
+        "gaps_over_1_5_periods": 0,
+        "empty_intervals": 0,
+        "cpu_pct_one_core": 6.81,
+        "host_gpu_busy_pct": 4.88,
+        "host_gpu_watts": 14.0,
+        "tap_buffer_ms": 13.47,
+        "saved_pss_kib": 25469
+      }
+    ],
+    "earlier_exploratory_pair": [
+      {
+        "app": "org.oxura.compare.rattle/org.oxura.rattle.DeviceActivity",
+        "run": 0,
+        "activity_ms": 92,
+        "first_buffer_ms": 162,
+        "home_pss_kib": 24664,
+        "duration_ms": 31020.14,
+        "moves": 3720,
+        "frames": 3721,
+        "fps": 119.95,
+        "period_ns": 8333333,
+        "interval_p95_ms": 8.53,
+        "interval_p99_ms": 8.65,
+        "gaps_over_1_5_periods": 0,
+        "empty_intervals": 0,
+        "cpu_pct_one_core": 7.51,
+        "host_gpu_busy_pct": 6.57,
+        "host_gpu_watts": 14.14,
+        "tap_buffer_ms": 12.08,
+        "saved_pss_kib": 27011
+      },
+      {
+        "app": "org.oxura.compare.compose/org.oxura.bench.Atlas",
+        "run": 0,
+        "activity_ms": 131,
+        "first_buffer_ms": 147,
+        "home_pss_kib": 32181,
+        "duration_ms": 31030.57,
+        "moves": 3720,
+        "frames": 3636,
+        "fps": 117.17,
+        "period_ns": 8333333,
+        "interval_p95_ms": 8.59,
+        "interval_p99_ms": 16.72,
+        "gaps_over_1_5_periods": 76,
+        "empty_intervals": 85,
+        "cpu_pct_one_core": 14.03,
+        "host_gpu_busy_pct": 6.25,
+        "host_gpu_watts": 14.07,
+        "tap_buffer_ms": 34.38,
+        "saved_pss_kib": 38228
+      }
+    ]
+  },
+  "pulse_label_medians_ms": {
+    "columns": [
+      "frontend",
+      "arm64_emission",
+      "host_total"
+    ],
+    "samples_per_median": 10,
+    "rc.4": {
+      "fresh": [
+        [
+          3.501,
+          0.806,
+          5.588
+        ],
+        [
+          3.262,
+          0.771,
+          5.235
+        ],
+        [
+          3.097,
+          0.75,
+          4.964
+        ],
+        [
+          3.214,
+          0.778,
+          5.131
+        ],
+        [
+          3.032,
+          0.734,
+          4.89
+        ],
+        [
+          3.208,
+          0.756,
+          5.081
+        ]
+      ],
+      "undo": [
+        [
+          0.0,
+          0.0,
+          0.891
+        ],
+        [
+          0.0,
+          0.0,
+          0.818
+        ],
+        [
+          0.0,
+          0.0,
+          0.804
+        ],
+        [
+          0.0,
+          0.0,
+          0.824
+        ],
+        [
+          0.0,
+          0.0,
+          0.787
+        ],
+        [
+          0.0,
+          0.0,
+          0.817
+        ]
+      ]
+    },
+    "rc.5": {
+      "fresh": [
+        [
+          1.377,
+          0.701,
+          3.234
+        ],
+        [
+          1.453,
+          0.693,
+          3.275
+        ],
+        [
+          1.365,
+          0.687,
+          3.206
+        ],
+        [
+          1.361,
+          0.666,
+          3.146
+        ],
+        [
+          1.323,
+          0.683,
+          3.111
+        ],
+        [
+          1.288,
+          0.671,
+          3.079
+        ]
+      ],
+      "undo": [
+        [
+          0.0,
+          0.0,
+          0.788
+        ],
+        [
+          0.0,
+          0.0,
+          0.84
+        ],
+        [
+          0.0,
+          0.0,
+          0.789
+        ],
+        [
+          0.0,
+          0.0,
+          0.811
+        ],
+        [
+          0.0,
+          0.0,
+          0.837
+        ],
+        [
+          0.0,
+          0.0,
+          0.845
+        ]
+      ]
+    }
+  }
+}

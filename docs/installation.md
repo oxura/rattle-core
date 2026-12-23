@@ -1,11 +1,21 @@
 # Installation and compatibility
 
+## Install the Android SDK
+
+Use the [Android SDK prerelease](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.5) for apps. It includes `rattle`, its matching language server and four editable templates. **Do not run the installer template in the source tree.** Only the release installer contains the expected archive hashes.
+
+Choose Linux x86-64 or Windows x64 with AVX2 and 64-bit Python 3.11+. Linux requires bubblewrap with working user namespaces. The Windows compiler is not sandboxed. Use a private directory and trusted projects. For APKs, set `JAVA_HOME` to Java 17 or newer with `keytool`, and `ANDROID_HOME` to your [Android SDK with command-line tools](https://developer.android.com/tools/sdkmanager).
+
+Download `install-android.py` from the release and inspect it before running. To fetch the matching kit and request missing Android packages, run `python3 -ISB install-android.py --setup` on Linux or `py -3 -ISB install-android.py --setup` in PowerShell. Review any license prompts. Omit `--setup` if you just want to edit and type-check apps. Add `~/.local/bin` or `%LOCALAPPDATA%\Rattle\bin` to your PATH.
+
+See [create an app](#create-an-android-app), [offline installation](#move-the-android-sdk-to-another-machine) and [Windows instructions](#windows-x64-android-kit). If you only want the standalone Linux server, use the smaller package below.
+
 ## Install a release
 
 On [supported Linux hosts](platforms.md), the base release requires Python 3.11+, bubblewrap with working user namespaces, Bash, curl, gzip, GNU tar and standard GNU utilities (`sha256sum`, `env`, `diff` and `mv`). No package manager, Python dependencies or compiler binaries are installed by the script. See the Ubuntu namespace note below before installing on a restricted host.
 
 ```sh
-curl -fsSL https://github.com/oxura/rattle-lsp/releases/download/v0.1.0/install.sh | bash
+curl -fsSL https://github.com/oxura/rattle-core/releases/download/v0.1.0/install.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 rattle-lsp --version
 ```
@@ -14,7 +24,7 @@ By default, the installer creates `~/.local/lib/rattle-lsp/0.1.0/` and a relativ
 
 ### Inspect and install offline
 
-Running an installer fetched over HTTPS trusts that release and its publisher. For a manual installation, download the three files from [v0.1.0](https://github.com/oxura/rattle-lsp/releases/tag/v0.1.0) into a new directory. Inspect `install.sh` before running it:
+Running an installer fetched over HTTPS trusts that release and its publisher. For a manual installation, download the three files from [v0.1.0](https://github.com/oxura/rattle-core/releases/tag/v0.1.0) into a new directory. Inspect `install.sh` before running it:
 
 ```sh
 sha256sum -c SHA256SUMS
@@ -34,8 +44,8 @@ These commands target Ubuntu 24.04:
 ```sh
 sudo apt-get update
 sudo apt-get install -y git curl ca-certificates python3 bubblewrap
-git clone https://github.com/oxura/rattle-lsp.git
-cd rattle-lsp
+git clone https://github.com/oxura/rattle-core.git
+cd rattle-core
 ./lsp/setup.sh
 ./lsp/dev.py build
 ./lsp/dev.py diagnostics --workspace lsp
@@ -166,7 +176,7 @@ rattle doctor
 
 The installer checks the archive against its embedded digest, type-checks a starter without Android tools, then selects the kit via `~/.local/lib/rattle/current`. Set `RATTLE_PREFIX` to an absolute prefix to install elsewhere. A repeat install preserves the same kit's key and caches. New versions use a separate directory and debug identity. Android will not update an APK signed with a different key; back up app data before uninstalling. To remove the kit, remove the managed `bin/rattle` link and its `lib/rattle` directory only after preserving any needed keys. The installer never modifies shell profiles, `rattle-lsp` or an unrelated command.
 
-The installer needs Python 3.11+ and, on Linux, bubblewrap with user namespaces enabled. It uses the adjacent archive first. Without `--offline` or an explicit archive path it can also fetch the pinned archive from the `android-v<version>` GitHub release. **This candidate is not published.** Use local files until a release exists.
+The installer needs Python 3.11+ and, on Linux, bubblewrap with user namespaces enabled. It uses the adjacent archive first. Without `--offline` or an explicit archive path it can also fetch the pinned archive from the `android-v<version>` GitHub release. The [rc.5 release](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.5) includes both archives and a single installer.
 
 For one-step setup, run `python3 -ISB install-android.py --setup` on Linux or `py -3 -ISB install-android.py --setup` on Windows. This also runs `doctor --install-android` before switching the active version. Install Java and the Android command-line tools first. `--offline` skips setup entirely. Neither option edits your shell profile.
 
@@ -264,7 +274,7 @@ All components target [anthropics/rattle at 3237c1496bb7566637d2bacf51c67d8c984d
 
 ## Rebuild the release
 
-From a fresh checkout, run `./lsp/setup.sh`, `./lsp/dev.py build` and `bash lsp/tools/package.sh` to package from the pinned SDK archive. For the original v0.1.0 layout, follow the [tagged instructions](https://github.com/oxura/rattle-lsp/blob/v0.1.0/docs/installation.md).
+From a fresh checkout, run `./lsp/setup.sh`, `./lsp/dev.py build` and `bash lsp/tools/package.sh` to package from the pinned SDK archive. For the original v0.1.0 layout, follow the [tagged instructions](https://github.com/oxura/rattle-core/blob/v0.1.0/docs/installation.md).
 
 Alternatively, after building the local SDK and server, generate the license bundle with the Rust toolchain used for the bootstrap. This requires Rust's documentation component and network access for any missing crate sources. The packaging step itself is offline:
 
@@ -278,4 +288,4 @@ Both paths require the same normalized digest of all fourteen SDK interfaces and
 
 ## Redistribution
 
-rattle-lsp is [Apache-2.0](../LICENSE). See [NOTICE](../NOTICE) for upstream attribution, including the license of the adapted proof fixture in `lsp/tests/verification.py`. The [upstream notice](../language/NOTICE) lists component notices for Rattle, AnTT and the x86 model. Keep the relevant license texts and notices with linked binaries and SDK files. The SDK archive contains `rattle/notices/`; do not redistribute a bare build executable without its notices.
+Rattle Core is [Apache-2.0](../LICENSE). See [NOTICE](../NOTICE) for upstream attribution, including the license of the adapted proof fixture in `lsp/tests/verification.py`. The [upstream notice](../language/NOTICE) lists component notices for Rattle, AnTT and the x86 model. Keep the relevant license texts and notices with linked binaries and SDK files. The SDK archive contains `rattle/notices/`; do not redistribute a bare build executable without its notices.

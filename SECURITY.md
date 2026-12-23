@@ -1,6 +1,6 @@
 # Security policy
 
-Report vulnerabilities through [GitHub private vulnerability reporting](https://github.com/oxura/rattle-lsp/security/advisories/new). Include the revision or release, platform, affected operation, minimal sanitized input and observed impact. Do not post exploitable examples, private code or tokens in public issues.
+Report vulnerabilities through [GitHub private vulnerability reporting](https://github.com/oxura/rattle-core/security/advisories/new). Include the revision or release, platform, affected operation, minimal sanitized input and observed impact. Do not post exploitable examples, private code or tokens in public issues.
 
 The current release and `main` are the review targets. There is no long-term support branch or guaranteed response time.
 

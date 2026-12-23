@@ -1,6 +1,6 @@
 # Platforms and remote use
 
-The release runs on **x86-64 Linux with AVX2**. Use an x86-64-v3 CPU, a kernel with working user namespaces, `memfd_create` and `pidfd_open`, and [bubblewrap](installation.md). The installer checks architecture and AVX2, creates a sandbox and type-checks a small program. This is a compatibility probe, not a test of every instruction or proof assumption.
+The standalone **rattle-lsp v0.1.0** release runs on **x86-64 Linux with AVX2**. Use an x86-64-v3 CPU, a kernel with working user namespaces, `memfd_create` and `pidfd_open`, and [bubblewrap](installation.md). The installer checks architecture and AVX2, creates a sandbox and type-checks a small program. For the separate [Android SDK](installation.md#create-an-android-app), choose a Linux or Windows build host below.
 
 | Client machine | Where the server can run |
 | --- | --- |
@@ -142,6 +142,8 @@ Run `rattle new depot --template depot`. [Dispatch](../examples/depot.rt) derive
 - `Field<N>` holds a UTF-8 draft with an inline error. `required` rejects blank values; `number` accepts bounded ASCII decimal input without overflow. Use `form_field` with distinct keys and messages. Validate the entire draft before committing. Closing the sheet in Dispatch discards the draft without changing a saved shipment.
 
 ### Atlas: a multi-file trip planner
+
+For a standalone copy, see the [Atlas source and walkthrough](../examples/atlas/). The archive includes all six illustrations.
 
 [Atlas](../examples/atlas/main.rt) uses the Android project CLI, the [Fieldbook illustrations](../examples/fieldbook-images), a [local indexed journal](../examples/atlas/journal.rt) and [native scenes](../examples/atlas/views.rt). From a checkout with the Android tools installed:
 

@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased
+## Android SDK 0.2.0-rc.5
+
+This is the first public Android SDK candidate under the Rattle Core name. The standalone server remains `rattle-lsp` v0.1.0. [Install the kit](docs/installation.md#install-the-android-sdk) or [run Atlas](examples/atlas/).
 
 - Browse [Dispatch](examples/depot.rt) as an adaptive grid, swipe between shipments and edit quantities with a numeric keyboard. Tab, Shift+Tab and directional keys also work without touch.
 - The Android build session reuses compiler-checked MIR batches and unchanged interface files. The [Atlas comparison](docs/platforms.md) can record sustained scrolling, presentation gaps and process CPU usage.
 
-- Try [Dispatch](examples/depot.rt) for virtualized action rows, route stacks and a draggable form. The native renderer can reuse a still background while a sheet moves.
+- Reuse the background while dragging a sheet over a still scene. The [Dispatch example](examples/depot.rt) combines this with virtualized rows and a navigation stack.
 - Use `install-android.py --setup` to check the host and request Android packages before activating the new SDK.
 - Reuse checked direct model objects during undo and redo. Hot Reload sends a compressed delta when smaller and validates the reconstructed library before loading it.
 

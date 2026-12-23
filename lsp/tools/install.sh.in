@@ -26,7 +26,7 @@ install_release() {
     if [[ $# == 0 ]]; then
         archive=$stage/$name.tar.gz
         curl --proto '=https' --connect-timeout 20 --speed-time 60 --speed-limit 1024 -fsSL \
-            "https://github.com/oxura/rattle-lsp/releases/download/v$version/$name.tar.gz" -o "$archive"
+            "https://github.com/oxura/rattle-core/releases/download/v$version/$name.tar.gz" -o "$archive"
     else
         archive=$1
     fi
