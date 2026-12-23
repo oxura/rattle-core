@@ -30,6 +30,9 @@ else
     verify "$pin" "$tarball"
 fi
 mkdir "$work/src" "$work/gen"
+# Build only target bodies. The compiler, editor and Linux tests still use the pinned SDK.
+cp -RL language/rattle/library/std/src "$work/std"
+patch --batch --fuzz=0 --quiet -d "$work/std" -p1 < ports/android/std.patch
 tar --no-same-owner -xf "$tarball" -C "$work/src"
 patch --batch --fuzz=0 --quiet -d "$work/src" -p1 < ports/arm64/vtable.patch
 patch --batch --fuzz=0 --quiet -d "$work/src" -p1 < ports/arm64/codegen.patch
@@ -51,7 +54,7 @@ bwrap --unshare-all --die-with-parent --new-session --clearenv --proc /proc --de
     --ro-bind "$PWD/lsp/.toolchain/rattle" /sdk --setenv ANTT_HOME /up/antt \
     --ro-bind "$PWD/language" /up --bind "$work/gen" /up/rattle/build \
     --ro-bind "$work/src/rattle/compiler/backend/arm64" /arm64 \
-    --ro-bind "$PWD/ports/arm64" /port --ro-bind "$PWD/ports/windows" /windows \
+    --ro-bind "$work/std" /android-std --ro-bind "$PWD/ports/arm64" /port --ro-bind "$PWD/ports/windows" /windows \
     --ro-bind "$PWD/lsp/src" /server --chdir /up/rattle /bin/bash /port/compile.sh "$@"
 if [[ ${1:-} == --windows ]]; then
     mkdir -p build/windows
@@ -62,5 +65,5 @@ cp -R "$work/src/rattle/bootstrap/macos/tests" "$out/"
 cp "$work/src/"{LICENSE,NOTICE} "$out/"
 mkdir -p "$out/host"
 mv -f "$work/gen/host/"{arm64-link,rattle-front} "$out/host/"
-mv -f "$work/gen/arm64-link" "$out/arm64-link"
+mv -f "$work/gen/"{android-std.rtb,arm64-link} "$out/"
 echo 'Built the x86-64 cross-linker and Linux ARM64 host tools in build/arm64 (experimental, unproved)'

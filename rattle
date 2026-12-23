@@ -31,9 +31,9 @@ def app_name(name):
 
 def doctor(install, full):
     """Check a build host without creating a project or signing key."""
-    if not apk.arm64.LINKER.is_file():
-        raise ValueError('missing ARM64 compiler; reinstall the SDK' if apk.WINDOWS else
-                         'missing ARM64 compiler; run ./ports/arm64/setup.sh or reinstall the SDK')
+    if not apk.arm64.LINKER.is_file() or not apk.arm64.dev.ANDROID_STD.is_file():
+        raise ValueError('missing ARM64 compiler or Android std; reinstall the SDK' if apk.WINDOWS else
+                         'missing ARM64 compiler or Android std; run ./ports/arm64/setup.sh or reinstall the SDK')
     kit = ROOT / 'sdk/android'
     if kit.is_dir() and (kit / 'ui.sha256').read_text().strip() != apk.arm64.dev.android_ui_digest():
         raise ValueError('the UI library does not match this SDK; reinstall it')

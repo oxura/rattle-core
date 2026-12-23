@@ -1,0 +1,70 @@
+--- a/vec/reusing.rt
++++ b/vec/reusing.rt
+@@ -1,4 +1,5 @@
+ // Copyright 2026 Anthropic PBC
+ // SPDX-License-Identifier: Apache-2.0
++// Modified by Rattle Core contributors for the Android runtime.
+ 
+ use super::{Literal, Vec, Zeroable};
+@@ -6,11 +7,5 @@
+ use crate::ffi::RefCStr;
+ 
+-/// The heap itself clears a freed block for a vector of up to this size.
+-const HEAP_CLEARED: usize = 4194304;
+-
+-/// Clearing more than this costs too much if few of the pages are ever touched.
+-const MOST_CLEARED: usize = 33554432;
+-
+-/// `vec![0; len]`, or that of any other literal. Touching a new page costs more than clearing a freed block.
++/// Bionic owns the freed pages. The standalone Linux heap has no blocks to reuse.
+ #[inline]
+ pub fn from_zero<T: Literal>(value: T, len: usize) -> Vec<T>
+@@ -18,11 +13,5 @@
+     ensures len { length result ≡ len }
+ {
+-    let size = len.saturating_mul(size_of::<T>());
+-    if size <= HEAP_CLEARED || size > MOST_CLEARED || !heap::has_kept(size) {
+-        return value.repeated(len);
+-    }
+-    let mut copies = Vec::with_capacity(len);
+-    Vec::extend_with_copies(&mut copies, value, len);
+-    copies
++    value.repeated(len)
+ }
+ 
+@@ -51,9 +40,6 @@
+             return;
+         }
+-        if heap::has_kept(checked_size::<T>(total)) {
+-            self.reserve_exact(additional);
+-            Vec::extend_with_copies(self, T::zeroed(), additional);
+-            return;
+-        }
++        // Keep the original allocation limit even for a custom Zeroable impl.
++        let _ = checked_size::<T>(total);
+ 
+         // Any crate may implement `Zeroable`, and an impl that isn't proved may give too few.
+--- a/rt.rt
++++ b/rt.rt
+@@ -1,4 +1,5 @@
+ // Copyright 2026 Anthropic PBC
+ // SPDX-License-Identifier: Apache-2.0
++// Modified by Rattle Core contributors for the Android runtime.
+ 
+ //! What the macros that print call, and what runs around `main`.
+@@ -11,5 +12,4 @@
+ use crate::fmt::eager::Arguments;
+ use crate::io::shared_stream::OUTPUT;
+-use crate::panic::Location;
+ 
+ /// The compiler starts a `main` that may print with this, and ends it with `leave_main`.
+@@ -36,6 +36,7 @@
+ {
+     let text = message.finish().0;
+-    crate::panic::report(&text, Some(text.as_str()), Location::caller());
+-    end_in_panic()
++    // No main, buffered stdout or dynamic panic hook in an Android model.
++    // Keep the tracked caller and the bounded report used by checked operators.
++    core::panicking::abort(text.as_str())
+ }
+ 

@@ -23,6 +23,7 @@ ARM_ENGINE = OUT / 'rattle-lsp-aarch64'
 ARM_PACKAGE = ARM_ENGINE.is_file() and not (ROOT / 'src/main.rt').is_file()
 WIN = os.name == 'nt'
 ENGINE = ARM_ENGINE if ARM_PACKAGE else OUT / ('rattle-lsp.exe' if WIN else 'rattle-lsp')
+ANDROID_STD = ROOT.parent / 'build/arm64/android-std.rtb'
 ANDROID_PACKAGE = (ROOT.parent / 'ports/android/VERSION').is_file() and not (ROOT / 'src/main.rt').is_file()
 INTERFACES = ROOT.parent / 'sdk/android' if ANDROID_PACKAGE else OUT / 'interfaces'
 LIBS = 'core,os,access,heap,global,alloc,std'
@@ -328,7 +329,7 @@ def android_ui_digest(linker=None):
     dest = repo / 'sdk/android'
     if linker is None:
         linker = repo / 'build/arm64' / ('arm64-link.exe' if WIN else 'arm64-link')
-    inputs = [repo / 'ports/android/apk.py', repo / 'ports/arm64/build.py', linker,
+    inputs = [repo / 'ports/android/apk.py', repo / 'ports/arm64/build.py', linker, ANDROID_STD,
               repo / UI.package / 'BUILD.bazel', *sorted((SDK / 'lib').glob('*.rt[ic]')),
               *sorted((repo / UI.package).rglob('*.rt'))]
     for label in crates(repo, [UI]):

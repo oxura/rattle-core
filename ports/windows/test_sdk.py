@@ -53,7 +53,12 @@ with TemporaryDirectory() as tmp:
         response = cli('lsp', data=packets)
         assert b'Content-Length:' in response and b'"hoverProvider":true' in response, response[:800]
         source = Path('main.rt')
+        update = b'fn update(&mut self, event: Event<Action>) -> Reply {'
         original = source.read_bytes()
+        assert update in original
+        original = original.replace(update, update +
+            b' let v: Vec<u8> = vec![42; self.minutes as usize]; assert!(v.len() == self.minutes as usize);')
+        source.write_bytes(original)
         previous = source.stat()
         cli('build', 'apk')
         apk = Path('build/trail-arm64-v8a-debug.apk')

@@ -30,6 +30,15 @@ for c in ${libs//,/ }; do
     bodies+=("/sdk/lib/$c.rtb")
     seen[$c]=1
 done
+# Keep std's original crate name, interfaces, layouts and version checks. Only
+# programs linked against the Android entry point consume this implementation.
+android=(--threads 4 --library-crates "$libs" --crate-name std)
+for label in $(dependencies library/std); do
+    c=$(name "$label")
+    android+=(--interface "build/$c.rti" --codegen-interface "build/$c.rtc")
+done
+rattle bodies "${android[@]}" --output build/android-std.rtb /android-std/lib.rt
+
 for label in $(crates compiler/cli) $(crates /arm64:arm64_macos) \
              $(crates compiler/backend/passes/optimize:mir_optimizer) \
              $(crates compiler/backend/passes/optimize/apply); do

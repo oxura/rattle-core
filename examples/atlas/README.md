@@ -6,7 +6,7 @@ Atlas is a complete example of a multi-file Android app. Its screens, event hand
 
 ## Run it
 
-Install the [Rattle Core Android SDK](https://github.com/oxura/rattle-core/blob/main/docs/installation.md#install-the-android-sdk) on Linux x86-64 or Windows x64. Use the installed `rattle` on your PATH. Either extract the [standalone example ZIP](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.6/atlas-example-0.2.0-rc.6.zip) or use a checkout. From the extracted root or repository root:
+Install the [Rattle Core Android SDK](https://github.com/oxura/rattle-core/blob/main/docs/installation.md#install-the-android-sdk) on Linux x86-64 or Windows x64. Use the installed `rattle` on your PATH. Either extract the [standalone example ZIP](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.7/atlas-example-0.2.0-rc.7.zip) or use a checkout. From the extracted root or repository root:
 
 ```sh
 cd examples/atlas

@@ -166,6 +166,16 @@ with TemporaryDirectory(prefix='rattle app ') as workspace:
             cli('build', 'apk', '--no-cache')
             if changed != debug.read_bytes():
                 raise AssertionError('layout reuse changed the signed APK')
+            # The resident graph gains both a new allocator edge and a panic path.
+            body = b'let v: Vec<u8> = vec![42; self.minutes as usize]; assert!(v.len() <= 1440);'
+            source.write_bytes(before.replace(b'match event {', body + b' match event {'))
+            log = rebuilt()
+            if b'rattle: ' in log or debug.read_bytes() == changed:
+                raise AssertionError(('Android std not linked after an edit', log))
+            repeated = debug.read_bytes()
+            cli('build', 'apk', '--no-cache')
+            if repeated != debug.read_bytes():
+                raise AssertionError('resident and clean Android std builds differ')
             source.write_bytes(before.replace(b'Reading log', b'The long reading list'))
             rebuilt()
             resized = debug.read_bytes()

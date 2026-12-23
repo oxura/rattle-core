@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased — Android SDK 0.2.0-rc.7
+## Android SDK 0.2.0-rc.7
+
+- Build repeated vector literals and `extend_zeroed` with the Android allocator. Assertions and formatted panics use tracked source locations without linking Linux panic hooks. [Target limits](docs/platforms.md#android-standard-library).
+- Run app model tests with `rattle test` on Linux. [Tempo](examples/tempo/) demonstrates declarative views, charts and editable notes.
 
 - [Explore Android states and compare fixes](docs/agents.md#explore-and-compare). Generate guarded replay requests, trace static call paths, compare screen regions and process metrics, and optionally retain local semantic anchors.
 

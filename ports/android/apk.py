@@ -119,13 +119,13 @@ def run(*command):
     subprocess.run(command, check=True)
 
 
-def llvm_object(tool, abi, graph, folder, imports, obj, optimize, session):
+def llvm_object(tool, abi, name, bodies, folder, imports, obj, optimize, session):
+    # Translate exactly the inputs checked by the direct linker's import pass.
     dev = arm64.dev
-    bodies = [stem + '.rtb' for stem in dev.SDK_LIBS.values()]
-    bodies.extend(label.name + '.rtb' for label, _, _ in graph)
     box = dev.SANDBOX + ['--ro-bind', '/usr', '/usr', '--ro-bind', '/lib', '/lib',
                          '--ro-bind', '/lib64', '/lib64', '--ro-bind', tool, '/translate',
-                         '--ro-bind', dev.SDK / 'lib', '/sdk/lib', '--bind', folder, '/work',
+                         '--ro-bind', dev.SDK / 'lib', '/sdk/lib', '--ro-bind', dev.ANDROID_STD, arm64.ANDROID_BODY,
+                         '--bind', folder, '/work',
                          '--chdir', '/work']
     # The translator can report unsupported MIR on stderr even on exit 0.
     mode = 'android-ir' if abi == ARM else 'android-x86_64-ir'
@@ -135,7 +135,7 @@ def llvm_object(tool, abi, graph, folder, imports, obj, optimize, session):
         if dest.exists():
             shutil.rmtree(dest)
         dest.mkdir()
-    args = [graph[-1][0].name, dest.name, *bodies]
+    args = [name, dest.name, *bodies]
     if session:
         session.translate(box + ['/translate', mode + '-watch', *args])
     else:
@@ -185,7 +185,7 @@ def runtime_digest(obj, linker=arm64.LINKER):
     digest = hashlib.sha256()
     dev = arm64.dev
     for path in [obj, Path(__file__), Path(arm64.__file__), linker,
-                 arm64.OUT / 'listings.rt', *sorted((dev.SDK / 'lib').glob('*.rt[ibc]')),
+                 arm64.OUT / 'listings.rt', dev.ANDROID_STD, *sorted((dev.SDK / 'lib').glob('*.rt[ibc]')),
                  *sorted((PORT / 'src').rglob('*.rt'))]:
         digest.update(os.fsencode(path.name) + b'\0')
         digest.update(incremental.digest(path))
@@ -367,7 +367,8 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                     return compiler.remember(snapshot, program)
                 program.replace(obj)
                 return obj
-        paths = [dev.SDK / path.removeprefix('/sdk/') if path.startswith('/sdk/') else folder / path
+        paths = [dev.ANDROID_STD if path == arm64.ANDROID_BODY else
+                 dev.SDK / path.removeprefix('/sdk/') if path.startswith('/sdk/') else folder / path
                  for path in bodies]
         tools = [arm64.LINKER]
         if backend:
@@ -377,7 +378,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
         flags = [abi, mode, graph[-1][0].name, obj.name, *bodies]
 
         def fingerprint(path):
-            if compiler and path.parent == dev.SDK / 'lib':
+            if compiler and (path.parent == dev.SDK / 'lib' or path == dev.ANDROID_STD):
                 return compiler.sdk_digest(path)
             return incremental.digest(path)
 
@@ -387,7 +388,7 @@ def native(work, project, probe, optimize, c_sources=(), *, activity=False, llvm
                     run(*command, *bodies)
                 program = folder / 'program'
                 if backend:
-                    llvm_object(backend, abi, graph, folder, program, obj, not model_only, compiler)
+                    llvm_object(backend, abi, graph[-1][0].name, bodies, folder, program, obj, not model_only, compiler)
                     if model_only:
                         entry_name = 'rattle_startup' if hot else 'rattle_model'
                         run(NDK / 'llvm-objcopy', '--redefine-sym', f'rattle_entry={entry_name}', obj)

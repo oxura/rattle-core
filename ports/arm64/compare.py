@@ -104,7 +104,7 @@ def compile_objects(work, name, llvm, cc):
     yield 'rattle', program.replace(work / 'direct.o')
     cmd[cmd.index('aarch64-obj-opt')] = 'aarch64-llvm-imports'
     apk.run(*cmd, *bodies)
-    yield 'rattle_llvm', apk.llvm_object(llvm, apk.ARM, graph, work, program, work / 'translated.o', True, None)
+    yield 'rattle_llvm', apk.llvm_object(llvm, apk.ARM, 'android_entry', bodies, work, program, work / 'translated.o', True, None)
     rust = work / 'kernel.rs'
     rust.write_text('#![no_std]\n' + code.replace('pub fn rattle_entry', '#[no_mangle] pub extern "C" fn rattle_entry'))
     obj = work / 'rust.o'

@@ -433,7 +433,7 @@ def platform_key(translator):
              *(p for p in (port / 'res').rglob('*') if p.is_file()),
              *port.glob('*.c'), *port.glob('*.h'), *(port / 'src').rglob('*.rt'), *apk.BRIDGE,
              ui / 'BUILD.bazel', *(ui / 'src').rglob('*.rt'), apk.arm64.LINKER,
-             apk.arm64.OUT / 'listings.rt',
+             apk.arm64.OUT / 'listings.rt', apk.arm64.dev.ANDROID_STD,
              *(apk.arm64.dev.SDK / 'lib').glob('*.rt?')]
     if apk.PACKAGED:
         paths.extend([apk.KIT_LD, apk.HOST_STAMP, *apk.host_files()])

@@ -114,13 +114,13 @@ In a portable SDK Release build, optimization spans the app, UI library and mode
 
 ### Tempo: declarative UI
 
-Use the **same checkout** for the compiler, scene host and [Tempo](../examples/tempo/main.rt); the published rc.6 kit predates these APIs. Start from the repository root:
+Use the [Tempo example](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.7/tempo-example-0.2.0-rc.7.zip) with the matching installed SDK, or [build the toolchain](installation.md#build-from-source) and use `../../rattle` instead of `rattle`. From the extracted root or repository root:
 
 ```sh
 cd examples/tempo
-../../rattle check
-../../rattle build apk
-../../rattle run android
+rattle check
+rattle build apk
+rattle run android
 ```
 
 Select Tuesday on the chart and log five minutes. Adjust the day from the menu, inspect the distribution under Mix and edit a note. Under Plan, select a date and tap the time sheet to expand it. Daily minutes, note and planned start are private to this installation. This is a local week with sample data, not a tracker or alarm service.
@@ -143,7 +143,7 @@ ui.component(&View::new(6, title.build()).background(t.accent).radius(24)
 
 ### Native scenes and accessibility
 
-With the [Android SDK](installation.md#install-the-android-sdk) installed, extract the [Lighttable example](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.6/lighttable-example-0.2.0-rc.6.zip) or use a checkout. From the root, with an authorized ARM64 test device connected:
+With the [Android SDK](installation.md#install-the-android-sdk) installed, extract the [Lighttable example](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.7/lighttable-example-0.2.0-rc.7.zip) or use a checkout. From the root, with an authorized ARM64 test device connected:
 
 ```sh
 cd examples/lighttable
@@ -410,6 +410,14 @@ Use the same `Application` for Android and [model tests](installation.md#test-th
 - **Localization.** `Screen::locale()` reads the primary Android language and region, independent of `Screen::rtl()` and the saved data. `ui.locale().text("Color", &[("en-GB", "Colour"), ("ru", "Цвет")])` prefers a language-region match, then language, then the explicit fallback. Only two-letter ASCII language and region codes are supported. `Locale::plural` covers integer cardinals for English, Russian, Ukrainian and Arabic; other languages use English rules. It is not a general formatting or translation service.
 - **Background work.** Keep a `Batch::new()` in the model. Return `batch.http(first, count, lanes)` or `batch.work(first, count, lanes)` to run consecutive nonzero 24-bit IDs on up to four lanes. Each completion must consume its payload. Call `batch.complete(id)` before mutating results; `None` means the ID is not outstanding. Return the continuation to submit the next job in that lane. Once `!batch.running()`, persist the combined result if needed. Return `batch.cancel()` to stop outstanding work. Do not share its lanes with unrelated requests or serialize pending jobs. Only the Android host can distinguish successive generations of the same ID.
 - **Device and media.** `device::Request` pairs an encoder (`write`) with a checked decoder (`read`). A permission grant cannot be mistaken for a photo. Keep private references as `device::Photo`, validate restored names with `Photo::parse`, and delete an old image only after the replacement has committed and no other record references it. Parsing does not check file existence. See [Atlas](../examples/atlas/travel.rt) and the [manifest permissions](#android-system-requests).
+
+### Android standard library
+
+The Android linker uses the pinned Rattle interfaces and layouts with [target-specific `std` bodies](../ports/android/std.patch). The direct emitter, hot reload and optional LLVM translator consume the same inputs. Rebuild with `./ports/arm64/setup.sh` after changing the patch. The compiler host, `rattle test` and proof environment keep the original libraries.
+
+- `vec![42; n]`, `vec![0; n]` and `extend_zeroed` use the program allocator. They do not query the standalone Linux heap for cached blocks. Large allocations can still fail; guard sizes from untrusted input.
+- `assert!`, `assert_eq!`, `expect` and `panic!` abort the process on failure. The compiler's bounded report goes to stderr; Android logging forwards the location, not the panic payload. There is no unwinding, buffered console or user panic hook in the app model.
+- This is not a port of every `std` API. General indirect calls, user-defined writable statics, thread-local storage and standalone Linux system calls are still outside the Android model ABI. Type checking alone cannot establish that an app will link. The Android adaptation and generated machine code have not been formally verified.
 
 ### Rattle UI application model
 

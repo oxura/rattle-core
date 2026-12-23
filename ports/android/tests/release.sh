@@ -126,6 +126,12 @@ rattle build apk --no-cache
 rattle build apk --release
 reject "$signer" verify build/print-arm64-v8a-release-unsigned.apk
 grep -q 'DOES NOT VERIFY' log
+cp "$sdk/build/arm64/android-std.rtb" std.saved
+printf 'invalid' >> "$sdk/build/arm64/android-std.rtb"
+reject rattle doctor
+grep -q 'does not match this SDK' log
+reject rattle build apk
+mv std.saved "$sdk/build/arm64/android-std.rtb"
 printf 'invalid' >> "$sdk/sdk/android/host/app.o"
 reject rattle doctor
 grep -q 'host has changed' log

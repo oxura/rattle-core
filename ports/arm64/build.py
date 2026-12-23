@@ -15,6 +15,8 @@ LINKER = OUT / ('arm64-link.exe' if os.name == 'nt' else 'arm64-link')
 sys.path.insert(0, str(ROOT / 'lsp'))
 import dev
 
+ANDROID_BODY = '/android-std.rtb'
+
 
 def sources(workspace, target, server, *, scalar=False):
     if server:
@@ -41,6 +43,12 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
                  combined=False, prefix=0):
     """Run the frontend and return the linker invocation and its ordered MIR inputs."""
     mounts = [('/src', workspace), ('/sdk/lib', dev.SDK / 'lib'), ('/listings.rt', OUT / 'listings.rt')]
+    # Linux model tests also use the combined compiler, but not Android's libc.
+    android = combined and platform not in ('aarch64-linux', 'arm64-macos')
+    if android:
+        if not dev.ANDROID_STD.is_file():
+            raise ValueError('missing Android std; rebuild with ports/arm64/setup.sh or reinstall the SDK')
+        mounts.append((ANDROID_BODY, dev.ANDROID_STD))
     if source_file is not None:
         mounts.append(('/app' if source_file.is_dir() else '/standalone.rt', source_file))
     frontend, linker = dev.SDK / 'bin/rattle', LINKER
@@ -73,7 +81,7 @@ def prepare_link(workspace, units, platform, folder, *, hosted=False, source_fil
     libs = [dev.CORE]
     if any(dep in dev.SDK_LIBS and dep != dev.CORE for _, _, deps in units for dep in deps):
         libs = list(dev.SDK_LIBS)
-    bodies = [dev.SDK_LIBS[label] + '.rtb' for label in libs]
+    bodies = [ANDROID_BODY if android and label == dev.STD else dev.SDK_LIBS[label] + '.rtb' for label in libs]
     main = units[-1][0]
     names = set(dev.LIBS.split(','))
     for index, (label, path, deps) in enumerate(units):
