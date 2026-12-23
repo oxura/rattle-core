@@ -296,6 +296,11 @@ def main():
     context = commands.add_parser('context', help='obtain a byte-bounded task context as JSON')
     context.add_argument('--max-bytes', type=int)
     context.add_argument('--intent')
+    context.add_argument('--remember', action='store_true', default=None, help='save semantic anchors outside the project')
+    history = commands.add_parser('recall', help='look up saved anchors and flag stale snapshots')
+    history.add_argument('query', nargs='?', default='')
+    history.add_argument('--workspace', type=Path, default=Path.cwd())
+    history.add_argument('--limit', type=int, choices=range(1, 49), default=10)
     search.add_argument('--map', action='store_true', default=None, help='map files, unit dependencies and typed uses')
     inspect.add_argument('--sites', action='store_true', default=None, help='list safe structural edit sites')
     impact = commands.add_parser('impact', help='trace downstream uses and candidate test units')
@@ -328,9 +333,12 @@ def main():
             command.add_argument('--state', required=True, help='current state token from device state')
         if action == 'tap':
             command.add_argument('--node', type=int, required=True, help='clickable node ID in that state')
-    replay = actions.add_parser('replay', help='run a UI regression scenario on fresh, temporary debug packages')
-    replay.add_argument('--serial', required=True, help='authorized disposable test device')
-    replay.add_argument('--params', required=True, help='scenario as JSON, or - for stdin')
+    for action, help_text in [('replay', 'compare checked edits on clean debug installations'),
+                              ('explore', 'discover accessible states by tapping controls on a disposable test device')]:
+        command = actions.add_parser(action, help=help_text)
+        command.add_argument('--serial', required=True, help='authorized disposable test device')
+        command.add_argument('--params', required=action == 'replay', default='{}', help='JSON object or - for stdin')
+        command.add_argument('--remember', action='store_true', help='save semantic anchors and outcomes locally')
     build = commands.add_parser('build', allow_abbrev=False, help='package an APK in build/')
     build.add_argument('format', choices=['apk'])
     build.add_argument('--abi', choices=[apk.ARM] if apk.WINDOWS else apk.TRIPLES, default=apk.ARM)
@@ -362,18 +370,25 @@ def main():
             doctor(args.install_android, args.full)
         elif args.command == 'test':
             test_app()
+        elif args.command == 'recall':
+            import recall
+            raw = subprocess.check_output([*server, 'diagnostics', '--workspace', args.workspace,
+                                           '--params', '{"limit":1}'], timeout=90)
+            result = recall.recall(args.workspace, json.loads(raw)['snapshot'], args.query, args.limit)
+            print(json.dumps(result, ensure_ascii=False, separators=(',', ':')))
         elif args.command == 'device':
             import agent_device
-            manifest = Path('rattle.toml').read_bytes() if args.action == 'replay' else None
+            scenario = args.action in ('explore', 'replay')
+            manifest = Path('rattle.toml').read_bytes() if scenario else None
             config = project(manifest)
             _, package, _, features = config
             if not args.serial.strip():
                 parser.error('provide an explicit device serial')
             if args.action != 'errors' and 'accessibility' not in features:
                 parser.error('device control requires accessibility = true in rattle.toml')
-            if args.action == 'replay':
+            if scenario:
                 import replay as scenarios
-                params = scenarios.request(args.params)
+                params = scenarios.request(args.params, exploring=args.action == 'explore')
                 # Reserve stdout for one JSON response. A Python stream redirect
                 # alone misses inherited output from keytool and native builds.
                 out = sys.stdout.fileno()
@@ -386,6 +401,9 @@ def main():
                     sys.stdout.flush()
                     os.dup2(reply, out)
                     os.close(reply)
+                if args.remember:
+                    import recall
+                    recall.remember(Path.cwd(), args.action, response)
             else:
                 response = agent_device.run(adb_command(args.serial), package + '.debug', args, server)
             print(json.dumps(response, ensure_ascii=False, separators=(',', ':')))
@@ -398,8 +416,16 @@ def main():
             if args.command in operations:
                 sys.exit(subprocess.call([*server, args.command, '--workspace', args.workspace, '--params', args.params]))
             if args.command != 'check':
-                params = {k: v for k, v in vars(args).items() if v is not None and k not in ('command', 'workspace')}
-                sys.exit(subprocess.call([*server, args.command, '--workspace', args.workspace, '--params', json.dumps(params)]))
+                params = {k: v for k, v in vars(args).items() if v is not None and k not in ('command', 'workspace', 'remember')}
+                command = [*server, args.command, '--workspace', args.workspace, '--params', json.dumps(params)]
+                if not getattr(args, 'remember', False):
+                    sys.exit(subprocess.call(command))
+                import recall
+                response = subprocess.run(command, stdout=subprocess.PIPE)
+                if response.returncode == 0:
+                    recall.remember(args.workspace, args.command, json.loads(response.stdout))
+                sys.stdout.buffer.write(response.stdout)
+                sys.exit(response.returncode)
             project()
             report = subprocess.run([*server, 'diagnostics', '--workspace', Path.cwd()], stdout=subprocess.PIPE)
             sys.stdout.buffer.write(report.stdout)

@@ -2,6 +2,8 @@
 
 ## Unreleased — Android SDK 0.2.0-rc.7
 
+- [Explore Android states and compare fixes](docs/agents.md#explore-and-compare). Generate guarded replay requests, trace static call paths, compare screen regions and process metrics, and optionally retain local semantic anchors.
+
 - [Replay an Android regression](docs/agents.md#replay-a-regression) against an isolated baseline and a checked structural edit. Both use fresh installations, without updating the working project or its installed app.
 
 - [Explore a project by task, UI label or runtime location](docs/agents.md#task-discovery). Inspect candidate tests and plan structural edits from the CLI. Observe a foreground Android debug app and send state-checked input with `rattle device`.

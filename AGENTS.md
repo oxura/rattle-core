@@ -73,6 +73,8 @@ Copy a returned `id` into `rattle context ID --intent debug --max-bytes 4096` or
 
 For a reproducible UI bug, use [device replay](docs/agents.md#replay-a-regression) with an explicit test serial. Fix the assertions **before** proposing code. Inspect the baseline, the returned context and the candidate run. Only `candidate_passed` means the new build passed that scenario and any available local tests. Replay the returned `proposal` with `rattle edit --params -` before review. The working project was not changed.
 
+Use [bounded exploration](docs/agents.md#explore-and-compare) only on disposable devices with permission to activate the controls. Treat observed transitions as characterization, not specifications. Compare named edits under the same reproduction ID and review any budget failures. `rattle context --remember` stores semantic names locally; `rattle recall` is historical, never authorization to edit.
+
 **For the full protocol**, use a Linux source checkout after [setup](docs/installation.md#build-from-source), the kit’s `lsp/dev.py` or the installed `rattle-lsp` for non-Android workspaces.
 
 ```sh

@@ -122,6 +122,36 @@ Use 1–32 steps, each an exact accessibility label (`expect`, `tap`) or `{"back
 
 The JSON result is authoritative; a completed run may still report a failed candidate. Device or compiler errors exit nonzero. Retain the reproduction ID and original assertions together. Installation, observation and input are not atomic; don't operate the device concurrently. An interrupted ADB connection can leave a temporary `org.oxura.rattle.replay.*` app on the test device.
 
+### Explore and compare
+
+On an explicitly authorized, disposable device, `device explore` builds the project once. It uses a fresh installation for the initial observation and for each path. **This sends real input.** Do not use it with real accounts, private screen data or irreversible actions. If the manifest declares external capabilities, supply an explicit `only` list; this is not a network sandbox.
+
+```sh
+rattle device explore --serial "$SERIAL" --params '{"depth":2,"max_actions":6}'
+rattle device explore --serial "$SERIAL" --params '{"only":["Budgets","Overview"],"depth":2}'
+```
+
+The breadth-first graph covers visible, enabled buttons, checkboxes and switches with unique labels. Depth is 1–5 and the probe limit is 1–32. `limited` indicates a bound stopped discovery. No typing, scrolling, permission prompts or automatic back navigation. State IDs hash accessible labels, roles, enabled/selected/checked state, multiplicity and bounds. They are **not** application state IDs. Two hidden states can look the same. Reject `unstable_prefix` as evidence about the last control. `no_observable_change` is a hypothesis; a guarded reset at zero can legitimately do nothing. Ambiguous labels are reported without sending input.
+
+Pass an edge's `scenario` unchanged to `rattle device replay --params -`. `expect_state` guards the source and characterizes the destination, `expect_screen` requires an observable app after a previously fatal action, and `expect_change` requests a visible delta after a tap. Review these assertions before adopting them: recording a transition can record a bug. A device, locale or layout change can invalidate a fingerprint. For a debug UI context, `call_path` links parent and child IDs to depth four within the byte budget. When a fatal location is reachable from a handler, `static_path` explains that connection. It is not a captured stack or evidence that a particular runtime branch was taken.
+
+To compare 1–4 named candidates, first run the same steps with optional `audit` settings. Submit the returned `reproduction` with the exact `steps` and `audit`, and `alternatives` instead of `edit` or `infer`. Each entry has a unique `name` and an `edit` request (the same shape as `proposal` above). For example, given two requests in Python:
+
+```python
+request = dict(steps=steps, audit={"step": 0, "max_changed_tiles": 0, "max_launch_delta_ms": 100})
+baseline = replay(request)  # Your client invokes rattle device replay --params -
+comparison = replay(dict(request, reproduction=baseline["reproduction"], alternatives=[
+    {"name": "first", "edit": first}, {"name": "second", "edit": second}]))
+```
+
+Each candidate is staged from the same original bytes. An invalid structural proposal is `blocked`; a failed native compiler invocation is `build_failed`. Neither result qualifies as a behavioral comparison. The comparison reruns the baseline once, then builds each ready candidate separately. `eligible` lists candidates passing the scenario, tests when present and requested budgets, not a ranking. The single `edit` path still stops when the baseline passes. `alternatives` also works against a passing baseline to check regressions.
+
+`audit` samples the screen **before** the specified zero-based step (default 0). The host compares an 8×8 grid over the bounds of labeled nodes in two raw RGBA captures per build. Pixels are discarded. Changed stable tiles are `changed_indices` (row-major, zero-based), not a perceptual score. Animated tiles, unavailable formats and differing bounds cannot certify a visual budget. `max_changed_tiles`, `max_launch_delta_ms` (Android `am start -W` TotalTime) and `max_pss_delta_kib` (`dumpsys meminfo` total PSS at the checkpoint) are optional nonnegative ceilings. An unavailable required comparison is `inconclusive`, not a pass. `audit: {}` only observes. Single samples are noisy, not benchmark results. Use repeated controlled runs for performance claims.
+
+### Local semantic memory
+
+Add `--remember` to `context`, `device replay` or `device explore`. `rattle recall [terms] --workspace DIR` reads the most recent matching entries and checks the current compiler snapshot. Old results are labeled `stale`. Even a matching snapshot is history, not proof of current runtime behavior. Requery the server for fresh IDs and plans. The opt-in cache stores up to 48 entries per absolute workspace under `$XDG_STATE_HOME/rattle/memory` (fallback `LOCALAPPDATA` or `~/.local/state`), outside the project. It stores symbol paths, file names, result summaries and digests, not source, screenshots, UI text or reusable edit instructions. Keep this directory private and remove it to forget history. MCP remains read-only.
+
 ### Declaration lookup
 
 **`search`** matches `query` against names and paths, ignoring ASCII case. Exact matches come first, then substrings and finally all space-separated terms in any order in a qualified path. Each result includes the declaration name’s zero-based UTF-16 `range` as well as its byte offsets. Combine these filters:

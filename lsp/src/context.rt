@@ -45,6 +45,38 @@ impl View<'_> {
             self.id(i), quote(e.path.as_str()), quote(doc.slice(span))).as_str());
     }
 
+    // A shortest static call tree rooted at the selected match arm. Direct
+    // callees already have declarations in the slice. Keep parent IDs for
+    // downstream hops so the client never joins on a display name.
+    fn downstream(&self, slice: &mut Slice, catalog: &Catalog, root: usize, arm: crate::model::Span) {
+        let mut queue = vec![(root, 0usize)];
+        let mut visited = HashSet::new();
+        visited.insert(root);
+        let mut next = 0;
+        while next < queue.len() {
+            let (from, depth) = queue[next];
+            next += 1;
+            let source = &catalog.entities[from];
+            for edge in &catalog.outgoing(self.project, from).edges {
+                if edge.role != "calls" || edge.evidence(source) != "compiler" { continue; }
+                let (Some(to), Some(site)) = (edge.to, edge.at) else { continue };
+                if from == root && (site.start < arm.start || site.end > arm.end) { continue; }
+                let dest = &catalog.entities[to];
+                if dest.evidence != "compiler" || !visited.insert(to) { continue; }
+                if depth == 0 {
+                    if !slice.seen.contains(&to) || slice.omitted != 0 { continue; }
+                } else {
+                    if depth == 4 || queue.len() >= 48 { slice.omitted += 1; return; }
+                    let doc = &self.project.docs[source.file];
+                    if !slice.add(format!("{{\"via\":\"call_path\",\"evidence\":\"compiler\",\"from\":\"{}\",\"id\":\"{}\",\"path\":{},\"caller_file\":{},\"line\":{}}}",
+                        self.id(from), self.id(to), quote(dest.path.as_str()), quote(relative(doc.path.as_str())),
+                        doc.lines.position(doc.text(), site.start).0 + 1).as_str()) { return; }
+                }
+                queue.push((to, depth + 1));
+            }
+        }
+    }
+
     fn local_errors(&self, slice: &mut Slice, e: &Entity) {
         for issue in &self.project.units[e.unit].issues {
             let extent = e.symbol.extent;
@@ -138,6 +170,9 @@ impl View<'_> {
             if extent.end - detail.end <= end - slice.text.len() {
                 slice.add(format!("{{\"body\":{}}}", quote(doc.slice(crate::model::Span { start: detail.end, end: extent.end }))).as_str());
             } else { slice.omitted += 1; }
+        }
+        if request.ui.is_some() && request.intent == "debug" && let Some(arm) = focus.and_then(|h| h.fragment) {
+            self.downstream(&mut slice, catalog, root, arm);
         }
         if focused { return Ok(slice.finish()); }
         let mut external = HashSet::new();
