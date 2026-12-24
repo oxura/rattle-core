@@ -1,5 +1,12 @@
 # Changelog
 
+## Android SDK 0.2.0-rc.8
+
+- The native Android host processes pending resize, inset and redraw events before its first submission. Static Level and Catalog starts each presented one buffer instead of two in the [emulator trials](ports/android/bench/#native-startup-and-input). Time to first presentation did not improve in that run.
+- Reuse up to 256 KiB of single-line alpha pixels per renderer, release them on low memory and keep transformed layouts separate. GLES checks shader compilation at program link and frees a failed program.
+- A slider now consumes a motion sample once. The final position on release is still applied if no move delivered it. Replacing the active page or removing the control cancels the old capture.
+- The ARM64 compiler can process in-place maps in 64-byte groups and avoid an unnecessary scalar tail when no loop temporary escapes. `TextList` indexes a shared prefix once and bounds capacity growth for sparse 16-bit row IDs.
+
 ## rattle-lsp 0.2.0
 
 - [Search by task, source text, UI label or location](docs/agents.md#task-discovery). Use a project map to choose a target, then follow compiler-resolved calls within a byte budget. A ranked match is not evidence that a path executed.

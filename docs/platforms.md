@@ -114,7 +114,7 @@ In a portable SDK Release build, optimization spans the app, UI library and mode
 
 ### Tempo: declarative UI
 
-Use the [Tempo example](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.7/tempo-example-0.2.0-rc.7.zip) with the matching installed SDK, or [build the toolchain](installation.md#build-from-source) and use `../../rattle` instead of `rattle`. From the extracted root or repository root:
+Use the [Tempo example](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.8/tempo-example-0.2.0-rc.8.zip) with the matching installed SDK, or [build the toolchain](installation.md#build-from-source) and use `../../rattle` instead of `rattle`. From the extracted root or repository root:
 
 ```sh
 cd examples/tempo
@@ -143,7 +143,7 @@ ui.component(&View::new(6, title.build()).background(t.accent).radius(24)
 
 ### Native scenes and accessibility
 
-With the [Android SDK](installation.md#install-the-android-sdk) installed, extract the [Lighttable example](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.7/lighttable-example-0.2.0-rc.7.zip) or use a checkout. From the root, with an authorized ARM64 test device connected:
+With the [Android SDK](installation.md#install-the-android-sdk) installed, extract the [Lighttable example](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.8/lighttable-example-0.2.0-rc.8.zip) or use a checkout. From the root, with an authorized ARM64 test device connected:
 
 ```sh
 cd examples/lighttable
@@ -175,6 +175,8 @@ The [native host](../ports/android/src/native.rt) uses Android's `NativeActivity
 The APK contains one native library and no application Java classes. This does **not** remove the Android framework or ART. The [renderer](../ports/android/src/display.rt) assembles short ASCII numbers, percentages and numbered labels from cached glyphs and prefix runs. By default a [JNI adapter](../ports/android/masks.c) obtains glyph coverage, fractional advances and vector drawables from Android. Shaders ship as assets.
 
 The default GLES renderer starts loading the driver while Android prepares the window. On a surface change it releases the window and its buffers but can keep an idle EGL context, shaders and atlas for the next surface. This trades some background memory for faster resume. A low-memory callback while detached, a lost context or a changed atlas width discards the cache.
+
+When a surface opens, the native looper handles queued Android window and inset changes before submitting the first frame. It does not wait for the next vsync. A slider consumes each new position once, including a final position delivered only at release. A removed slider or replaced page drops the capture.
 
 The native host schedules one-shot Choreographer callbacks. On Android 13 and newer it samples motion at the preferred presentation time; older devices use the frame timestamp. A photo still decoding does not request continuous frames. The worker wakes the looper on completion. Single-line text can reuse a measured mask when it fits another width. Ellipsized and wrapped layouts keep their width constraint, and density or font-scale changes invalidate the masks. See [idle measurements](../ports/android/bench/README.md#idle-and-active-rendering).
 
@@ -452,7 +454,7 @@ Use `Reply::RENDER` for structural changes. For presses, toggles, sliders and na
 
 Scenes require **OpenGL ES 3.0**. A dedicated render thread runs the [Rattle EGL driver](../ports/android/src/egl.rt) for the lifetime of each `SurfaceView` surface. Native `AChoreographer` callbacks pace animations; input can wake the renderer directly. The [Android host](../ports/android/src/SceneGpu.java) shapes text, loads shaders and records visible primitives and transitions. [Rattle](../ports/android/src/geometry.rt) transforms rows, aligns masks and packs 40-byte instances in place. The [renderer](../ports/android/src/gpu.rt) consumes a bounded command stream for render targets, clipping, textures, blending, blur and instanced draws. A warm frame that fits in the buffer needs one submission including swap. Atlas recycling or a full buffer requires additional submissions. Text is tinted, including emoji. The ordinary widget path creates no scene GL context.
 
-The APK includes both the model (`librattle.so`) and the renderer (`libscene.so`). Widget-only apps do not load the renderer. Scene-only apps start loading it while the activity mounts; mixed apps wait for the first scene. A page transition uses two quarter-resolution RGBA8 textures. The renderer deletes them when the transition ends or is cancelled. Actual memory reclamation is driver-dependent.
+The APK includes both the model (`librattle.so`) and the renderer (`libscene.so`). Widget-only apps do not load the renderer. The GL thread loads it when the first scene surface is created. A page transition uses two quarter-resolution RGBA8 textures. The renderer deletes them when the transition ends or is cancelled. Actual memory reclamation is driver-dependent.
 
 For a large read-only list, end a full page with `ui.text_list(count, height_dp)` and implement `Application::list_row(index)` for the current ordering. Don't combine it with a navigation bar, overlay or `PATCH`. Only visible rows and a small prefetch window are materialized. Up to 64 length-prefixed UTF-8 labels per request must fit in 64 KiB. The full height in pixels must fit Android's signed scroll coordinates. Home, End and Page Up/Down work without traversing intervening rows.
 
@@ -586,7 +588,7 @@ python3 "$bench/measure.py" "$ANDROID_SERIAL" --catalog --runs 3
 python3 "$bench/journey.py" "$ANDROID_SERIAL" --runs 3
 ```
 
-The runner rotates launch order, force-stops only these apps, checks slider and Reset results, and prints JSON samples and medians. `activity_ms` is `am start -W` TotalTime. `first_surface_ms` estimates time from a shell uptime sample to the first presented app buffer (10 ms clock granularity, includes launch overhead). PSS is a point-in-time sample after UI discovery. `move_present_ms` and `reset_present_ms` measure from a synthetic MOVE or Reset tap to the next SurfaceFlinger presentation of the app layer. This may be press feedback, not the first changed content pixel or physical touch-to-photon latency.
+The runner rotates launch order, force-stops only these apps, checks slider and Reset results, and prints JSON samples and medians. `activity_ms` is `am start -W` TotalTime. `first_surface_ms` estimates time from a shell uptime sample to the first presented app buffer (10 ms clock granularity, includes launch overhead). `initial_buffers` counts observed presentations through UI discovery, before any interaction. `release_buffers` counts presentations from slider release to the Reset tap, including intentional feedback animations. PSS is a point-in-time sample after UI discovery. `move_present_ms` and `reset_present_ms` measure from a synthetic MOVE or Reset tap to the next SurfaceFlinger presentation of the app layer. This may be press feedback, not the first changed content pixel or physical touch-to-photon latency.
 
 The `rattle_abis` field reports the installed ABI selected by Android. The runner rejects mixed Rattle architectures. An x86-64 emulator can advertise an ARM bridge even when running a native x86-64 APK. Use `--abi x86_64 --llvm "$translator"` for **all** Rattle apps in that comparison. This avoids instruction translation, not virtualization or host GPU forwarding. Repeat on hardware before drawing conclusions about device performance.
 

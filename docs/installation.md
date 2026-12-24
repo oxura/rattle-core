@@ -2,7 +2,7 @@
 
 ## Install the Android SDK
 
-Use the [Android SDK prerelease](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.7) for apps. It includes `rattle`, its matching language server and four editable templates. **Do not run the installer template in the source tree.** Only the release installer contains the expected archive hashes.
+Use the [Android SDK prerelease](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.8) for apps. It includes `rattle`, its matching language server and four editable templates. **Do not run the installer template in the source tree.** Only the release installer contains the expected archive hashes.
 
 Choose Linux x86-64 or Windows x64 with AVX2 and 64-bit Python 3.11+. Linux requires bubblewrap with working user namespaces. The Windows compiler is not sandboxed. Use a private directory and trusted projects. For APKs, set `JAVA_HOME` to Java 17 or newer with `keytool`, and `ANDROID_HOME` to your [Android SDK with command-line tools](https://developer.android.com/tools/sdkmanager).
 
@@ -193,7 +193,7 @@ rattle doctor
 
 The installer checks the archive against its embedded digest, type-checks a starter without Android tools, then selects the kit via `~/.local/lib/rattle/current`. Set `RATTLE_PREFIX` to an absolute prefix to install elsewhere. A repeat install preserves the same kit's key and caches. New versions use a separate directory and debug identity. Android will not update an APK signed with a different key; back up app data before uninstalling. To remove the kit, remove the managed `bin/rattle` link and its `lib/rattle` directory only after preserving any needed keys. The installer never modifies shell profiles, `rattle-lsp` or an unrelated command.
 
-The installer needs Python 3.11+ and, on Linux, bubblewrap with user namespaces enabled. It uses the adjacent archive first. Without `--offline` or an explicit archive path it can also fetch the pinned archive from the `android-v<version>` GitHub release. The [rc.7 release](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.7) includes both archives and a single installer.
+The installer needs Python 3.11+ and, on Linux, bubblewrap with user namespaces enabled. It uses the adjacent archive first. Without `--offline` or an explicit archive path it can also fetch the pinned archive from the `android-v<version>` GitHub release. The [rc.8 release](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.8) includes both archives and a single installer.
 
 For one-step setup, run `python3 -ISB install-android.py --setup` on Linux or `py -3 -ISB install-android.py --setup` on Windows. This also runs `doctor --install-android` before switching the active version. Install Java and the Android command-line tools first. `--offline` skips setup entirely. Neither option edits your shell profile.
 
@@ -201,10 +201,10 @@ The kit includes the Rattle frontend and ARM64 cross-linker, UI sources and chec
 
 ### Windows x64 Android kit
 
-Use 64-bit Python 3.11+ on x64 Windows with AVX2. No WSL, administrator privileges or source checkout are required. Obtain `install-android.py`, `rattle-android-sdk-0.2.0-rc.7-windows-x86_64.zip` and authenticated `SHA256SUMS`. Compare both hashes before executing the installer. In PowerShell:
+Use 64-bit Python 3.11+ on x64 Windows with AVX2. No WSL, administrator privileges or source checkout are required. Obtain `install-android.py`, `rattle-android-sdk-0.2.0-rc.8-windows-x86_64.zip` and authenticated `SHA256SUMS`. Compare both hashes before executing the installer. In PowerShell:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 install-android.py, rattle-android-sdk-0.2.0-rc.7-windows-x86_64.zip
+Get-FileHash -Algorithm SHA256 install-android.py, rattle-android-sdk-0.2.0-rc.8-windows-x86_64.zip
 py -3 -ISB install-android.py --offline
 $env:Path = "$env:LOCALAPPDATA\Rattle\bin;$env:Path"
 rattle new trail --template pulse

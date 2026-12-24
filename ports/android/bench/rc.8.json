@@ -1,0 +1,239 @@
+{
+  "source": "a77c6ccc9bebe1a39447aea08066c65d46d89ca6",
+  "before_runtime": "6d92ad7a052b6b9819b6461c4b06fc715efee779",
+  "sdk": "0.2.0-rc.8",
+  "host": {
+    "cpu": "Intel Core i7-11700",
+    "os": "Fedora Linux x86-64",
+    "gpu": "AMD Radeon RX 6600",
+    "emulator": "Android Emulator 37.3.10, KVM, 2 vCPUs, 2 GiB, host GLES, 120 Hz",
+    "android_abi": "x86_64, LLVM translator",
+    "jdk": "Corretto 17.0.21.1",
+    "gradle": "8.11",
+    "display": "750x1500, 320 dpi, light mode, default text scale"
+  },
+  "arm64": {
+    "trace": "QEMU 10.2.2 cortex-a53, guest instructions for a 1024-byte call, NDK 28.2.13676358, Rust 1.98.0",
+    "rc7_direct_instructions": {
+      "sum": 412,
+      "slice": 413,
+      "offset": 410,
+      "count_above": 592
+    },
+    "kernels": [
+      {
+        "kernel": "sum",
+        "rattle": {
+          "text_bytes": 268,
+          "instructions_1024": 271
+        },
+        "rattle_llvm": {
+          "text_bytes": 512,
+          "instructions_1024": 953
+        },
+        "rust": {
+          "text_bytes": 516,
+          "instructions_1024": 955
+        },
+        "clang": {
+          "text_bytes": 516,
+          "instructions_1024": 954
+        }
+      },
+      {
+        "kernel": "slice",
+        "rattle": {
+          "text_bytes": 268,
+          "instructions_1024": 272
+        },
+        "rattle_llvm": {
+          "text_bytes": 524,
+          "instructions_1024": 960
+        },
+        "rust": {
+          "text_bytes": 520,
+          "instructions_1024": 955
+        },
+        "clang": {
+          "text_bytes": 516,
+          "instructions_1024": 954
+        }
+      },
+      {
+        "kernel": "offset",
+        "rattle": {
+          "text_bytes": 300,
+          "instructions_1024": 207
+        },
+        "rattle_llvm": {
+          "text_bytes": 180,
+          "instructions_1024": 237
+        },
+        "rust": {
+          "text_bytes": 200,
+          "instructions_1024": 243
+        },
+        "clang": {
+          "text_bytes": 200,
+          "instructions_1024": 242
+        }
+      },
+      {
+        "kernel": "count_above",
+        "rattle": {
+          "text_bytes": 324,
+          "instructions_1024": 403
+        },
+        "rattle_llvm": {
+          "text_bytes": 692,
+          "instructions_1024": 2164
+        },
+        "rust": {
+          "text_bytes": 696,
+          "instructions_1024": 2166
+        },
+        "clang": {
+          "text_bytes": 696,
+          "instructions_1024": 2165
+        }
+      }
+    ],
+    "rc7_archive_sha256": "754d5e4862c2d5b0a9013986c0984d16fb3cbf239fc4d4065d2add9df62e6eec",
+    "tail_probe": {
+      "lengths": [0, 1, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 127, 128, 129, 255, 256, 257, 512, 1023, 1024, 1025],
+      "sum": {
+        "before": [34, 44, 142, 149, 57, 155, 162, 63, 168, 165, 172, 71, 181, 188, 87, 213, 220, 119, 284, 405, 412, 311],
+        "after": [34, 43, 141, 51, 58, 156, 54, 61, 58, 163, 61, 68, 177, 75, 82, 205, 103, 110, 159, 373, 271, 278]
+      },
+      "offset": {
+        "before": [34, 46, 172, 181, 56, 182, 191, 62, 197, 191, 200, 69, 205, 214, 83, 233, 242, 111, 298, 401, 410, 279],
+        "after": [34, 45, 171, 50, 59, 185, 51, 60, 54, 189, 57, 66, 199, 67, 76, 219, 87, 96, 127, 339, 207, 216]
+      }
+    }
+  },
+  "mask_probe": {
+    "workload": "NativeActivity Catalog, opening screen, separate allocation counters, no timing",
+    "before": {
+      "requests": 17,
+      "alpha_bitmaps": 17
+    },
+    "after": {
+      "requests": 17,
+      "alpha_bitmaps": 1
+    }
+  },
+  "startup": {
+    "protocol": "process-cold on a warm AVD; 3 measured launches per install after one discarded launch; ABBA BAAB per app",
+    "units": {
+      "activity": "ms",
+      "present": "ms",
+      "pss": "KiB",
+      "buffers": "count before input"
+    },
+    "samples": [
+      {"host": "before", "app": "level", "activity": 44, "present": 106.5, "buffers": 2, "pss": 18792},
+      {"host": "before", "app": "level", "activity": 50, "present": 114.0, "buffers": 2, "pss": 18864},
+      {"host": "before", "app": "level", "activity": 52, "present": 104.1, "buffers": 2, "pss": 18816},
+      {"host": "after", "app": "level", "activity": 53, "present": 106.7, "buffers": 1, "pss": 18761},
+      {"host": "after", "app": "level", "activity": 39, "present": 108.2, "buffers": 1, "pss": 18843},
+      {"host": "after", "app": "level", "activity": 80, "present": 124.1, "buffers": 1, "pss": 18781},
+      {"host": "after", "app": "level", "activity": 57, "present": 137.8, "buffers": 1, "pss": 18808},
+      {"host": "after", "app": "level", "activity": 40, "present": 99.4, "buffers": 1, "pss": 18849},
+      {"host": "after", "app": "level", "activity": 66, "present": 133.1, "buffers": 1, "pss": 18795},
+      {"host": "before", "app": "level", "activity": 57, "present": 120.9, "buffers": 2, "pss": 18854},
+      {"host": "before", "app": "level", "activity": 46, "present": 110.5, "buffers": 2, "pss": 18776},
+      {"host": "before", "app": "level", "activity": 46, "present": 109.2, "buffers": 2, "pss": 18860},
+      {"host": "after", "app": "level", "activity": 47, "present": 108.7, "buffers": 1, "pss": 18784},
+      {"host": "after", "app": "level", "activity": 55, "present": 119.4, "buffers": 1, "pss": 18818},
+      {"host": "after", "app": "level", "activity": 43, "present": 121.4, "buffers": 1, "pss": 18740},
+      {"host": "before", "app": "level", "activity": 40, "present": 99.8, "buffers": 2, "pss": 18897},
+      {"host": "before", "app": "level", "activity": 46, "present": 109.9, "buffers": 2, "pss": 18837},
+      {"host": "before", "app": "level", "activity": 66, "present": 103.5, "buffers": 2, "pss": 18959},
+      {"host": "before", "app": "level", "activity": 51, "present": 107.1, "buffers": 2, "pss": 18956},
+      {"host": "before", "app": "level", "activity": 46, "present": 105.5, "buffers": 2, "pss": 18957},
+      {"host": "before", "app": "level", "activity": 55, "present": 121.9, "buffers": 2, "pss": 18916},
+      {"host": "after", "app": "level", "activity": 53, "present": 112.6, "buffers": 1, "pss": 18924},
+      {"host": "after", "app": "level", "activity": 47, "present": 109.5, "buffers": 1, "pss": 18953},
+      {"host": "after", "app": "level", "activity": 53, "present": 115.9, "buffers": 1, "pss": 18881},
+      {"host": "before", "app": "catalog", "activity": 47, "present": 106.0, "buffers": 2, "pss": 20038},
+      {"host": "before", "app": "catalog", "activity": 49, "present": 117.9, "buffers": 2, "pss": 19950},
+      {"host": "before", "app": "catalog", "activity": 57, "present": 119.2, "buffers": 2, "pss": 20023},
+      {"host": "after", "app": "catalog", "activity": 48, "present": 130.7, "buffers": 1, "pss": 19886},
+      {"host": "after", "app": "catalog", "activity": 36, "present": 92.3, "buffers": 1, "pss": 19744},
+      {"host": "after", "app": "catalog", "activity": 67, "present": 146.2, "buffers": 1, "pss": 19885},
+      {"host": "after", "app": "catalog", "activity": 46, "present": 112.2, "buffers": 1, "pss": 19901},
+      {"host": "after", "app": "catalog", "activity": 49, "present": 120.9, "buffers": 1, "pss": 19896},
+      {"host": "after", "app": "catalog", "activity": 49, "present": 122.4, "buffers": 1, "pss": 19794},
+      {"host": "before", "app": "catalog", "activity": 65, "present": 118.8, "buffers": 2, "pss": 19930},
+      {"host": "before", "app": "catalog", "activity": 43, "present": 104.2, "buffers": 2, "pss": 20014},
+      {"host": "before", "app": "catalog", "activity": 56, "present": 130.4, "buffers": 2, "pss": 20055},
+      {"host": "after", "app": "catalog", "activity": 47, "present": 113.5, "buffers": 1, "pss": 19930},
+      {"host": "after", "app": "catalog", "activity": 50, "present": 138.0, "buffers": 1, "pss": 19795},
+      {"host": "after", "app": "catalog", "activity": 43, "present": 127.0, "buffers": 1, "pss": 19807},
+      {"host": "before", "app": "catalog", "activity": 55, "present": 115.8, "buffers": 2, "pss": 19971},
+      {"host": "before", "app": "catalog", "activity": 52, "present": 114.1, "buffers": 2, "pss": 20106},
+      {"host": "before", "app": "catalog", "activity": 47, "present": 104.0, "buffers": 2, "pss": 19954},
+      {"host": "before", "app": "catalog", "activity": 46, "present": 116.1, "buffers": 2, "pss": 20104},
+      {"host": "before", "app": "catalog", "activity": 56, "present": 125.7, "buffers": 2, "pss": 20065},
+      {"host": "before", "app": "catalog", "activity": 74, "present": 127.4, "buffers": 2, "pss": 19980},
+      {"host": "after", "app": "catalog", "activity": 69, "present": 149.1, "buffers": 1, "pss": 19936},
+      {"host": "after", "app": "catalog", "activity": 54, "present": 127.0, "buffers": 1, "pss": 19942},
+      {"host": "after", "app": "catalog", "activity": 53, "present": 131.8, "buffers": 1, "pss": 19940}
+    ]
+  },
+  "level": {
+    "runs_per_app": 5,
+    "samples": [
+      {"run": 1, "activity": "org.oxura.rattle.level/org.oxura.rattle.RattleActivity", "period_ns": 8333333, "activity_ms": 127, "first_surface_ms": 137, "pss_kib": 19654, "initial_buffers": 1, "release_buffers": 0, "move_present_ms": 6.88, "reset_present_ms": 16.81},
+      {"run": 1, "activity": "org.oxura.bench.javaviews/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 117, "first_surface_ms": 132, "pss_kib": 21538, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 6.8, "reset_present_ms": 31.79},
+      {"run": 1, "activity": "org.oxura.bench.views/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 112, "first_surface_ms": 123, "pss_kib": 20626, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 7.12, "reset_present_ms": 27.42},
+      {"run": 1, "activity": "org.oxura.bench.compose/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 117, "first_surface_ms": 133, "pss_kib": 23399, "initial_buffers": 2, "release_buffers": 19, "move_present_ms": 23.55, "reset_present_ms": 32.96},
+      {"run": 1, "activity": "org.oxura.rattle.scene.level/android.app.NativeActivity", "period_ns": 8333333, "activity_ms": 56, "first_surface_ms": 117, "pss_kib": 17911, "initial_buffers": 1, "release_buffers": 0, "move_present_ms": 7.62, "reset_present_ms": 13.69},
+      {"run": 2, "activity": "org.oxura.bench.javaviews/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 126, "first_surface_ms": 146, "pss_kib": 20299, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 7.14, "reset_present_ms": 33.81},
+      {"run": 2, "activity": "org.oxura.bench.views/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 104, "first_surface_ms": 128, "pss_kib": 20183, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 6.99, "reset_present_ms": 34.68},
+      {"run": 2, "activity": "org.oxura.bench.compose/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 109, "first_surface_ms": 127, "pss_kib": 23379, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 23.1, "reset_present_ms": 27.64},
+      {"run": 2, "activity": "org.oxura.rattle.scene.level/android.app.NativeActivity", "period_ns": 8333333, "activity_ms": 74, "first_surface_ms": 121, "pss_kib": 17805, "initial_buffers": 1, "release_buffers": 0, "move_present_ms": 7.31, "reset_present_ms": 16.22},
+      {"run": 2, "activity": "org.oxura.rattle.level/org.oxura.rattle.RattleActivity", "period_ns": 8333333, "activity_ms": 101, "first_surface_ms": 119, "pss_kib": 18498, "initial_buffers": 1, "release_buffers": 0, "move_present_ms": 6.78, "reset_present_ms": 17.3},
+      {"run": 3, "activity": "org.oxura.bench.views/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 94, "first_surface_ms": 104, "pss_kib": 20200, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 7.27, "reset_present_ms": 29.68},
+      {"run": 3, "activity": "org.oxura.bench.compose/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 115, "first_surface_ms": 124, "pss_kib": 23308, "initial_buffers": 2, "release_buffers": 19, "move_present_ms": 23.86, "reset_present_ms": 33.94},
+      {"run": 3, "activity": "org.oxura.rattle.scene.level/android.app.NativeActivity", "period_ns": 8333333, "activity_ms": 52, "first_surface_ms": 110, "pss_kib": 17816, "initial_buffers": 1, "release_buffers": 0, "move_present_ms": 7.44, "reset_present_ms": 14.4},
+      {"run": 3, "activity": "org.oxura.rattle.level/org.oxura.rattle.RattleActivity", "period_ns": 8333333, "activity_ms": 101, "first_surface_ms": 108, "pss_kib": 18605, "initial_buffers": 1, "release_buffers": 0, "move_present_ms": 7.19, "reset_present_ms": 15.74},
+      {"run": 3, "activity": "org.oxura.bench.javaviews/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 99, "first_surface_ms": 119, "pss_kib": 20218, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 7.14, "reset_present_ms": 29.14},
+      {"run": 4, "activity": "org.oxura.bench.compose/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 108, "first_surface_ms": 131, "pss_kib": 23282, "initial_buffers": 2, "release_buffers": 19, "move_present_ms": 23.31, "reset_present_ms": 32.91},
+      {"run": 4, "activity": "org.oxura.rattle.scene.level/android.app.NativeActivity", "period_ns": 8333333, "activity_ms": 52, "first_surface_ms": 133, "pss_kib": 17879, "initial_buffers": 1, "release_buffers": 0, "move_present_ms": 7.38, "reset_present_ms": 16.79},
+      {"run": 4, "activity": "org.oxura.rattle.level/org.oxura.rattle.RattleActivity", "period_ns": 8333333, "activity_ms": 110, "first_surface_ms": 124, "pss_kib": 18634, "initial_buffers": 1, "release_buffers": 0, "move_present_ms": 10.17, "reset_present_ms": 18.39},
+      {"run": 4, "activity": "org.oxura.bench.javaviews/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 106, "first_surface_ms": 114, "pss_kib": 20254, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 7.21, "reset_present_ms": 32.12},
+      {"run": 4, "activity": "org.oxura.bench.views/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 98, "first_surface_ms": 114, "pss_kib": 20227, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 7.06, "reset_present_ms": 32.02},
+      {"run": 5, "activity": "org.oxura.rattle.scene.level/android.app.NativeActivity", "period_ns": 8333333, "activity_ms": 55, "first_surface_ms": 124, "pss_kib": 17892, "initial_buffers": 1, "release_buffers": 0, "move_present_ms": 7.15, "reset_present_ms": 12.89},
+      {"run": 5, "activity": "org.oxura.rattle.level/org.oxura.rattle.RattleActivity", "period_ns": 8333333, "activity_ms": 108, "first_surface_ms": 117, "pss_kib": 18595, "initial_buffers": 1, "release_buffers": 0, "move_present_ms": 7.29, "reset_present_ms": 16.09},
+      {"run": 5, "activity": "org.oxura.bench.javaviews/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 111, "first_surface_ms": 124, "pss_kib": 20269, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 6.63, "reset_present_ms": 31.24},
+      {"run": 5, "activity": "org.oxura.bench.views/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 113, "first_surface_ms": 138, "pss_kib": 20251, "initial_buffers": 2, "release_buffers": 20, "move_present_ms": 6.98, "reset_present_ms": 30.65},
+      {"run": 5, "activity": "org.oxura.bench.compose/org.oxura.bench.Level", "period_ns": 8333333, "activity_ms": 120, "first_surface_ms": 133, "pss_kib": 23253, "initial_buffers": 2, "release_buffers": 19, "move_present_ms": 23.54, "reset_present_ms": 29.29}
+    ]
+  },
+  "parcel_journey": {
+    "runs_per_app": 3,
+    "samples": [
+      {"activity": "org.oxura.rattle.catalog/org.oxura.rattle.RattleActivity", "run": 1, "period_ns": 8333333, "activity_ms": 113, "first_surface_ms": 126, "pss_kib": 19177, "find_present_ms": 13.0, "scan_us": 65, "open_present_ms": 19.35, "next_present_ms": 15.79, "detail_pss_kib": 19069, "back_present_ms": 10.68},
+      {"activity": "org.oxura.bench.catalog/org.oxura.bench.Level", "run": 1, "period_ns": 8333333, "activity_ms": 114, "first_surface_ms": 133, "pss_kib": 25511, "find_present_ms": 4.22, "scan_us": 1799, "open_present_ms": 29.01, "next_present_ms": 29.17, "detail_pss_kib": 22297, "back_present_ms": 19.53},
+      {"activity": "org.oxura.bench.catalogviews/org.oxura.bench.Level", "run": 1, "period_ns": 8333333, "activity_ms": 116, "first_surface_ms": 124, "pss_kib": 25262, "find_present_ms": 3.49, "scan_us": 2092, "open_present_ms": 31.82, "next_present_ms": 32.75, "detail_pss_kib": 21943, "back_present_ms": 76.07},
+      {"activity": "org.oxura.bench.catalogcompose/org.oxura.bench.Level", "run": 1, "period_ns": 8333333, "activity_ms": 880, "first_surface_ms": 910, "pss_kib": 23693, "find_present_ms": 104.51, "scan_us": 13453, "open_present_ms": 34.0, "next_present_ms": 29.5, "detail_pss_kib": 26436, "back_present_ms": 19.7},
+      {"activity": "org.oxura.bench.catalog/org.oxura.bench.Level", "run": 2, "period_ns": 8333333, "activity_ms": 101, "first_surface_ms": 125, "pss_kib": 24990, "find_present_ms": 4.38, "scan_us": 2238, "open_present_ms": 26.87, "next_present_ms": 30.45, "detail_pss_kib": 21720, "back_present_ms": 19.94},
+      {"activity": "org.oxura.bench.catalogviews/org.oxura.bench.Level", "run": 2, "period_ns": 8333333, "activity_ms": 128, "first_surface_ms": 145, "pss_kib": 25116, "find_present_ms": 6.1, "scan_us": 4525, "open_present_ms": 34.17, "next_present_ms": 34.72, "detail_pss_kib": 21743, "back_present_ms": 24.5},
+      {"activity": "org.oxura.bench.catalogcompose/org.oxura.bench.Level", "run": 2, "period_ns": 8333333, "activity_ms": 161, "first_surface_ms": 183, "pss_kib": 28871, "find_present_ms": 45.83, "scan_us": 7447, "open_present_ms": 35.1, "next_present_ms": 31.22, "detail_pss_kib": 25909, "back_present_ms": 21.19},
+      {"activity": "org.oxura.rattle.catalog/org.oxura.rattle.RattleActivity", "run": 2, "period_ns": 8333333, "activity_ms": 108, "first_surface_ms": 218, "pss_kib": 18785, "find_present_ms": 19.43, "scan_us": 115, "open_present_ms": 26.0, "next_present_ms": 18.78, "detail_pss_kib": 18508, "back_present_ms": 12.59},
+      {"activity": "org.oxura.bench.catalogviews/org.oxura.bench.Level", "run": 3, "period_ns": 8333333, "activity_ms": 143, "first_surface_ms": 163, "pss_kib": 25117, "find_present_ms": 6.74, "scan_us": 2701, "open_present_ms": 32.6, "next_present_ms": 28.9, "detail_pss_kib": 21744, "back_present_ms": 26.37},
+      {"activity": "org.oxura.bench.catalogcompose/org.oxura.bench.Level", "run": 3, "period_ns": 8333333, "activity_ms": 165, "first_surface_ms": 183, "pss_kib": 28811, "find_present_ms": 46.62, "scan_us": 6866, "open_present_ms": 33.66, "next_present_ms": 28.96, "detail_pss_kib": 25919, "back_present_ms": 24.37},
+      {"activity": "org.oxura.rattle.catalog/org.oxura.rattle.RattleActivity", "run": 3, "period_ns": 8333333, "activity_ms": 146, "first_surface_ms": 161, "pss_kib": 18872, "find_present_ms": 19.64, "scan_us": 102, "open_present_ms": 25.18, "next_present_ms": 16.41, "detail_pss_kib": 18613, "back_present_ms": 8.48},
+      {"activity": "org.oxura.bench.catalog/org.oxura.bench.Level", "run": 3, "period_ns": 8333333, "activity_ms": 162, "first_surface_ms": 185, "pss_kib": 25101, "find_present_ms": 7.64, "scan_us": 2979, "open_present_ms": 33.12, "next_present_ms": 28.62, "detail_pss_kib": 21685, "back_present_ms": 20.9}
+    ]
+  },
+  "device": {
+    "ro.product.model": "sdk_gphone_x86_64",
+    "ro.build.version.sdk": "30",
+    "ro.product.cpu.abi": "x86_64",
+    "ro.kernel.qemu": "1",
+    "ro.boot.qemu": "",
+    "ro.dalvik.vm.native.bridge": "libndk_translation.so"
+  }
+}
