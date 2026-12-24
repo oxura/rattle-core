@@ -18,7 +18,7 @@ use std::collections::HashMap;
 
 pub const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FUNCTIONS: usize = 32768;
-const MAGIC: &[u8] = b"RT-ARM64-CODE-5";
+const MAGIC: &[u8] = b"RT-ARM64-CODE-6";
 
 fn put(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());

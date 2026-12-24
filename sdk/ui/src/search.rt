@@ -20,13 +20,32 @@ impl Posting {
         Self { start: row, end: row + 1, last: row, tail: Vec::new(), wide: Vec::new() }
     }
 
-    // Rows arrive in order. Keep the last ID beside the range so a
-    // repeated pair needn't fetch the end of a separate heap allocation.
-    fn append(&mut self, row: u32) {
-        if row == self.last { return; }
+    // On bulk builds estimate the remaining narrow hits from the density
+    // seen so far. Leave 1/8 slack for variation, but never grow more than
+    // 4x or reserve beyond the last possible narrow ID. Appends after the
+    // build and small lists use Vec's usual growth policy.
+    #[inline(never)]
+    fn reserve(&mut self, row: u32, limit: u32) {
+        let n = self.tail.len();
+        if n < 8 { return; }
+        let remaining = (limit - row) as usize;
+        // n <= row and remaining <= 65536 - row, so this fits even on 32 bits.
+        let estimate = n * remaining / row as usize;
+        let extra = (estimate + estimate / 8).clamp(n / 4, n * 3);
+        self.tail.reserve_exact(extra.min(remaining));
+    }
+
+    // A pair from the shared prefix may recur in the suffix. In that case
+    // the complete run already covers this row, not just the last ID.
+    fn append(&mut self, row: u32, limit: u32) {
+        if row <= self.last { return; }
         if row == self.end { self.end = row + 1; }
-        else if row <= u16::MAX as u32 { self.tail.push(row as u16); }
-        else { self.wide.push(row); }
+        else if row <= u16::MAX as u32 {
+            if let Err(id) = self.tail.push_within_capacity(row as u16) {
+                if row < limit { self.reserve(row, limit); }
+                self.tail.push(id);
+            }
+        } else { self.wide.push(row); }
         self.last = row;
     }
 
@@ -59,7 +78,7 @@ impl Pairs {
         Self { slots: Vec::zeroed(65536), lists }
     }
 
-    fn append(&mut self, row: u32, bytes: &[u8]) {
+    fn append(&mut self, row: u32, bytes: &[u8], limit: u32) {
         let Some((&first, rest)) = bytes.split_first() else { return; };
         let mut key = first as u16;
         for &byte in rest {
@@ -69,7 +88,7 @@ impl Pairs {
                 *slot = self.lists.len() as u16;
                 self.lists.push(Posting::new(row));
             } else {
-                self.lists[*slot as usize].append(row);
+                self.lists[*slot as usize].append(row, limit);
             }
         }
     }
@@ -108,16 +127,48 @@ impl TextList {
         else { self.wide[i - self.ends.len()] }
     }
 
-    /// Trade additional storage and one pass over the labels for faster
-    /// repeated substring queries. No queries are run or cached here.
+    // Byte pairs, not characters: a prefix can end inside a UTF-8 scalar.
+    fn shared_prefix(&self) -> usize {
+        let bytes = self.text.as_bytes();
+        let rows = self.rows();
+        let mut prefix = if rows == 0 { 0 } else { self.end(0) };
+        let mut start = prefix;
+        for row in 1..rows {
+            if prefix < 2 { break; }
+            let end = self.end(row);
+            prefix = prefix.min(end - start);
+            if bytes[..prefix] != bytes[start..start+prefix] {
+                let mut n = 0;
+                while n < prefix && bytes[n] == bytes[start + n] { n += 1; }
+                prefix = n;
+            }
+            start = end;
+        }
+        prefix
+    }
+
+    /// Build a literal two-byte index for repeated substring queries. No
+    /// queries are run or cached here.
     pub fn index_pairs(&mut self) {
         if self.pairs.is_some() { return; }
         let mut index = Pairs::new();
-        let mut start = 0;
+        let rows = self.rows();
         let bytes = self.text.as_bytes();
-        for row in 0..self.rows() {
+        let prefix = self.shared_prefix();
+        if prefix >= 2 {
+            index.append(0, &bytes[..prefix], 0);
+            for list in &mut index.lists[1..] {
+                list.end = rows as u32;
+                list.last = list.end - 1;
+            }
+        }
+        // Include the pair spanning the prefix/suffix boundary.
+        let skip = prefix.saturating_sub(1);
+        let mut start = 0;
+        let limit = rows.min(u16::MAX as usize + 1) as u32;
+        for row in 0..rows {
             let end = self.end(row);
-            index.append(row as u32, &bytes[start..end]);
+            index.append(row as u32, &bytes[start + skip..end], limit);
             start = end;
         }
         self.pairs = Some(index);
@@ -126,7 +177,7 @@ impl TextList {
     pub fn push(&mut self, value: &str) {
         core::assert!(self.rows() < u32::MAX as usize);
         let row = self.rows() as u32;
-        if let Some(index) = &mut self.pairs { index.append(row, value.as_bytes()); }
+        if let Some(index) = &mut self.pairs { index.append(row, value.as_bytes(), 0); }
         if !self.query.is_empty() && self.direct().is_none() && value.contains(self.query.as_str()) {
             self.hits.push(row);
         }

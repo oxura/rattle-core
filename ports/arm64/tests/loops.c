@@ -31,6 +31,7 @@ static int run(unsigned op, unsigned n, unsigned arg) {
     if (op == 1) want = n < arg ? arg : n;
     if (op == 2) want = arg;
     if (op == 6) want = UINT32_MAX - 4;
+    if (op == 19) want = 23;
     for (unsigned i = 0; i < n; ++i) {
         uint64_t x = expected[i];
         switch (op) {
@@ -50,6 +51,7 @@ static int run(unsigned op, unsigned n, unsigned arg) {
         case 15: want += x > want; break;
         case 16: if (x > arg) { ++want; expected[i] = 0; } break;
         case 17: expected[i] = arg - x; break;
+        case 19: if (i >= arg) { want = x; expected[i] = x + 11; } break;
         }
     }
     if (result != want) return 1;
@@ -70,10 +72,15 @@ static int exercise(void) {
         return 98;
     }
     const unsigned args[] = {0, 3, 255};
-    for (unsigned op = FALLBACK ? 12 : 0; op < (FALLBACK ? 18 : 12); ++op)
-        for (unsigned k = 0; k < 3; ++k)
-            for (unsigned n = 0; n <= 98; ++n)
-                if (run(op, n == 98 ? 4099 : n, args[k])) return op + 1;
+    for (unsigned test = 0; test <= 19; ++test) {
+        if (test == 18 || (test >= 12 && test < 18) != FALLBACK) continue;
+        for (unsigned k = 0; k < 3; ++k) {
+            for (unsigned n = 0; n <= 131; ++n)
+                if (run(test, n, args[k])) return test + 1;
+            for (unsigned n = 4095; n <= 4099; ++n)
+                if (run(test, n, args[k])) return test + 1;
+        }
+    }
     return 0;
 }
 

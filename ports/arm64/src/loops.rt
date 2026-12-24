@@ -33,6 +33,7 @@ struct Plan {
     base: Input,
     bytes: u32,
     kernel: Kernel,
+    exact: bool,
 }
 
 fn unsigned_bytes(ty: Ty) -> Option<u32> {
@@ -262,7 +263,16 @@ impl FnCtx<'_, '_> {
         if !scan.body.is_empty() || !scan.invariant(base) || !scan.invariant(limit) { return None; }
         if let Kernel::Update(arg, _) | Kernel::Sum(_, Some(Predicate { threshold: arg, .. })) = kernel
             && !scan.invariant(Input::Word(arg)) { return None; }
-        Some(Plan { index, limit, base, bytes, kernel })
+        // Every intermediate has one definition and one consumer here,
+        // except a saved index used by both the load and the matching store.
+        // If those account for all mentions there can be no live-out use.
+        // Unknown counts (zero) never qualify. We restore index and sum.
+        let exact = scan.defs[..scan.used].iter().all(|&l| {
+            let twice = matches!(kernel, Kernel::Update(..)) && saved.is_some() && l == at;
+            l == index || matches!(kernel, Kernel::Sum(acc, _) if acc == l)
+                || self.home(l).mentions == if twice { 3 } else { 2 }
+        });
+        Some(Plan { index, limit, base, bytes, kernel, exact })
     }
 
     fn load_input(&mut self, input: Input, reg: u32) {
@@ -278,7 +288,12 @@ impl FnCtx<'_, '_> {
     // Two Q loads per trip, or one final Q. For bytes and halfwords we
     // can merge pairs from both vectors into a single widened temporary.
     fn chunk(&mut self, kernel: Kernel, bytes: u32, pair: bool) {
-        self.b.emit(if pair { 0xad40_0d41 } else { 0x3dc0_0141 }); // LDP Q1,Q3 / LDR Q1, [X10]
+        // Advance with the load for reductions and with the store for maps.
+        self.b.emit(match (pair, kernel) {
+            (false, _) => 0x3dc0_0141, // LDR Q1, [X10]
+            (true, Kernel::Sum(..)) => 0xacc1_0d41, // LDP Q1,Q3,[X10],#32
+            (true, Kernel::Update(..)) => 0xad40_0d41,
+        });
         match kernel {
             Kernel::Sum(_, predicate) => {
                 if let Some(p) = predicate {
@@ -313,27 +328,38 @@ impl FnCtx<'_, '_> {
             Kernel::Update(_, word) => {
                 self.b.emit(word);
                 if pair { self.b.emit(word | (2 << 5) | 2); } // V3 instead of V1
-                self.b.emit(if pair { 0xad00_0d41 } else { 0x3d80_0141 }); // STP / STR
+                self.b.emit(if pair { 0xac81_0d41 } else { 0x3d80_0141 }); // STP post / STR
             }
         }
     }
 
+    // Four independent vectors per cache line. V0 is the broadcast input;
+    // use only caller-saved registers and don't advance until both stores.
+    fn update_line(&mut self, word: u32) {
+        self.b.emit(0xad40_0d41); // LDP Q1,Q3,[X10]
+        self.b.emit(0xad41_1544); // LDP Q4,Q5,[X10,#32]
+        let op = word & !0x3ff;
+        for v in [1u32, 3, 4, 5] { self.b.emit(op | (v << 5) | v); }
+        self.b.emit(0xad01_1544); // STP Q4,Q5,[X10,#32]
+        self.b.emit(0xac82_0d41); // STP Q1,Q3,[X10],#64
+    }
+
     pub(super) fn vectorize(&mut self, body: &Body<'_>) {
-        let Some(Plan { index, limit, base, bytes, kernel }) = self.plan(body) else { return; };
+        let Some(Plan { index, limit, base, bytes, kernel, exact }) = self.plan(body) else { return; };
         let lanes = 16 / bytes;
-        if let Input::Word(Operand::Constant(_, n)) = limit && n <= lanes as u64 { return; }
+        let minimum = lanes as u64 + (if exact { 0 } else { 1 });
+        if let Input::Word(Operand::Constant(_, n)) = limit && n < minimum { return; }
         let scalar = self.b.new_label();
         let top = self.b.new_label();
         let single = self.b.new_label();
         let finish = self.b.new_label();
-        // Check the unsigned range before subtracting one. Leave at least
-        // one iteration for the original MIR: it defines every live-out
-        // temporary, even for an exact multiple of the vector length.
+        // Leave the final iteration to MIR only if a temporary could escape.
+        // Even with no tail, MIR evaluates the terminating loop guard.
         self.load_word(Operand::Copy(index), X9);
         self.load_input(limit, X12);
         self.b.emit(subs_reg(X12, X12, X9));
         self.b.b_cond(Cond::Ls, scalar);
-        self.b.emit(sub_imm(X12, X12, 1));
+        if !exact { self.b.emit(sub_imm(X12, X12, 1)); }
         self.b.emit(lsr_imm(X12, X12, lanes.trailing_zeros()));
         self.b.cbz(X12, scalar);
         self.load_input(base, X10);
@@ -353,16 +379,24 @@ impl FnCtx<'_, '_> {
                 self.b.emit(0x4e00_0d60 | (bytes << 16)); // DUP V0, X11
             }
         }
-        self.b.emit(lsr_imm(X9, X12, 1));
-        self.b.cbz(X9, single);
+        let update = matches!(kernel, Kernel::Update(..));
+        let rest = self.b.new_label();
+        self.b.emit(lsr_imm(X9, X12, if update { 2 } else { 1 }));
+        self.b.cbz(X9, rest);
         self.b.bind(top);
-        self.chunk(kernel, bytes, true);
-        self.b.emit(add_imm(X10, X10, 32));
+        if let Kernel::Update(_, word) = kernel { self.update_line(word); }
+        else { self.chunk(kernel, bytes, true); }
         self.b.emit(subs_imm(X9, X9, 1));
         self.b.b_cond(Cond::Ne, top);
+        self.b.bind(rest);
+        if update {
+            self.b.emit(ubfm64(X9, X12, 1, 1));
+            self.b.cbz(X9, single);
+            self.chunk(kernel, bytes, true);
+        }
+        self.b.bind(single);
         self.b.emit(ubfm64(X12, X12, 0, 0));
         self.b.cbz(X12, finish);
-        self.b.bind(single);
         self.chunk(kernel, bytes, false);
         self.b.bind(finish);
         if let Kernel::Sum(acc, predicate) = kernel {

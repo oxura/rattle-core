@@ -84,7 +84,6 @@ public final class RattleActivity extends Activity {
         worker = (options & 4) != 0;
         // Scene-only windows already have an EGL renderer. Don't start another one for the decor.
         if ((options & 2) == 0) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
-        else SceneRenderer.preload();
         if ((options & 1) != 0) store = new LocalStore(getFilesDir());
         byte[] model = saved == null ? null : saved.getByteArray("model");
         resetDrafts = saved != null && (model == null || model.length < 4 || model.length > CAPACITY);

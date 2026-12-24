@@ -85,6 +85,19 @@ fn lower(p: *mut u64, n: usize, by: u64) {
     for i in 0..n { unsafe { *p.add(i) = (*p.add(i)).wrapping_sub(by); } }
 }
 
+// The last input escapes. A full vector cannot replace the final iteration
+// unless that value is also reconstructed, even at a vector boundary.
+#[inline(never)]
+fn remember(p: *mut u8, n: usize, mut i: usize) -> u64 {
+    let mut last = 23u8;
+    while i < n {
+        last = unsafe { *p.add(i) };
+        unsafe { *p.add(i) = last.wrapping_add(11); }
+        i += 1;
+    }
+    last as u64
+}
+
 pub fn rattle_entry(p: *mut u8, len: u64, case: u32, arg: u32) -> u64 {
     let n = len as usize;
     match case {
@@ -99,6 +112,7 @@ pub fn rattle_entry(p: *mut u8, len: u64, case: u32, arg: u32) -> u64 {
         8 => { translate(p, n, arg as u8); 0 }
         9 => { scale(p as *mut u16, n, arg as u16); 0 }
         10 => { toggle(p as *mut u32, n, arg); 0 }
-        _ => { lower(p as *mut u64, n, arg as u64); 0 }
+        11 => { lower(p as *mut u64, n, arg as u64); 0 }
+        _ => remember(p, n, arg as usize),
     }
 }

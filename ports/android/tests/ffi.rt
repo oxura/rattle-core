@@ -79,6 +79,37 @@ fn windows() -> bool {
     gap.len() == 1 && gap.get(0) == Some(row)
 }
 
+fn prefixes() -> bool {
+    let mut rows = TextList::with_capacity(0, 0);
+    // The shared prefix ends in the first byte of a multibyte character.
+    // "aa" appears on both sides and must be indexed just once per row.
+    for s in ["aaÄaa", "aaÄ", "aaÖaa", "aaÄ"] { rows.push(s); }
+    rows.index_pairs();
+    rows.filter("aa");
+    if rows.len() != 4 || rows.get(2) != Some("aaÖaa") { return false; }
+    rows.filter("Ä");
+    if rows.len() != 3 || rows.get(0) != Some("aaÄaa") { return false; }
+    rows.filter("zz");
+    if rows.len() != 0 { return false; }
+    rows.push("zz");
+    rows.push("zzaa");
+    if rows.len() != 2 || rows.get(1) != Some("zzaa") { return false; }
+    rows.filter("aa");
+    if rows.len() != 5 || rows.get(4) != Some("zzaa") { return false; }
+
+    let mut same = TextList::with_capacity(0, 0);
+    for _ in 0..4 { same.push("bbb"); }
+    same.index_pairs();
+    same.filter("bb");
+    same.push("bbb");
+    if same.len() != 5 || same.get(4) != Some("bbb") { return false; }
+    let mut empty = TextList::with_capacity(0, 0);
+    empty.index_pairs();
+    empty.filter("aa");
+    empty.push("aa");
+    empty.len() == 1 && empty.get(0) == Some("aa")
+}
+
 fn postings() -> bool {
     let mut rows = TextList::with_capacity(8, 30);
     for s in ["", "xxx", "xx", "xx"] { rows.push(s); }
@@ -224,7 +255,7 @@ impl Application for App {
         let signed = unsafe { narrow((byte as i16 - 128) as i8, byte + 170, -30000 - byte as i16, 60000 + byte as u16) };
         let pointer_ok = p == result && byte == 42 && spill == 0x10000002a && wide == 19.75 && small == -2.25
             && signed == -31111 && labels(byte as u32) && immediates(byte) && transfers(byte) && comparisons(byte)
-            && windows() && postings() && wide_postings() && search(false) && search(true);
+            && windows() && prefixes() && postings() && wide_postings() && search(false) && search(true);
         let bits = unsafe { eight(1, 2, -3, 4, 5, 6, -0x100000002, 0x80000000000000a5) };
         // A live value with both the bottom and the top lane set.
         let mask = Mask::<i8, 64>::from_bitmask(bits);

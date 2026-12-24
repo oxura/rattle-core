@@ -8,13 +8,8 @@ import java.util.concurrent.CountDownLatch;
 
 /** One thread per surface lifetime. No synchronous calls back to the UI thread. */
 final class SceneRenderer implements SurfaceHolder.Callback2 {
-    // The loader and the render thread race only to initialize the same
-    // process-wide library. Widgets never reach this class.
+    // Only a real scene needs the GL library. The UI thread never waits for it.
     private static volatile boolean loaded;
-
-    static void preload() {
-        if (!loaded) new Thread(SceneRenderer::load, "RattleLoad").start();
-    }
 
     private static synchronized void load() {
         if (!loaded) {
