@@ -254,7 +254,7 @@ static int complete(struct host *h, unsigned op, int status, bool leading) {
         ANativeActivity_finish(h->app->activity);
     } else {
         h->dirty |= (status & REDRAW) != 0;
-        if (!h->pending && (h->dirty || leading)) {
+        if (!h->first_frame && !h->pending && (h->dirty || leading)) {
             h->pending = true;
             post_frame(h);
         }
@@ -272,6 +272,7 @@ static void frame_time(struct host *h) {
 static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
     // Even after finish(), release EGL before the framework takes the window back.
     if (h->failed && op != TERM) return 0;
+    if (op == FRAME || op == TERM) h->first_frame = false;
     if (op == FRAME) frame_time(h);
     int status = (int)rattle_entry((uint8_t *)h, op, a, b);
     // Complete a tap or key immediately, including a DOWN/UP pair that
@@ -286,7 +287,7 @@ static int dispatch(struct host *h, unsigned op, uint32_t a, uint32_t b) {
     // Only a stream of moves needs a tick to throttle the next sample.
     // A release or key with no active animation has no trailing work.
 #if RATTLE_DEVICE & 32
-    if ((status & OK) && (leading || op == FRAME || op == WINDOW)) access_frame(h, false);
+    if ((status & OK) && (leading || op == FRAME)) access_frame(h, false);
 #endif
     return complete(h, op, status, leading && op == MOVE);
 }
@@ -307,7 +308,7 @@ void job_result(struct host *h, uint32_t token, uint32_t n) {
 static void frame(long ns, void *opaque) {
     struct host *h = opaque;
     h->pending = false;
-    if (!h->dirty) return;
+    if (!h->dirty || h->first_frame) return;
     h->dirty = false;
     h->now = ns / 1000000;
     dispatch(h, FRAME, 0, 0);
@@ -367,8 +368,7 @@ static void command(struct android_app *app, int32_t cmd) {
         case APP_CMD_WINDOW_REDRAW_NEEDED:
         case APP_CMD_CONTENT_RECT_CHANGED:
             if (!app->window) break;
-            h->window = app->window;
-            int w = ANativeWindow_getWidth(h->window), height = ANativeWindow_getHeight(h->window);
+            int w = ANativeWindow_getWidth(app->window), height = ANativeWindow_getHeight(app->window);
             // The NDK glue writes this on the Android UI thread. Coordinates
             // of input and the drawable include system bars; layout must not.
             pthread_mutex_lock(&app->mutex);
@@ -382,9 +382,12 @@ static void command(struct android_app *app, int32_t cmd) {
             // A NativeActivity handling rotation itself can keep the same
             // ANativeWindow while its old EGL buffers still have portrait
             // dimensions. Reattach on width changes, not keyboard insets.
-            if (h->width && h->width != (uint32_t)(r.right - r.left)) dispatch(h, TERM, 0, 0);
+            bool resized = h->width && h->width != (uint32_t)(r.right - r.left);
+            if (resized) dispatch(h, TERM, 0, 0);
             else if (h->width && (h->height != (uint32_t)(r.bottom - r.top) ||
                      h->left != r.left || h->top != r.top)) dispatch(h, CANCEL, 0, 0);
+            if (!h->window || resized) h->first_frame = true;
+            h->window = app->window;
             h->width = r.right - r.left;
             h->height = r.bottom - r.top;
             h->left = r.left;
@@ -399,6 +402,7 @@ static void command(struct android_app *app, int32_t cmd) {
             dispatch(h, WINDOW, 0, 0);
             break;
         case APP_CMD_TERM_WINDOW:
+            h->dirty = false;
             dispatch(h, TERM, 0, 0);
             h->window = NULL;
             break;
@@ -411,6 +415,7 @@ static void command(struct android_app *app, int32_t cmd) {
         case APP_CMD_INPUT_CHANGED: dispatch(h, CANCEL, 0, 0); break;
         case APP_CMD_SAVE_STATE: dispatch(h, SAVE, 0, 0); break;
         case APP_CMD_LOW_MEMORY:
+            trim_masks(h);
 #ifdef RATTLE_NATIVE_TEXT
             release_text(h);
 #endif
@@ -457,7 +462,15 @@ void android_main(struct android_app *app) {
     while (!app->destroyRequested) {
         struct android_poll_source *source = NULL;
         int events, fd;
-        int id = ALooper_pollOnce(-1, &fd, &events, (void **)&source);
+        // Opening a renderer can take several refresh periods. Fold queued
+        // resize, inset and redraw commands into the first real buffer. Never
+        // wait for another event or vsync, or draw after a queued TERM.
+        int id = ALooper_pollOnce(h.first_frame && !h.failed ? 0 : -1, &fd, &events, (void **)&source);
+        if (h.first_frame && !h.failed && id != LOOPER_ID_MAIN) {
+            h.dirty = false;
+            result_time(&h);
+            dispatch(&h, FRAME, 0, 0);
+        }
         if (id == IMAGE_READY) {
             eventfd_t count;
             if (TEMP_FAILURE_RETRY(eventfd_read(fd, &count)) == 0 && !h.failed)

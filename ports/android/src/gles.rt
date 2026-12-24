@@ -11,7 +11,7 @@ unsafe extern "C" {
     fn glCreateShader(kind: u32) -> u32;
     fn glShaderSource(id: u32, count: i32, strings: *const *const u8, lengths: *const i32);
     fn glCompileShader(id: u32);
-    fn glGetShaderiv(id: u32, what: u32, value: *mut i32);
+    fn glDeleteProgram(id: u32);
     fn glDeleteShader(id: u32);
     fn glCreateProgram() -> u32;
     fn glAttachShader(id: u32, shader: u32);
@@ -24,24 +24,32 @@ unsafe extern "C" {
 fn program(assets: *mut u8, vert: &[u8], frag: &[u8]) -> Option<u32> {
     unsafe {
         let id = glCreateProgram();
-        let mut ok = 0;
+        if id == 0 { return None; }
         for (kind, file) in [(0x8b31, vert), (0x8b30, frag)] {
             let asset = AAssetManager_open(assets, file.as_ptr(), 3);
-            if asset.is_null() { return None; }
+            if asset.is_null() { glDeleteProgram(id); return None; }
             let text = AAsset_getBuffer(asset);
-            let len = AAsset_getLength64(asset) as i32;
+            let len = AAsset_getLength64(asset);
             let shader = glCreateShader(kind);
-            if !text.is_null() { glShaderSource(shader, 1, &text, &len); }
+            let valid = shader != 0 && !text.is_null() && len > 0 && len <= i32::MAX as i64;
+            if valid { glShaderSource(shader, 1, &text, &(len as i32)); }
             AAsset_close(asset);
+            if !valid {
+                if shader != 0 { glDeleteShader(shader); }
+                glDeleteProgram(id);
+                return None;
+            }
+            // Don't wait on each stage separately. GLES cannot link a program
+            // if any attached shader failed to compile.
             glCompileShader(shader);
-            glGetShaderiv(shader, 0x8b81, &mut ok);
-            if ok == 0 { return None; }
             glAttachShader(id, shader);
             glDeleteShader(shader);
         }
         glLinkProgram(id);
-        glGetProgramiv(id, 0x8b82, &mut ok);
-        if ok == 0 { None } else { Some(id) }
+        let mut linked = 0;
+        glGetProgramiv(id, 0x8b82, &mut linked);
+        if linked == 0 { glDeleteProgram(id); return None; }
+        Some(id)
     }
 }
 

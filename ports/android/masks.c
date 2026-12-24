@@ -209,16 +209,63 @@ static jobject field(JNIEnv *e, jclass c, const char *name, const char *type) {
 }
 #define GRAPHIC(type, name) field(e, CLASS("android/graphics/" type), name, "Landroid/graphics/" type ";")
 
-static jobject alpha_canvas(JNIEnv *e, jclass canvas, int width, int height, jobject *image) {
+static jobject alpha_bitmap(JNIEnv *e, int width, int height) {
     jclass bitmap = CLASS("android/graphics/Bitmap");
-    *image = (*e)->CallStaticObjectMethod(e, bitmap, STATIC(bitmap, "createBitmap",
+    return (*e)->CallStaticObjectMethod(e, bitmap, STATIC(bitmap, "createBitmap",
         "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;"), width+2, height+2,
         GRAPHIC("Bitmap$Config", "ALPHA_8"));
+}
+
+static jobject alpha_canvas(JNIEnv *e, jclass canvas, int width, int height, jobject *image) {
+    *image = alpha_bitmap(e, width, height);
     if (!*image) return NULL;
     return (*e)->NewObject(e, canvas, METHOD(canvas, "<init>", "(Landroid/graphics/Bitmap;)V"), *image);
 }
 
-// Vector records are unaligned little-endian data, not strings.
+void trim_masks(struct host *h) {
+    JNIEnv *e = h->env;
+    if (h->canvas) (*e)->DeleteLocalRef(e, h->canvas);
+    if (h->scratch) (*e)->DeleteLocalRef(e, h->scratch);
+    h->canvas = h->scratch = NULL;
+    h->capacity_w = h->capacity_h = 0;
+}
+
+// Only complete, single-line runs use this canvas. They never translate or
+// clip it. Keep the transparent one-pixel guard on all four edges, including
+// when a narrow glyph follows a much wider label.
+static bool draw_run(struct host *h, jstring text, int w, int height, int baseline) {
+    JNIEnv *e = h->env;
+    jclass canvas = CLASS("android/graphics/Canvas");
+    if (!h->scratch || w > h->capacity_w || height > h->capacity_h) {
+        int cw = w > h->capacity_w ? w : h->capacity_w;
+        int ch = height > h->capacity_h ? height : h->capacity_h;
+        trim_masks(h);
+        if ((*e)->PushLocalFrame(e, 8) < 0) {
+            (*e)->DeleteLocalRef(e, canvas);
+            return false;
+        }
+        jobject image = alpha_bitmap(e, cw, ch);
+        h->scratch = (*e)->PopLocalFrame(e, image);
+        if (h->scratch) h->canvas = (*e)->NewObject(e, canvas,
+            METHOD(canvas, "<init>", "(Landroid/graphics/Bitmap;)V"), h->scratch);
+        h->capacity_w = cw;
+        h->capacity_h = ch;
+    } else {
+        jclass bitmap = (*e)->GetObjectClass(e, h->scratch);
+        VOID(h->scratch, METHOD(bitmap, "eraseColor", "(I)V"), 0);
+        (*e)->DeleteLocalRef(e, bitmap);
+    }
+    if (h->canvas && !(*e)->ExceptionCheck(e)) {
+        VOID(h->canvas, METHOD(canvas, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"),
+             text, 1.0, 1.0 + baseline, h->paint);
+    }
+    (*e)->DeleteLocalRef(e, canvas);
+    if (failed(e) || !h->canvas) return false;
+    h->bitmap = h->scratch;
+    h->upload_w = w + 2;
+    h->upload_h = height + 2;
+    return true;
+}
 static uint16_t half(const uint8_t *p) { return p[0] | (p[1] << 8); }
 
 static jobject vector_mask(JNIEnv *e, const uint8_t *p, unsigned n, int width, int height, uint32_t style) {
@@ -356,22 +403,33 @@ uint64_t rattle_mask(struct host *h, const uint8_t *bytes, uint32_t n, uint32_t 
     jobject shape = style >= 256 ? icon(h, style - 256, width)
                                  : line(h, bytes, n, style, px, &width, &height,
                                         &advance, &baseline, layout_spec, fragment, rtl);
-    jobject image = NULL;
-    if (!failed(e) && shape && width > 0 && height > 0 && height <= 2046) {
-        jclass canvas = CLASS("android/graphics/Canvas");
-        jobject target = alpha_canvas(e, canvas, width, height, &image);
-        if (target && baseline) {
-            VOID(target, METHOD(canvas, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"),
-                 shape, 1.0, 1.0 + baseline, h->paint);
-        } else if (target) {
-            VOID(target, METHOD(canvas, "translate", "(FF)V"), 1.0, 1.0);
-            jclass kind = CLASS(style >= 256 ? "android/graphics/drawable/Drawable" : "android/text/Layout");
-            VOID(shape, METHOD(kind, "draw", "(Landroid/graphics/Canvas;)V"), target);
+    bool valid = !failed(e) && shape && width > 0 && height > 0 && height <= 2046;
+    // At most 256 KiB of reusable alpha pixels. Unusually large runs and
+    // layouts with canvas transforms retain the one-shot path.
+    if (valid && baseline && width <= 1022 && height <= 254) {
+        jstring text = (*e)->PopLocalFrame(e, shape);
+        if (!text) return 0;
+        bool ok = draw_run(h, text, width, height, baseline);
+        (*e)->DeleteLocalRef(e, text);
+        if (!ok) return 0;
+    } else {
+        jobject image = NULL;
+        if (valid) {
+            jclass canvas = CLASS("android/graphics/Canvas");
+            jobject target = alpha_canvas(e, canvas, width, height, &image);
+            if (target && baseline) {
+                VOID(target, METHOD(canvas, "drawText", "(Ljava/lang/String;FFLandroid/graphics/Paint;)V"),
+                     shape, 1.0, 1.0 + baseline, h->paint);
+            } else if (target) {
+                VOID(target, METHOD(canvas, "translate", "(FF)V"), 1.0, 1.0);
+                jclass kind = CLASS(style >= 256 ? "android/graphics/drawable/Drawable" : "android/text/Layout");
+                VOID(shape, METHOD(kind, "draw", "(Landroid/graphics/Canvas;)V"), target);
+            }
         }
+        if (failed(e)) image = NULL;
+        h->bitmap = (*e)->PopLocalFrame(e, image);
+        if (!h->bitmap) return 0;
     }
-    if (failed(e)) image = NULL;
-    h->bitmap = (*e)->PopLocalFrame(e, image);
-    if (!h->bitmap) return 0;
     uint64_t mask = (uint64_t)advance << 32 | (uint32_t)height << 16 | (uint32_t)width;
 #ifndef RATTLE_NATIVE_TEXT
     if (!layout_spec && !fragment && style < 256 && width < available) mask |= INTRINSIC;
@@ -406,10 +464,12 @@ int rattle_upload(struct host *h, uint64_t texture, int x, int y) {
     int ok = AndroidBitmap_getInfo(e, h->bitmap, &info) == 0 && info.format == ANDROID_BITMAP_FORMAT_A_8 &&
              AndroidBitmap_lockPixels(e, h->bitmap, &pixels) == 0;
     if (ok) {
-        ok = upload(texture, x, y, info.width, info.height, pixels, info.stride);
+        int width = h->bitmap == h->scratch ? h->upload_w : (int)info.width;
+        int height = h->bitmap == h->scratch ? h->upload_h : (int)info.height;
+        ok = upload(texture, x, y, width, height, pixels, info.stride);
         AndroidBitmap_unlockPixels(e, h->bitmap);
     }
-    (*e)->DeleteLocalRef(e, h->bitmap);
+    if (h->bitmap != h->scratch) (*e)->DeleteLocalRef(e, h->bitmap);
     h->bitmap = NULL;
     return ok;
 }

@@ -319,6 +319,7 @@ def measure(component):
         print(json.dumps({'activity': component, 'sustained': sustain(component, layer, period, down, move_to, y)}), flush=True)
     return dict(period_ns=period, activity_ms=int(re.search(r'TotalTime: (\d+)', out)[1]),
                 first_surface_ms=round(initial[0] / 1e6 - start * 1000), pss_kib=pss,
+                initial_buffers=len(initial), release_buffers=sum(up <= t < reset for t in after),
                 move_present_ms=round((frames[0] - move) / 1e6, 2),
                 reset_present_ms=round((response - reset) / 1e6, 2))
 

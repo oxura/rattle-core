@@ -232,6 +232,21 @@ static void interaction(void) {
     page(29);
     tick(0, false);
     assert(event(10, 38, 40) == 3 && event(12, 38, 40) == 3 && snapshot()[1] == 210);
+    // The first sample navigates away before UP. The next tick and release
+    // must not dispatch the old key against the replacement page.
+    page(29); tick(0, false);
+    assert(event(10, 38, 40) == 3);
+    tick(0, false); tick(0, false);
+    assert(event(12, 520, 40) == 1 && snapshot()[1] == 210);
+    // A release at the settled value is quiet. A final coordinate arriving
+    // only on UP must still be delivered, even without a MOVE.
+    page(29); tick(0, false);
+    assert(event(10, 314, 40) == 3);
+    tick(0, false);
+    assert(event(12, 314, 40) == 1 && snapshot()[1] == 29);
+    assert(event(10, 314, 40) == 3);
+    tick(0, false);
+    assert(event(12, 38, 40) == 3 && snapshot()[1] == 210);
     page(29);
     tick(0, false);
     assert(event(9, 61, 0) == 3 && event(9, 22, 0) == 3 && snapshot()[1] == 204);
@@ -424,7 +439,8 @@ static void components(void) {
 int main(void) {
     h.model = calloc(1, 81920);
     h.engine = malloc(rattle_entry(NULL, 0, 0, 0));
-    assert(event(1, 0, 0) == 1 && event(4, 0, 0) == 1 && event(2, 0, 0) == 1);
+    assert(event(1, 0, 0) == 1 && event(4, 0, 0) == 1 && event(2, 0, 0) == 3);
+    assert(event(6, 0, 0) == 1);
     at(0);
     press();
     tick(-5, true); at(0); // vsync predates input

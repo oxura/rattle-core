@@ -270,7 +270,8 @@ static void show(void) {
         host.engine = malloc(rattle_entry(NULL, 0, 0, 0));
         event(1, 0);
         event(4, 0);
-        event(2, 0);
+        assert(rattle_entry((uint8_t *)&host, 2, 0, 0) == 3);
+        event(6, 0);
     } else {
         memcpy(host.model, wire, length);
         event(19, length);

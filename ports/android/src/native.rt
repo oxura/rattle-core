@@ -71,6 +71,13 @@ impl Host {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Slide {
+    row: usize,
+    point: (i32, i32),
+    pending: bool,
+}
+
 struct Runtime {
     display: Display,
     nodes: Vec<u8>, access_stamp: Option<(u64, i32, i32, u32, i32, bool)>,
@@ -82,7 +89,7 @@ struct Runtime {
     start_x: i32, drag: i32, turn: i32, rebound: Option<Travel>, remainder: i32,
     preview: Option<Page>, preview_direction: i32,
     editor: Option<u32>,
-    pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<(i32, i32)>, outside: bool,
+    pointer: i32, capture: Option<usize>, pressed: u32, focused: u32, slide: Option<Slide>, outside: bool,
     velocity: i32, last: u32, // 1/64 px/s, monotonic milliseconds
 }
 
@@ -213,7 +220,7 @@ impl Runtime {
                 }
                 self.editor = None;
                 if opening || self.page.id != old { unsafe { rattle_schedule(h, 0, 0); } }
-                let old_layer = self.modal.as_ref().map(|p| p.id);
+                let old_layer = self.modal.as_ref().map(|p| (p.layer, p.id));
                 if matches!(data.first(), Some(46 | 47)) {
                     if self.page.step != 0 { return None; }
                     let entering = self.modal.is_none() && !opening;
@@ -239,7 +246,25 @@ impl Runtime {
                     self.pull = 0;
                     self.entering = None;
                 }
-                if switch || old_layer != self.modal.as_ref().map(|p| p.id) { self.focused = 0; }
+                let changed = switch || old_layer != self.modal.as_ref().map(|p| (p.layer, p.id));
+                if changed { self.focused = 0; }
+                // Patches preserve slots. A full view can move or remove the
+                // slider, and a different page can reuse its key.
+                if let Some(mut slide) = self.slide {
+                    let rows = &self.top().rows;
+                    let key = self.pressed;
+                    let index = if changed { None }
+                        else if rows.get(slide.row).is_some_and(|r| r.key == key && r.kind == 42) { Some(slide.row) }
+                        else { rows.iter().position(|r| r.key == key && r.kind == 42) };
+                    if let Some(i) = index {
+                        slide.row = i;
+                        self.slide = Some(slide);
+                    } else {
+                        self.slide = None;
+                        self.pressed = 0;
+                        self.pointer = -1;
+                    }
+                }
             }
             if data != [0] { return None; }
         }
@@ -404,9 +429,8 @@ impl Runtime {
         let pos = (x - edge).clamp(0, width as i32) as u32;
         (pos * max + width/2) / width
     }
-    fn slider(&mut self, h: &Host, x: i32, y: i32) -> Option<()> {
+    fn slider(&mut self, h: &Host, i: usize, x: i32, y: i32) -> Option<()> {
         let p = self.top();
-        let i = p.rows.iter().position(|r| r.key == self.pressed && r.kind == 42)?;
         let row = &p.rows[i];
         let (_, _, _, data) = frame::record(&mut p.parts(row))?;
         let value = if data.get(8) == Some(&255) {
@@ -501,7 +525,10 @@ impl Runtime {
                 let kind = row.kind;
                 let token = row.token;
                 self.pressed = row.key;
-                if kind == 42 { self.slide = Some((x, y)); return Some(FRAME); }
+                if kind == 42 {
+                    self.slide = Some(Slide { row: i, point: (x, y), pending: true });
+                    return Some(FRAME);
+                }
                 if kind == 33 {
                     h.sample(x, y);
                     let density = h.dpi | (((self.top().scroll != 0) as u32) << 31);
@@ -535,14 +562,17 @@ impl Runtime {
             }
             return Some(FRAME);
         }
-        if let Some(previous) = self.slide {
+        if let Some(slide) = self.slide {
             if op == 12 {
-                self.slider(h, x, y)?;
+                // UP may be the only sample at the final position. If it was
+                // already drawn, releasing a slider has no pressed overlay.
+                let changed = slide.pending || slide.point != (x, y);
+                if changed { self.slider(h, slide.row, x, y)?; }
                 self.cancel(h)?;
-            } else {
-                if previous == (x, y) { return Some(OK); }
-                self.slide = Some((x, y));
+                return Some(if changed { FRAME } else { OK });
             }
+            if slide.point == (x, y) { return Some(OK); }
+            self.slide = Some(Slide { row: slide.row, point: (x, y), pending: true });
             return Some(FRAME);
         }
         unsafe {
@@ -701,7 +731,11 @@ impl Runtime {
             if self.handle.is_none() { self.pull = self.stop; }
         }
         if self.pointer < 0 && self.capture.is_some() { self.gesture(h, if h.animate == 0 { CANCEL } else { GLIDE })?; }
-        if let Some((x, y)) = self.slide { self.slider(h, x, y)?; }
+        if let Some(mut slide) = self.slide && slide.pending {
+            slide.pending = false;
+            self.slide = Some(slide);
+            self.slider(h, slide.row, slide.point.0, slide.point.1)?;
+        }
         if self.velocity != 0 {
             let elapsed = (h.now.wrapping_sub(self.last) as i32).clamp(0, 40);
             if elapsed > 0 { self.last = h.now; }
@@ -800,11 +834,8 @@ impl Runtime {
                 if self.initial < 0 { return Some(32); }
             }
             2 => {
-                let opening = !self.display.live();
                 self.window(h)?;
-                // The new surface has never presented a buffer. Submit it
-                // immediately; subsequent changes use the normal vsync gate.
-                return if opening { self.frame(h) } else { Some(FRAME) };
+                return Some(FRAME);
             }
             3 => { self.cancel(h)?; self.display.detach(); }
             4 => {

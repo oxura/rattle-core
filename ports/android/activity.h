@@ -20,10 +20,13 @@ struct host {
     uint32_t rtl, locale;
     struct android_app *app;
     AChoreographer *clock;
-    bool pending, dirty, failed;
+    bool pending, dirty, failed, first_frame;
     uint32_t last_frame;
     JNIEnv *env;
     jobject resources, paint, medium, bitmap;
+    // Render-thread locals, never shared with workers or the Activity.
+    jobject scratch, canvas;
+    int capacity_w, capacity_h, upload_w, upload_h;
     jstring package;
     struct editor editor;
     struct jobs *jobs[6];
@@ -54,6 +57,7 @@ struct host {
 #define ERROR(...) __android_log_print(ANDROID_LOG_ERROR, "Rattle", __VA_ARGS__)
 extern uint64_t rattle_entry(uint8_t *, uint64_t, uint32_t, uint32_t);
 bool init_masks(struct host *h);
+void trim_masks(struct host *h);
 void settings(struct host *h);
 #ifdef RATTLE_NATIVE_TEXT
 uint64_t text_mask(struct host *h, const uint8_t *bytes, unsigned n, int style, float px, int width);
