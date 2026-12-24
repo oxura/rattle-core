@@ -1,12 +1,14 @@
 # Android benchmarks
 
-[Recorded samples](rc.5.json) · [Measured source revision](https://github.com/oxura/rattle-core/tree/ab57bf97a787bf64542f0bf97842f372ceb0772f) · [More workloads](../../../docs/platforms.md#compare-android-runtimes)
+[SDK rc.8 samples](rc.8.json) · [Build and scroll revision](https://github.com/oxura/rattle-core/tree/android-v0.2.0-rc.8) · [Historical rc.5 samples](rc.5.json) · [More workloads](../../../docs/platforms.md#compare-android-runtimes)
 
-These runs answer three different questions: how long a developer waits for a rebuilt APK, how steadily an app presents frames, and where time goes inside the incremental compiler. Don't add the numbers together or use them as general language speed ratios.
+[Build time](#edit-to-signed-apk) · [Level input](#native-startup-and-input) · [Parcel search](#parcel-journey) · [Atlas scrolling](#atlas-on-android) · [ARM64](#arm64-code-generation)
+
+Each comparison times a specific operation. A warm edit is not a clean build, an app buffer is not necessarily a completed action, and a guest instruction count is not wall time.
 
 Commands below start at the repository root on Linux. The recorded host was a Core i7-11700 (8 cores, 16 threads) running Fedora x86-64 with a Radeon RX 6600. The reference projects use [AGP, Kotlin 2.1.0 and Compose Material 1.7.6](build.gradle). Use JDK 17, Gradle 8.11, Android platforms 35 and 36, Build Tools 36.0.0 and a local filesystem supporting file notifications. Gradle and Kotlin are only needed to build the comparison apps.
 
-For a matched SQLite, chart and 30,000-purchase list workload, see [Forma](../../../docs/platforms.md#forma). It supports dedicated ARM64 devices without root and keeps new measurements separate from the historical samples above.
+For a SQLite ledger with charts and 30,000 purchases, see [Forma](../../../docs/platforms.md#forma). Its runner also supports dedicated ARM64 devices without root.
 
 ## ARM64 code generation
 
@@ -109,13 +111,15 @@ On an emulator, `--host-gpu /sys/class/drm/cardN/device` samples a Linux GPU. Wh
 
 | Median of five edits, ms | Rattle | Java Views | Kotlin Views | Kotlin Compose |
 | --- | ---: | ---: | ---: | ---: |
-| Kotlin in-process, first pass | 19.5 | 292.2 | 2,757.5 | 3,322.0 |
-| Kotlin daemon, second pass | 18.8 | 196.1 | 567.0 | 710.8 |
+| Kotlin in-process, first pass | 12.2 | 293.0 | 2,763.6 | 4,105.5 |
+| Kotlin daemon, second pass | 12.4 | 199.0 | 564.1 | 709.0 |
 
-The README uses the entire **second pass**, including the faster Gradle results. Its median time ratios are 196.1 / 18.8 = 10.4, 567.0 / 18.8 = 30.2 and 710.8 / 18.8 = 37.8. Java and Rattle also varied between passes: these are not isolated measurements of Kotlin daemon overhead. Each pass ran in table order. Rattle used the installed rc.5 kit's resident ARM64 builder with its prebuilt Android host. Gradle used offline continuous builds, the daemon, configuration cache, file watching and a zero quiet period. [Gradle limits](gradle.properties) include two workers and three active processors in the Gradle JVM. These are build-system comparisons, not equivalent compiler workloads, clean builds, hot reloads or device launch times.
+The project README reports the whole **second pass**. It includes the faster Gradle results and the slower Rattle result. The ratios are 199.0 / 12.4 ≈ 16, 564.1 / 12.4 ≈ 45.5 and 709.0 / 12.4 ≈ 57.2. Both passes ran in table order. Java and Rattle times also varied, so the difference between passes cannot be attributed to the Kotlin daemon alone. See [all 40 edits](rc.8.json) or [the earlier rc.5 series](rc.5.json).
+
+Rattle used the installed rc.8 Linux SDK's resident ARM64 builder and prebuilt Android host. Gradle used offline continuous builds, the daemon, configuration cache, file watching and a zero quiet period. [Gradle limits](gradle.properties) include two workers and three active processors in the Gradle JVM. These are build-system comparisons, not equivalent compiler workloads, clean builds, hot reloads or device launch times.
 
 ```sh
-# Install the rc.5 Android SDK first. Populate the Gradle cache once.
+# Install the rc.8 Android SDK first. Populate the Gradle cache once.
 bench=ports/android/bench
 gradle -p "$bench" :javaViews:assembleDebug :views:assembleDebug :compose:assembleDebug
 mkdir -p build
@@ -133,7 +137,7 @@ The recorded temporary directory was on Btrfs. Omitting `--rattle` selects the s
 
 [Atlas in Rattle](../../../examples/atlas/) and [Atlas in Compose](atlasCompose/) use the same six illustrations, destination list, trip editor, local journal and forecast fixture. They do not share renderers, text input or database schemas. Both are signed release builds. The Rattle build uses the Linux LLVM path targeting **x86-64** and GLES, not ARM translation. The Compose build uses R8.
 
-The recorded environment was a disposable, rooted Android API 30 x86-64 emulator with KVM, two virtual CPUs, 2 GiB guest RAM, host graphics, 750 × 1500 pixels at 320 dpi, 120 Hz, light mode, default text size and software keyboard. Do **not** use a personal device: the runner clears test app storage and reads databases. First [build the Linux translator](../../../docs/platforms.md#optional-android-llvm-experiment). Set `ANDROID_SERIAL` to the emulator serial.
+The rc.8 runs used a disposable, rooted Android API 30 x86-64 emulator with KVM, two virtual CPUs, 2 GiB guest RAM, host graphics, 750 × 1500 pixels at 320 dpi, 120 Hz, light mode, default text size and software keyboard. Do **not** use a personal device: the runner clears test app storage and reads databases. First [build the Linux translator](../../../docs/platforms.md#optional-android-llvm-experiment). Set `ANDROID_SERIAL` to the emulator serial.
 
 ```sh
 bench=ports/android/bench
@@ -153,18 +157,18 @@ For the optional Linux GPU counters, append `--host-gpu /sys/class/drm/card1/dev
 
 | Run order | Presented FPS | P95 / P99 interval, ms | Gaps > 1.5 periods | CPU, one core | Saved PSS, KiB | Host GPU busy |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Rattle 1 | 119.93 | 8.56 / 8.69 | 0 | 6.84% | 25,289 | 4.41% |
-| Compose 1 | 101.87 | 16.77 / 16.95 | 550 | 12.83% | 35,933 | 3.17% |
-| Compose 2 | 103.46 | 16.80 / 16.94 | 502 | 12.16% | 38,107 | 3.08% |
-| Rattle 2 | 119.94 | 8.52 / 8.63 | 0 | 6.81% | 25,469 | 4.88% |
+| Rattle 1 | 119.55 | 8.55 / 8.73 | 6 | 6.50% | 23,816 | 6.78% |
+| Compose 1 | 116.33 | 8.63 / 16.73 | 104 | 15.98% | 39,402 | 6.50% |
+| Compose 2 | 117.02 | 8.58 / 16.68 | 81 | 15.53% | 39,044 | 6.99% |
+| Rattle 2 | 119.69 | 8.54 / 8.68 | 1 | 6.84% | 27,059 | 9.55% |
 
 Each run injected 3,720 moves. FPS and intervals come from SurfaceFlinger presentation timestamps, not the input rate. A gap longer than 12.5 ms is not proof of a missed rendering deadline. PSS is a memory snapshot after saving, not a peak. GPU counters include all host processes, not just the app, and say nothing conclusive about phone battery life.
 
-Two runs cannot establish a stable distribution. An earlier exploratory pair reached 119.95 FPS for Rattle and 117.17 FPS for Compose; it is included separately in the [data](rc.5.json). Use the [hardware procedure](../../../docs/platforms.md#compare-android-runtimes) and repeat on your target phone before making device claims.
+The [rc.8 data](rc.8.json) contains both runs of each app, in execution order. The README shows ranges rather than the best trial. Mean app CPU was 6.67% of one core for Rattle and 15.755% for Compose (57.7% lower). Mean saved PSS was 25,437.5 versus 39,223 KiB (35.1% lower). These differences describe these four trials; two runs per app cannot establish a stable distribution. The earlier [rc.5 trials](rc.5.json) used [this revision](https://github.com/oxura/rattle-core/tree/ab57bf97a787bf64542f0bf97842f372ceb0772f). Use the [hardware procedure](../../../docs/platforms.md#compare-android-runtimes) and repeat on your target phone before making device claims.
 
 ## Incremental compiler
 
-A separate host-only measurement used the [Pulse](../../../examples/pulse.rt) model. The edit changes the text `Log full` to a new same-length label (`Full #00` through `Full #11`). No device, ADB transfer, APK packaging or signing is timed. Each cell is the median of six session medians, with two initial edits excluded and ten measured in each session. The [data](rc.5.json) includes session medians, not individual compilation times.
+This historical [rc.4 versus rc.5 comparison](rc.5.json) used the [Pulse](../../../examples/pulse.rt) model on the host. It was not part of the rc.8 measurements. The edit changes the text `Log full` to a new same-length label (`Full #00` through `Full #11`). No device, ADB transfer, APK packaging or signing is timed. Each cell is the median of six session medians, with two initial edits excluded and ten measured in each session. The [data](rc.5.json) includes session medians, not individual compilation times.
 
 | Model rebuild, ms | [rc.4](https://github.com/oxura/rattle-core/tree/430458343) | rc.5 |
 | --- | ---: | ---: |

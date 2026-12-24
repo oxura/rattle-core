@@ -4,23 +4,48 @@
 [![Android SDK 0.2.0-rc.8](https://img.shields.io/badge/Android_SDK-0.2.0--rc.8-126e65)](https://github.com/oxura/rattle-core/releases/tag/android-v0.2.0-rc.8)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-48555b)](LICENSE)
 
-**Write native Android apps in [Rattle](language/rattle/).** Build a signed ARM64 debug APK without a Gradle project. Use the same compiler frontend for editor diagnostics, semantic search and checked edit plans.
+**Write Android apps in [Rattle](language/rattle/), from business logic to UI.** Run `rattle build apk` for a signed ARM64 debug APK without a Gradle project. The same compiler powers editor navigation, semantic search and checked edits for AI agents.
 
-**[AI agents: start with AGENTS.md](AGENTS.md)** · [Install the SDK](#quick-start) · [Run Atlas](examples/atlas/) · [Benchmarks](ports/android/bench/) · [Editor setup](docs/lsp.md)
+[Quick start](#quick-start) · [**AI agents: start here**](AGENTS.md) · [Atlas example](examples/atlas/) · [Editor setup](docs/lsp.md) · [Benchmark data](ports/android/bench/rc.8.json)
 
-**New in rc.8:** The native Android host presented one startup buffer instead of two in both test apps. In [Level](ports/android/bench/level.rt), the median time from Reset to the next app buffer was **14.40 ms** for Rattle, **31.79 ms** for Java Views, **30.65 ms** for Kotlin Views and **32.91 ms** for Compose. Five runs each on a 120 Hz x86-64 emulator. First presentation did not improve against the previous Rattle build. [Raw data, startup and input timings](ports/android/bench/#native-startup-and-input).
+## Android benchmarks · rc.8
 
-[Try Forma](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.8/forma-example-0.2.0-rc.8.zip), a multi-file ledger with SQLite, budgets and transfers. [Trace a button to its handler](docs/agents.md#task-discovery), test the model on Linux or [replay a regression](docs/agents.md#replay-a-regression) on a disposable Android device.
+**12.4 ms from a label edit to a signed APK.** For the same change in [Level](ports/android/bench/level.rt), Gradle continuous builds took **16×** as long with Java Views, **45.5×** with Kotlin Views and **57.2×** with Jetpack Compose.
 
-## From an edit to a signed APK
-
-**18.8 ms** for a visible label change in [Level](ports/android/bench/level.rt). The Compose build took **37.8×** as long in this run.
-
-| Warm watch build | Rattle | Java Views | Kotlin Views | Kotlin Compose |
+| Level · median of five | Rattle | Java Views | Kotlin Views | Compose |
 | :--- | ---: | ---: | ---: | ---: |
-| Edit → signed debug APK | **18.8 ms** | 196.1 ms | 567.0 ms | 710.8 ms |
+| Edit to signed APK, ms | **12.4** | 199.0 | 564.1 | 709.0 |
+| First frame, ms | **121** | 124 | 123 | 131 |
+| Slider move, ms | 7.38 | 7.14 | **7.06** | 23.54 |
+| Reset, ms | **14.40** | 31.79 | 30.65 | 32.91 |
+| Memory (PSS), MiB | **17.46** | 19.79 | 19.75 | 22.76 |
 
-These build and scrolling results use SDK **rc.5**. Build times are medians of five edits per app on Linux, Core i7-11700. Resident Rattle compiler vs. continuous Gradle with the Kotlin daemon. Excludes clean builds, installation and launch. [Both Gradle configurations, raw samples and reproduction steps](ports/android/bench/#edit-to-signed-apk).
+[Warm builds](ports/android/bench/#edit-to-signed-apk) used the resident Rattle compiler and Gradle with the Kotlin daemon on Linux (Core i7-11700). The timer stops when the signed debug APK is ready, before installation or launch.
+
+On a **120 Hz Android 11 x86-64 emulator**, Rattle’s native host used **23.3% less memory** than Compose. Compose took **3.19×** as long to present the next frame after a slider move and **2.29×** after Reset. Both Views apps responded slightly sooner to the slider. [Frame timings](ports/android/bench/#native-startup-and-input) can include press feedback before the action finishes.
+
+### Search and navigation
+
+[Parcel search](ports/android/bench/#parcel-journey) found 2,475 matches in 50,000 labels. Rattle scanned them in **102 µs**. The Java Views, Kotlin Views and Compose apps took **21.9×**, **26.5×** and **73×** as long. This measures selection only: Rattle stores row IDs instead of string references. Both Views apps showed feedback sooner.
+
+<details>
+<summary>Parcel search and navigation · three runs per app</summary>
+
+| Median | Rattle | Java Views | Kotlin Views | Compose |
+| :--- | ---: | ---: | ---: | ---: |
+| Scan 50,000 labels, µs | **102** | 2,238 | 2,701 | 7,447 |
+| Find → next frame, ms | 19.43 | **4.38** | 6.10 | 46.62 |
+| Open details, ms | **25.18** | 29.01 | 32.60 | 34.00 |
+| Next parcel, ms | **16.41** | 29.17 | 32.75 | 29.50 |
+| Back to results, ms | **10.68** | 19.94 | 26.37 | 21.19 |
+
+This test uses Rattle’s Java host on the same emulator. Navigation times end at the next app frame. The runner separately verifies each result, from opening Parcel 42 to returning to the filtered list.
+
+</details>
+
+### ARM64 code generation
+
+Counting bytes above a threshold in a 1,024-byte buffer took **403 instructions** with Rattle’s direct backend. Rust emitted code that executed **2,166** instructions (**5.37×** as many). These are [QEMU traces for one loop](ports/android/bench/#arm64-code-generation), not timings. Some short inputs took more instructions than in rc.7.
 
 ## Atlas · a trip planner in Rattle
 
@@ -30,15 +55,17 @@ Browse six destinations, plan a trip, search notes offline and refresh the forec
 
 **[Download the example source and images](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.8/atlas-example-0.2.0-rc.8.zip)** · [Build and run](examples/atlas/#run-it) · [Compare the Compose implementation](ports/android/bench/atlasCompose/)
 
-| Atlas, sustained scrolling | Rattle · GLES | Kotlin Compose |
+| Atlas · sustained scrolling | Rattle · GLES | Kotlin Compose |
 | :--- | ---: | ---: |
-| Presented frames/s | **119.93–119.94** | 101.87–103.46 |
-| P95 frame interval | **8.52–8.56 ms** | 16.77–16.80 ms |
-| App CPU, % of one core | **6.81–6.84%** | 12.16–12.83% |
-| Memory after saving a trip, PSS | **24.7–24.9 MiB** | 35.1–37.2 MiB |
-| Host GPU busy, system-wide | 4.41–4.88% | **3.08–3.17%** |
+| Presented frames/s | **119.55–119.69** | 116.33–117.02 |
+| P95 frame interval | 8.54–8.55 ms | 8.58–8.63 ms |
+| P99 frame interval | **8.68–8.73 ms** | 16.68–16.73 ms |
+| Gaps over 12.5 ms | **1–6** | 81–104 |
+| App CPU, one core | **6.50–6.84%** | 15.53–15.98% |
+| PSS after saving a trip | **23.3–26.4 MiB** | 38.1–38.5 MiB |
+| Host GPU busy, system-wide | 6.78–9.55% | 6.50–6.99% |
 
-Two 31-second runs per app on a **120 Hz x86-64 Android emulator**, not an ARM phone. Rattle used less process CPU but the host GPU was busier. [Method, variability and limitations](ports/android/bench/#atlas-on-android).
+Two 31-second runs per app on the 120 Hz x86-64 emulator. Rattle used **57.7% less app CPU** and **35.1% less memory** on average. The host GPU was busier on average, and its counters include other processes. These runs don’t measure phone battery life. [Method and individual runs](ports/android/bench/#atlas-on-android).
 
 ## Quick start
 
@@ -76,6 +103,8 @@ Find the signed debug APK in `build/`. With an authorized ARM64 device (Android 
 ## Code intelligence for developers and agents
 
 Run `rattle lsp` in an app directory for completion, navigation, references, rename and diagnostics. The separate [rattle-lsp v0.2.0](https://github.com/oxura/rattle-core/releases/tag/v0.2.0) is a Linux server for non-Android projects. [CLI/JSON and MCP](docs/agents.md) let an agent trace a dependency, compare alternatives and request an edit plan. **Only the client applies changes.**
+
+[Try Forma](https://github.com/oxura/rattle-core/releases/download/android-v0.2.0-rc.8/forma-example-0.2.0-rc.8.zip), a multi-file SQLite ledger. [Trace a button to its handler](docs/agents.md#task-discovery), run the model tests on Linux or [replay a regression](docs/agents.md#replay-a-regression) on a disposable Android device.
 
 ### A bug the type checker accepts
 

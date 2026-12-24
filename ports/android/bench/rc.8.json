@@ -235,5 +235,184 @@
     "ro.kernel.qemu": "1",
     "ro.boot.qemu": "",
     "ro.dalvik.vm.native.bridge": "libndk_translation.so"
+  },
+  "build_and_scroll_source": "87303b76bb86d83af597045a6e7fbe65129e9226",
+  "linux_kit_sha256": "65d14073731f0462f4531867ce8da31137e1cc66baedef8fcacc802085a08862",
+  "level_watch_signed_debug_ms": {
+    "in_process": {
+      "level-arm64-v8a-debug.apk": [
+        13.5,
+        12.2,
+        12.2,
+        11.7,
+        12.1
+      ],
+      "javaViews-debug.apk": [
+        293.3,
+        295.4,
+        293.0,
+        196.0,
+        196.9
+      ],
+      "views-debug.apk": [
+        2671.0,
+        2659.3,
+        2763.6,
+        2975.7,
+        2968.1
+      ],
+      "compose-debug.apk": [
+        3704.7,
+        3820.5,
+        4105.5,
+        4214.6,
+        4402.3
+      ]
+    },
+    "daemon": {
+      "level-arm64-v8a-debug.apk": [
+        16.9,
+        12.1,
+        12.5,
+        11.5,
+        12.4
+      ],
+      "javaViews-debug.apk": [
+        194.5,
+        199.0,
+        199.7,
+        194.6,
+        199.0
+      ],
+      "views-debug.apk": [
+        670.3,
+        563.5,
+        564.1,
+        577.2,
+        471.8
+      ],
+      "compose-debug.apk": [
+        793.9,
+        709.0,
+        722.3,
+        612.2,
+        700.8
+      ]
+    }
+  },
+  "atlas": {
+    "api": 30,
+    "abi": "x86_64",
+    "emulator": "KVM, host GPU, 2 vCPUs, 2048 MiB, 750x1500, 320 dpi, 120 Hz",
+    "release_runs": [
+      {
+        "app": "org.oxura.compare.rattle/org.oxura.rattle.DeviceActivity",
+        "run": 0,
+        "activity_ms": 115,
+        "first_buffer_ms": 233,
+        "home_pss_kib": 20217,
+        "duration_ms": 31024.34,
+        "moves": 3720,
+        "frames": 3709,
+        "fps": 119.55,
+        "period_ns": 8333333,
+        "interval_p95_ms": 8.55,
+        "interval_p99_ms": 8.73,
+        "gaps_over_1_5_periods": 6,
+        "empty_intervals": 13,
+        "cpu_pct_one_core": 6.5,
+        "host_gpu_busy_pct": 6.78,
+        "host_samples": 73,
+        "host_gpu_watts": 12.61,
+        "host_gpu_joules_est": 389.36,
+        "host_sample_s": 30.869,
+        "host_gpu_start_c": 30.0,
+        "host_gpu_peak_c": 32.0,
+        "host_gpu_end_c": 31.0,
+        "tap_buffer_ms": 13.1,
+        "saved_pss_kib": 23816
+      },
+      {
+        "app": "org.oxura.compare.compose/org.oxura.bench.Atlas",
+        "run": 0,
+        "activity_ms": 176,
+        "first_buffer_ms": 191,
+        "home_pss_kib": 33956,
+        "duration_ms": 31083.35,
+        "moves": 3720,
+        "frames": 3616,
+        "fps": 116.33,
+        "period_ns": 8333333,
+        "interval_p95_ms": 8.63,
+        "interval_p99_ms": 16.73,
+        "gaps_over_1_5_periods": 104,
+        "empty_intervals": 112,
+        "cpu_pct_one_core": 15.98,
+        "host_gpu_busy_pct": 6.5,
+        "host_samples": 76,
+        "host_gpu_watts": 14.33,
+        "host_gpu_joules_est": 442.86,
+        "host_sample_s": 30.896,
+        "host_gpu_start_c": 31.0,
+        "host_gpu_peak_c": 33.0,
+        "host_gpu_end_c": 33.0,
+        "tap_buffer_ms": 29.84,
+        "saved_pss_kib": 39402
+      },
+      {
+        "app": "org.oxura.compare.compose/org.oxura.bench.Atlas",
+        "run": 1,
+        "activity_ms": 165,
+        "first_buffer_ms": 195,
+        "home_pss_kib": 33675,
+        "duration_ms": 31037.03,
+        "moves": 3720,
+        "frames": 3632,
+        "fps": 117.02,
+        "period_ns": 8333333,
+        "interval_p95_ms": 8.58,
+        "interval_p99_ms": 16.68,
+        "gaps_over_1_5_periods": 81,
+        "empty_intervals": 90,
+        "cpu_pct_one_core": 15.53,
+        "host_gpu_busy_pct": 6.99,
+        "host_samples": 76,
+        "host_gpu_watts": 14.47,
+        "host_gpu_joules_est": 445.43,
+        "host_sample_s": 30.79,
+        "host_gpu_start_c": 31.0,
+        "host_gpu_peak_c": 33.0,
+        "host_gpu_end_c": 33.0,
+        "tap_buffer_ms": 32.11,
+        "saved_pss_kib": 39044
+      },
+      {
+        "app": "org.oxura.compare.rattle/org.oxura.rattle.DeviceActivity",
+        "run": 1,
+        "activity_ms": 55,
+        "first_buffer_ms": 131,
+        "home_pss_kib": 29579,
+        "duration_ms": 31014.63,
+        "moves": 3720,
+        "frames": 3712,
+        "fps": 119.69,
+        "period_ns": 8333333,
+        "interval_p95_ms": 8.54,
+        "interval_p99_ms": 8.68,
+        "gaps_over_1_5_periods": 1,
+        "empty_intervals": 8,
+        "cpu_pct_one_core": 6.84,
+        "host_gpu_busy_pct": 9.55,
+        "host_samples": 76,
+        "host_gpu_watts": 14.37,
+        "host_gpu_joules_est": 442.13,
+        "host_sample_s": 30.773,
+        "host_gpu_start_c": 32.0,
+        "host_gpu_peak_c": 34.0,
+        "host_gpu_end_c": 33.0,
+        "tap_buffer_ms": 14.92,
+        "saved_pss_kib": 27059
+      }
+    ]
   }
 }
